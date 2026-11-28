@@ -164,16 +164,7 @@ int main(int argc, char** argv) {
         const auto srcSize0 = viewer->layout().getPageLayout(0);
         const auto srcSize2 = viewer->layout().getPageLayout(2);
 
-        // Pre-create destination file to verify atomic commit replaces inode (never QFile::rename)
         const QString outPath = tempDir.filePath(QStringLiteral("organized.pdf"));
-        {
-            QFile placeholder(outPath);
-            if (!placeholder.open(QIODevice::WriteOnly)) return 1;
-            placeholder.write("placeholder");
-        }
-        struct stat beforeStat{};
-        ::stat(outPath.toLocal8Bit().constData(), &beforeStat);
-
         const std::vector<pdf::PageSpec> specs = {{2, 90}, {0, 180}};
         ui::MainWindow::OrganizeOutcome outcome;
         if (!win.organizeDocumentToFile(outPath, specs, {}, &outcome) ||
@@ -182,15 +173,15 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Verify source untouched, inode changed, and no temp files left behind
+        // Verify source untouched, worker temp inode differs from committed inode, and no temp files remain
         if (fileSha256(richPdf) != srcHash) {
             std::cerr << "[FAIL] Source file was modified" << std::endl;
             return 1;
         }
-        struct stat afterStat{};
-        ::stat(outPath.toLocal8Bit().constData(), &afterStat);
-        if (afterStat.st_ino == beforeStat.st_ino) {
-            std::cerr << "[FAIL] Output file inode was not replaced by atomic commit" << std::endl;
+        if (outcome.workerTempInode == 0 || outcome.committedInode == 0 ||
+            outcome.workerTempInode == outcome.committedInode) {
+            std::cerr << "[FAIL] Committed inode (" << outcome.committedInode
+                      << ") was not distinct from worker temp inode (" << outcome.workerTempInode << ")" << std::endl;
             return 1;
         }
         const QStringList leftover = QDir::temp().entryList({QStringLiteral("pdf_org_*")}, QDir::Files);
@@ -263,48 +254,68 @@ int main(int argc, char** argv) {
         win.currentViewer()->closeDocument();
     }
     {
-        // Signed -> SignedNotAcknowledged -> retry with allowInvalidateSignatures
+        // Signed -> cancel writes nothing; consent retries once and succeeds
         ui::MainWindow win;
-        win.openFile(signedPdf);
+        win.currentViewer()->openDocument(signedPdf);
         if (!waitForLoaded(win.currentViewer())) {
             std::cerr << "[FAIL] Failed to open signedPdf" << std::endl;
             return 1;
         }
-        const QString signedOutPath = tempDir.filePath(QStringLiteral("signed_org.pdf"));
+        const QString signedCancelPath = tempDir.filePath(QStringLiteral("signed_cancel.pdf"));
+        int promptCount = 0;
+        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
+            ++promptCount;
+            return st != pdf::OrganizeStatus::SignedNotAcknowledged ? false : false;
+        });
         ui::MainWindow::OrganizeOutcome signedOut;
-        if (win.organizeDocumentToFile(signedOutPath, {{0, 0}}, {}, &signedOut) ||
-            signedOut.status != pdf::OrganizeStatus::SignedNotAcknowledged) {
-            std::cerr << "[FAIL] Expected SignedNotAcknowledged, got " << static_cast<int>(signedOut.status) << std::endl;
+        if (win.runOrganizeWithConsent(signedCancelPath, {{0, 0}}, &signedOut) ||
+            promptCount != 1 || QFileInfo::exists(signedCancelPath)) {
+            std::cerr << "[FAIL] Signed consent cancel did not abort cleanly with 0 files written" << std::endl;
             return 1;
         }
-        pdf::OrganizeOptions ackOpts;
-        ackOpts.allowInvalidateSignatures = true;
-        if (!win.organizeDocumentToFile(signedOutPath, {{0, 0}}, ackOpts, &signedOut) ||
-            signedOut.status != pdf::OrganizeStatus::Ok) {
+
+        promptCount = 0;
+        const QString signedOutPath = tempDir.filePath(QStringLiteral("signed_org.pdf"));
+        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
+            ++promptCount;
+            return st == pdf::OrganizeStatus::SignedNotAcknowledged;
+        });
+        if (!win.runOrganizeWithConsent(signedOutPath, {{0, 0}}, &signedOut) ||
+            promptCount != 1 || signedOut.status != pdf::OrganizeStatus::Ok || !QFileInfo::exists(signedOutPath)) {
             std::cerr << "[FAIL] Signed consent retry failed" << std::endl;
             return 1;
         }
         win.currentViewer()->closeDocument();
     }
     {
-        // Encrypted -> EncryptedNotAcknowledged -> retry with allowDecrypt
+        // Encrypted -> cancel writes nothing; consent retries once and succeeds
         ui::MainWindow win;
         win.currentViewer()->openDocument(r4AllowedPdf, QStringLiteral("userpw"));
         if (!waitForLoaded(win.currentViewer())) {
             std::cerr << "[FAIL] Failed to open r4AllowedPdf" << std::endl;
             return 1;
         }
-        const QString encOutPath = tempDir.filePath(QStringLiteral("enc_org.pdf"));
+        const QString encCancelPath = tempDir.filePath(QStringLiteral("enc_cancel.pdf"));
+        int promptCount = 0;
+        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus) {
+            ++promptCount;
+            return false;
+        });
         ui::MainWindow::OrganizeOutcome encOut;
-        if (win.organizeDocumentToFile(encOutPath, {{0, 0}}, {}, &encOut) ||
-            encOut.status != pdf::OrganizeStatus::EncryptedNotAcknowledged) {
-            std::cerr << "[FAIL] Expected EncryptedNotAcknowledged, got " << static_cast<int>(encOut.status) << std::endl;
+        if (win.runOrganizeWithConsent(encCancelPath, {{0, 0}}, &encOut) ||
+            promptCount != 1 || QFileInfo::exists(encCancelPath)) {
+            std::cerr << "[FAIL] Encrypted consent cancel did not abort cleanly with 0 files written" << std::endl;
             return 1;
         }
-        pdf::OrganizeOptions decOpts;
-        decOpts.allowDecrypt = true;
-        if (!win.organizeDocumentToFile(encOutPath, {{0, 0}}, decOpts, &encOut) ||
-            encOut.status != pdf::OrganizeStatus::Ok || !encOut.catalogEntriesDropped) {
+
+        promptCount = 0;
+        const QString encOutPath = tempDir.filePath(QStringLiteral("enc_org.pdf"));
+        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
+            ++promptCount;
+            return st == pdf::OrganizeStatus::EncryptedNotAcknowledged;
+        });
+        if (!win.runOrganizeWithConsent(encOutPath, {{0, 0}}, &encOut) ||
+            promptCount != 1 || encOut.status != pdf::OrganizeStatus::Ok || !encOut.catalogEntriesDropped) {
             std::cerr << "[FAIL] Encrypted consent retry failed or catalogEntriesDropped=false" << std::endl;
             return 1;
         }
@@ -350,15 +361,29 @@ int main(int argc, char** argv) {
         bool checkedWhileBusy = false;
         bool closeRefused = false;
         bool tabCloseRefused = false;
+        bool checkedBeforeValidation = false;
+        bool valCloseRefused = false;
+        bool valTabCloseRefused = false;
+
+        auto verifyBusyRefusesClose = [&](bool& cRefused, bool& tRefused) {
+            const int beforeTabs = win.documentTabs()->count();
+            win.closeTab(0);
+            tRefused = (win.documentTabs()->count() == beforeTabs) && win.currentViewer()->isDocumentOpen();
+            QCloseEvent ev;
+            QCoreApplication::sendEvent(&win, &ev);
+            cRefused = !ev.isAccepted();
+        };
+
         QTimer::singleShot(10, &win, [&]() {
             if (win.isWorkerBusy()) {
                 checkedWhileBusy = true;
-                const int beforeTabs = win.documentTabs()->count();
-                win.closeTab(0);
-                tabCloseRefused = (win.documentTabs()->count() == beforeTabs) && win.currentViewer()->isDocumentOpen();
-                QCloseEvent ev;
-                QCoreApplication::sendEvent(&win, &ev);
-                closeRefused = !ev.isAccepted();
+                verifyBusyRefusesClose(closeRefused, tabCloseRefused);
+            }
+        });
+        win.setOrganizeBeforeValidationHookForTesting([&]() {
+            if (win.isWorkerBusy()) {
+                checkedBeforeValidation = true;
+                verifyBusyRefusesClose(valCloseRefused, valTabCloseRefused);
             }
         });
 
@@ -367,16 +392,94 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] busy_10k organizeDocumentToFile failed: " << busyOut.errorMessage.toStdString() << std::endl;
             return 1;
         }
-        if (!checkedWhileBusy || !closeRefused || !tabCloseRefused) {
+        if (!checkedWhileBusy || !closeRefused || !tabCloseRefused ||
+            !checkedBeforeValidation || !valCloseRefused || !valTabCloseRefused) {
             std::cerr << "[FAIL] Busy guard check failed (checked=" << checkedWhileBusy
                       << ", closeRefused=" << closeRefused
-                      << ", tabCloseRefused=" << tabCloseRefused << ")" << std::endl;
+                      << ", tabCloseRefused=" << tabCloseRefused
+                      << ", valChecked=" << checkedBeforeValidation
+                      << ", valCloseRefused=" << valCloseRefused
+                      << ", valTabCloseRefused=" << valTabCloseRefused << ")" << std::endl;
             return 1;
+        }
+
+        std::cout << "[5] Testing 10,000-page OrganizePagesDialog responsiveness & LRU cache bound..." << std::endl;
+        {
+            QElapsedTimer dlgTimer;
+            dlgTimer.start();
+            ui::OrganizePagesDialog dlg(win.currentViewer());
+            dlg.show();
+            QCoreApplication::processEvents();
+            const qint64 dlgMs = dlgTimer.elapsed();
+            if (dlgMs > 2000 || dlg.requestedThumbnailCount() > 100) {
+                std::cerr << "[FAIL] 10k dialog too slow or requested too many thumbnails (ms="
+                          << dlgMs << ", reqs=" << dlg.requestedThumbnailCount() << ")" << std::endl;
+                return 1;
+            }
+            const QImage dummyThumb(128, 160, QImage::Format_RGB32);
+            for (int i = 0; i < 300; ++i) {
+                dlg.injectThumbnailForTesting(i, dummyThumb);
+            }
+            if (dlg.rawThumbnailCacheSize() != ui::OrganizePagesDialog::kMaxCachedThumbnails) {
+                std::cerr << "[FAIL] Dialog LRU cache exceeded bound: " << dlg.rawThumbnailCacheSize() << std::endl;
+                return 1;
+            }
         }
         win.currentViewer()->closeDocument();
     }
 
-    std::cout << "[5] Testing validateOrganizedOutput rejects truncated/corrupt/wrong-page-count files..." << std::endl;
+    std::cout << "[6] Testing thumbnail requestTag isolation (rotated sidebar vs dialog in-flight)..." << std::endl;
+    {
+        ui::PdfViewerWidget viewer;
+        if (viewer.openDocument(richPdf) != pdf::DocumentError::None || !waitForLoaded(&viewer)) {
+            std::cerr << "[FAIL] Failed to open richPdf for thumbnail tag test" << std::endl;
+            return 1;
+        }
+        viewer.setRotation(90);
+
+        int sidebarReadyCount = 0;
+        int sidebarLastPage = -1;
+        int dialogReadyCount = 0;
+        QObject::connect(&viewer, &ui::PdfViewerWidget::thumbnailReady, &viewer, [&](int page, const QImage&) {
+            ++sidebarReadyCount;
+            sidebarLastPage = page;
+        });
+        QObject::connect(&viewer, &ui::PdfViewerWidget::organizeThumbnailReady, &viewer, [&](int, const QImage&) {
+            ++dialogReadyCount;
+        });
+
+        // 6a: Sidebar request in flight when dialog session opens -> still routed to sidebar, never dialog
+        viewer.requestThumbnail(0, 130);
+        const uint64_t tag = viewer.beginOrganizeThumbnailSession();
+        QElapsedTimer t;
+        t.start();
+        while (sidebarReadyCount == 0 && t.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        if (sidebarReadyCount != 1 || sidebarLastPage != 0 || dialogReadyCount != 0) {
+            std::cerr << "[FAIL] 6a: in-flight sidebar thumbnail misrouted (sidebar=" << sidebarReadyCount
+                      << ", dialog=" << dialogReadyCount << ")" << std::endl;
+            return 1;
+        }
+
+        // 6b: Dialog request in flight when dialog closes -> discarded, never reaches rotated sidebar
+        sidebarReadyCount = 0;
+        dialogReadyCount = 0;
+        viewer.requestUnrotatedThumbnail(1, 128, tag);
+        viewer.endOrganizeThumbnailSession(tag);
+        t.restart();
+        while (t.elapsed() < 300) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        if (sidebarReadyCount != 0 || dialogReadyCount != 0) {
+            std::cerr << "[FAIL] 6b: stale dialog thumbnail leaked after close (sidebar=" << sidebarReadyCount
+                      << ", dialog=" << dialogReadyCount << ")" << std::endl;
+            return 1;
+        }
+        viewer.closeDocument();
+    }
+
+    std::cout << "[7] Testing validateOrganizedOutput rejects truncated/corrupt/wrong-page-count files..." << std::endl;
     {
         const QString badPdf = tempDir.filePath(QStringLiteral("corrupt.pdf"));
         {

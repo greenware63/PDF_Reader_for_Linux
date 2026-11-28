@@ -69,7 +69,7 @@ public:
 #ifdef PDF_WORKER_TEST_HOOKS
     void hangEngineForTesting();
 #endif
-    void requestThumbnail(int64_t documentId, int pageIndex, int targetWidth = 140, int rotation = 0);
+    void requestThumbnail(int64_t documentId, int pageIndex, int targetWidth = 140, int rotation = 0, uint64_t requestTag = 0);
     void requestPrintPage(int64_t documentId, int pageIndex, double scale = 1.0, double dpr = 2.0, int rotation = 0);
     void requestExtractPages(int64_t documentId, int firstPage, int lastPage, bool flatten = false);
     QByteArray extractPagesSync(int64_t documentId, int firstPage, int lastPage, bool flatten = false, int timeoutMs = 60000);
@@ -143,8 +143,8 @@ Q_SIGNALS:
     void searchCompleted(int64_t documentId, int64_t searchId, int totalMatches, bool truncated);
     void workerFailed(const QString& message);
     void workerControlReceived(quint64 requestId, const pdf::ipc::WorkerControlResponse& response);
-    void thumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
-    void thumbnailFailed(int64_t documentId, int pageIndex);
+    void thumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer, uint64_t requestTag);
+    void thumbnailFailed(int64_t documentId, int pageIndex, uint64_t requestTag);
     void printPageReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
     void printPageFailed(int64_t documentId, int pageIndex);
     void extractPagesReady(int64_t documentId, int firstPage, int lastPage, const QByteArray& pdfBytes);

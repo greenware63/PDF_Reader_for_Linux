@@ -254,6 +254,21 @@ int main(int argc, char* argv[]) {
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
     {
+        ThumbnailRequest req{42, 3, 128, 0, 99};
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        ThumbnailResponse res{42, 3, 128, 160, 512, QByteArray(512 * 160, 'T'), 99};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        ThumbnailFailedResponse res{42, 3, 99};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
         TileRenderedResponse resp;
         resp.documentId = 42;
         resp.generation = 7;

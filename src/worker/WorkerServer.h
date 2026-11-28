@@ -48,8 +48,8 @@ private Q_SLOTS:
     void onSearchMatchesFound(int64_t documentId, int64_t searchId, int pageIndex, const std::vector<pdf::SearchMatch>& matches);
     void onSearchProgress(int64_t documentId, int64_t searchId, int pagesSearched, int totalPages);
     void onSearchCompleted(int64_t documentId, int64_t searchId, int totalMatches, bool truncated);
-    void onThumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
-    void onThumbnailFailed(int64_t documentId, int pageIndex);
+    void onThumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer, uint64_t requestTag);
+    void onThumbnailFailed(int64_t documentId, int pageIndex, uint64_t requestTag);
     void onPrintPageReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
     void onPrintPageFailed(int64_t documentId, int pageIndex);
     void onExtractPagesReady(int64_t documentId, int firstPage, int lastPage, const QByteArray& pdfBytes);

@@ -42,6 +42,7 @@
 #include <QCryptographicHash>
 #include "OrganizePagesDialog.h"
 #include "RedactionFileSafety.h"
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -2128,26 +2129,25 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
     }
 
     const int64_t documentId = viewer->currentDocumentId();
-    pdf::ipc::OrganizePagesResponse response;
-    {
-        struct BusyGuard {
-            MainWindow* w;
-            explicit BusyGuard(MainWindow* win) : w(win) {
-                w->m_workerBusy = true;
-                w->setEnabled(false);
-                w->updateOrganizePagesAction();
-            }
-            ~BusyGuard() {
-                w->setEnabled(true);
-                w->m_workerBusy = false;
-                w->updateOrganizePagesAction();
-            }
-        } busy(this);
-        statusBar()->showMessage(tr("Organizing pages in sandboxed worker…"));
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        response = viewer->renderWorker().organizePagesSync(documentId, dupFd, specs, options);
-        QApplication::restoreOverrideCursor();
-    }
+    struct BusyGuard {
+        MainWindow* w;
+        explicit BusyGuard(MainWindow* win) : w(win) {
+            w->m_workerBusy = true;
+            w->setEnabled(false);
+            w->updateOrganizePagesAction();
+        }
+        ~BusyGuard() {
+            w->setEnabled(true);
+            w->m_workerBusy = false;
+            w->updateOrganizePagesAction();
+        }
+    } busy(this);
+
+    statusBar()->showMessage(tr("Organizing pages in sandboxed worker…"));
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const pdf::ipc::OrganizePagesResponse response =
+        viewer->renderWorker().organizePagesSync(documentId, dupFd, specs, options);
+    QApplication::restoreOverrideCursor();
 
     localOutcome.status = response.status;
     localOutcome.bytesWritten = response.bytesWritten;
@@ -2161,6 +2161,10 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         return finish(false);
     }
 
+    if (m_organizeBeforeValidationHookForTesting) {
+        m_organizeBeforeValidationHookForTesting();
+    }
+
     // Validate the worker's output before reading/committing fresh bytes.
     if (!tempFile.flush()) {
         localOutcome.status = pdf::OrganizeStatus::SaveFailed;
@@ -2168,6 +2172,14 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         localOutcome.errorMessage = tr("Failed to flush organized temporary file.");
         return finish(false);
     }
+
+    {
+        struct stat tempSt{};
+        if (::stat(tempFile.fileName().toLocal8Bit().constData(), &tempSt) == 0) {
+            localOutcome.workerTempInode = static_cast<uint64_t>(tempSt.st_ino);
+        }
+    }
+
     QByteArray bytes;
     QString valError;
     if (!validateOrganizedOutput(tempFile.fileName(), response.bytesWritten,
@@ -2185,8 +2197,71 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         return finish(false);
     }
 
+    {
+        struct stat outSt{};
+        if (::stat(outputPath.toLocal8Bit().constData(), &outSt) == 0) {
+            localOutcome.committedInode = static_cast<uint64_t>(outSt.st_ino);
+        }
+    }
+
     statusBar()->showMessage(tr("Organized PDF saved to: %1").arg(outputPath), 6000);
     return finish(true);
+}
+
+bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
+                                        const std::vector<pdf::PageSpec>& specs,
+                                        OrganizeOutcome* outcome) {
+    pdf::OrganizeOptions opts;
+    OrganizeOutcome localOutcome;
+    bool ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+
+    auto askConsent = [this](pdf::OrganizeStatus status) -> bool {
+        if (m_organizeConsentPromptForTesting) {
+            return m_organizeConsentPromptForTesting(status);
+        }
+        if (status == pdf::OrganizeStatus::SignedNotAcknowledged) {
+            return QMessageBox::warning(
+                       this,
+                       tr("Digital Signatures Will Be Invalidated"),
+                       tr("This document contains digital signatures. Organizing pages rewrites the document "
+                          "and will invalidate all digital signatures in the output copy.\n\nContinue anyway?"),
+                       QMessageBox::Yes | QMessageBox::No,
+                       QMessageBox::No) == QMessageBox::Yes;
+        }
+        if (status == pdf::OrganizeStatus::EncryptedNotAcknowledged) {
+            return QMessageBox::warning(
+                       this,
+                       tr("Encryption Removal & Catalog Notice"),
+                       tr("This document is encrypted. Organizing pages will remove encryption in the output copy, "
+                          "and bookmarks, page labels, and interactive forms will not carry over.\n\nContinue anyway?"),
+                       QMessageBox::Yes | QMessageBox::No,
+                       QMessageBox::No) == QMessageBox::Yes;
+        }
+        return false;
+    };
+
+    for (int attempt = 0; !ok && attempt < 2; ++attempt) {
+        if (localOutcome.status == pdf::OrganizeStatus::SignedNotAcknowledged && !opts.allowInvalidateSignatures) {
+            if (!askConsent(localOutcome.status)) {
+                break;
+            }
+            opts.allowInvalidateSignatures = true;
+            ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+        } else if (localOutcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged && !opts.allowDecrypt) {
+            if (!askConsent(localOutcome.status)) {
+                break;
+            }
+            opts.allowDecrypt = true;
+            ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+        } else {
+            break;
+        }
+    }
+
+    if (outcome) {
+        *outcome = localOutcome;
+    }
+    return ok;
 }
 
 void MainWindow::organizePages() {
@@ -2239,43 +2314,12 @@ void MainWindow::organizePages() {
                              tr("Organizing pages always writes a new PDF copy and cannot replace the open source document."));
     }
 
-    pdf::OrganizeOptions opts;
     OrganizeOutcome outcome;
-    bool ok = organizeDocumentToFile(savePath, specs, opts, &outcome);
-
-    for (int attempt = 0; !ok && attempt < 2; ++attempt) {
-        if (outcome.status == pdf::OrganizeStatus::SignedNotAcknowledged && !opts.allowInvalidateSignatures) {
-            const auto ans = QMessageBox::warning(
-                this,
-                tr("Digital Signatures Will Be Invalidated"),
-                tr("This document contains digital signatures. Organizing pages rewrites the document "
-                   "and will invalidate all digital signatures in the output copy.\n\nContinue anyway?"),
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (ans != QMessageBox::Yes) {
-                return;
-            }
-            opts.allowInvalidateSignatures = true;
-            ok = organizeDocumentToFile(savePath, specs, opts, &outcome);
-        } else if (outcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged && !opts.allowDecrypt) {
-            const auto ans = QMessageBox::warning(
-                this,
-                tr("Encryption Removal & Catalog Notice"),
-                tr("This document is encrypted. Organizing pages will remove encryption in the output copy, "
-                   "and bookmarks, page labels, and interactive forms will not carry over.\n\nContinue anyway?"),
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (ans != QMessageBox::Yes) {
-                return;
-            }
-            opts.allowDecrypt = true;
-            ok = organizeDocumentToFile(savePath, specs, opts, &outcome);
-        } else {
-            break;
+    if (!runOrganizeWithConsent(savePath, specs, &outcome)) {
+        if ((outcome.status == pdf::OrganizeStatus::SignedNotAcknowledged ||
+             outcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged)) {
+            return;
         }
-    }
-
-    if (!ok) {
         QMessageBox::critical(this, tr("Organize Pages Failed"),
                               tr("Could not organize pages:\n%1").arg(outcome.errorMessage));
         return;

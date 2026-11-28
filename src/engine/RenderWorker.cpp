@@ -389,32 +389,32 @@ void RenderWorker::requestDocumentOutline(int64_t documentId) {
     }
 }
 
-void RenderWorker::requestThumbnail(int64_t documentId, int pageIndex, int targetWidth, int rotation) {
+void RenderWorker::requestThumbnail(int64_t documentId, int pageIndex, int targetWidth, int rotation, uint64_t requestTag) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_running.load()) {
-        Q_EMIT thumbnailFailed(documentId, pageIndex);
+        Q_EMIT thumbnailFailed(documentId, pageIndex, requestTag);
         return;
     }
-    m_controlQueue.push_back({[this, documentId, pageIndex, targetWidth, rotation]() {
+    m_controlQueue.push_back({[this, documentId, pageIndex, targetWidth, rotation, requestTag]() {
         noteProgress(ipc::WorkerOp::Thumbnail);
         struct ThumbGuard {
             RenderWorker* w;
             ~ThumbGuard() { w->noteProgress(ipc::WorkerOp::Idle); }
         } guard{this};
         if (documentId != m_activeDocumentId.load() || !m_workerDocument) {
-            Q_EMIT thumbnailFailed(documentId, pageIndex);
+            Q_EMIT thumbnailFailed(documentId, pageIndex, requestTag);
             return;
         }
         IPage* page = getOrLoadWorkerPage(pageIndex);
         if (!page) {
-            Q_EMIT thumbnailFailed(documentId, pageIndex);
+            Q_EMIT thumbnailFailed(documentId, pageIndex, requestTag);
             return;
         }
         PixelBuffer buf = page->renderThumbnail(targetWidth, rotation);
         if (buf.isValid()) {
-            Q_EMIT thumbnailReady(documentId, pageIndex, buf);
+            Q_EMIT thumbnailReady(documentId, pageIndex, buf, requestTag);
         } else {
-            Q_EMIT thumbnailFailed(documentId, pageIndex);
+            Q_EMIT thumbnailFailed(documentId, pageIndex, requestTag);
         }
     }});
     m_cv.notify_one();

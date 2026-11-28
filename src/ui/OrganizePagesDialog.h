@@ -2,10 +2,15 @@
 
 #include "PageOrganizePlan.h"
 #include <QDialog>
+#include <QIcon>
 #include <QImage>
 #include <QPointer>
+#include <cstddef>
+#include <cstdint>
+#include <list>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class QListWidget;
@@ -19,17 +24,23 @@ class PdfViewerWidget;
 
 /**
  * @brief Modal dialog for staging page reorder, delete, and rotation operations.
- * Requests unrotated thumbnails lazily only for visible items and applies rotation via QTransform.
+ * Requests unrotated thumbnails lazily only for visible items, shares a single placeholder icon,
+ * and bounds decoded raw thumbnails with an LRU cache.
  */
 class OrganizePagesDialog : public QDialog {
     Q_OBJECT
 
 public:
+    static constexpr size_t kMaxCachedThumbnails = 256;
+
     explicit OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* parent = nullptr);
     ~OrganizePagesDialog() override;
 
     const std::vector<pdf::PageSpec>& pageSpecs() const noexcept { return m_plan.pageSpecs(); }
     const PageOrganizePlan& plan() const noexcept { return m_plan; }
+    size_t rawThumbnailCacheSize() const noexcept { return m_rawThumbnails.size(); }
+    size_t requestedThumbnailCount() const noexcept { return m_requestedThumbnails.size(); }
+    void injectThumbnailForTesting(int pageIndex, const QImage& image);
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -49,11 +60,14 @@ private Q_SLOTS:
 private:
     void rebuildListFromPlan();
     void updateItemVisual(QListWidgetItem* item, const pdf::PageSpec& spec);
+    void cacheThumbnail(int pageIndex, const QImage& image);
     std::vector<int> selectedRowsDescending() const;
     std::vector<int> selectedRowsAscending() const;
 
     QPointer<PdfViewerWidget> m_viewer;
+    uint64_t m_organizeTag{0};
     PageOrganizePlan m_plan;
+    QIcon m_placeholderIcon;
     QListWidget* m_listWidget{nullptr};
     QPushButton* m_rotateCcwBtn{nullptr};
     QPushButton* m_rotateCwBtn{nullptr};
@@ -61,7 +75,8 @@ private:
     QPushButton* m_resetBtn{nullptr};
     QDialogButtonBox* m_buttonBox{nullptr};
 
-    std::unordered_map<int, QImage> m_rawThumbnails;
+    std::list<int> m_thumbnailLru;
+    std::unordered_map<int, std::pair<QImage, std::list<int>::iterator>> m_rawThumbnails;
     std::unordered_set<int> m_requestedThumbnails;
 };
 

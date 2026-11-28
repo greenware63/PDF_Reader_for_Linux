@@ -4,6 +4,7 @@
 #include <QLabel>
 #include <QPointer>
 #include <QStringList>
+#include <functional>
 #include "engine/IDocument.h"
 #include "PdfViewerWidget.h"
 #include "FindBar.h"
@@ -76,6 +77,8 @@ public:
     struct OrganizeOutcome {
         pdf::OrganizeStatus status{pdf::OrganizeStatus::InternalError};
         uint64_t bytesWritten{0};
+        uint64_t workerTempInode{0};
+        uint64_t committedInode{0};
         int danglingOutlineCount{0};
         int danglingLinkCount{0};
         bool catalogEntriesDropped{false};
@@ -89,6 +92,15 @@ public:
                                 const std::vector<pdf::PageSpec>& specs,
                                 const pdf::OrganizeOptions& options = {},
                                 OrganizeOutcome* outcome = nullptr);
+
+    /// Attempts organizeDocumentToFile() and runs signature/encryption consent prompts on refusal, retrying once per flag.
+    bool runOrganizeWithConsent(const QString& outputPath,
+                                const std::vector<pdf::PageSpec>& specs,
+                                OrganizeOutcome* outcome = nullptr);
+
+    using OrganizeConsentPrompt = std::function<bool(pdf::OrganizeStatus)>;
+    void setOrganizeConsentPromptForTesting(OrganizeConsentPrompt prompt) { m_organizeConsentPromptForTesting = std::move(prompt); }
+    void setOrganizeBeforeValidationHookForTesting(std::function<void()> hook) { m_organizeBeforeValidationHookForTesting = std::move(hook); }
 
     /// Validates a worker-written organized PDF file before atomic commit.
     static bool validateOrganizedOutput(const QString& filePath,
@@ -221,6 +233,8 @@ private:
     QLabel* m_redactStatusLabel{nullptr};
     bool m_workerBusy{false};
     QAction* m_organizePagesAction{nullptr};
+    OrganizeConsentPrompt m_organizeConsentPromptForTesting;
+    std::function<void()> m_organizeBeforeValidationHookForTesting;
     QAction* m_saveAction{nullptr};
     QAction* m_saveAsAction{nullptr};
     QAction* m_undoAction{nullptr};

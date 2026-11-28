@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPainter>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QTimer>
@@ -22,6 +23,13 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     , m_plan(viewer ? viewer->pageCount() : 0) {
     setWindowTitle(tr("Organize Pages"));
     resize(760, 540);
+
+    QPixmap placeholder(100, 130);
+    placeholder.fill(QColor(245, 245, 245));
+    QPainter painter(&placeholder);
+    painter.setPen(QColor(180, 180, 180));
+    painter.drawRect(0, 0, placeholder.width() - 1, placeholder.height() - 1);
+    m_placeholderIcon = QIcon(placeholder);
 
     auto* root = new QVBoxLayout(this);
 
@@ -78,7 +86,7 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     }
 
     if (m_viewer) {
-        m_viewer->setOrganizeThumbnailMode(true);
+        m_organizeTag = m_viewer->beginOrganizeThumbnailSession();
         connect(m_viewer, &PdfViewerWidget::organizeThumbnailReady,
                 this, &OrganizePagesDialog::onThumbnailReady);
         connect(m_viewer, &PdfViewerWidget::organizeThumbnailFailed,
@@ -90,14 +98,14 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
 }
 
 OrganizePagesDialog::~OrganizePagesDialog() {
-    if (m_viewer) {
-        m_viewer->setOrganizeThumbnailMode(false);
+    if (m_viewer && m_organizeTag != 0) {
+        m_viewer->endOrganizeThumbnailSession(m_organizeTag);
     }
 }
 
 void OrganizePagesDialog::showEvent(QShowEvent* event) {
     QDialog::showEvent(event);
-    QTimer::singleShot(10, this, &OrganizePagesDialog::requestVisibleThumbnails);
+    requestVisibleThumbnails();
 }
 
 void OrganizePagesDialog::resizeEvent(QResizeEvent* event) {
@@ -128,8 +136,9 @@ void OrganizePagesDialog::updateItemVisual(QListWidgetItem* item, const pdf::Pag
     item->setText(text);
 
     auto it = m_rawThumbnails.find(spec.sourceIndex);
-    if (it != m_rawThumbnails.end() && !it->second.isNull()) {
-        QImage img = it->second;
+    if (it != m_rawThumbnails.end() && !it->second.first.isNull()) {
+        m_thumbnailLru.splice(m_thumbnailLru.begin(), m_thumbnailLru, it->second.second);
+        QImage img = it->second.first;
         if (spec.rotationDegrees != 0) {
             QTransform xf;
             xf.rotate(spec.rotationDegrees);
@@ -137,15 +146,29 @@ void OrganizePagesDialog::updateItemVisual(QListWidgetItem* item, const pdf::Pag
         }
         item->setIcon(QIcon(QPixmap::fromImage(img)));
     } else {
-        QPixmap placeholder(100, 130);
-        placeholder.fill(QColor(245, 245, 245));
-        QPainter p(&placeholder);
-        p.setPen(QColor(180, 180, 180));
-        p.drawRect(0, 0, placeholder.width() - 1, placeholder.height() - 1);
-        p.setPen(QColor(120, 120, 120));
-        p.drawText(placeholder.rect(), Qt::AlignCenter, QString::number(spec.sourceIndex + 1));
-        item->setIcon(QIcon(placeholder));
+        item->setIcon(m_placeholderIcon);
     }
+}
+
+void OrganizePagesDialog::cacheThumbnail(int pageIndex, const QImage& image) {
+    auto existing = m_rawThumbnails.find(pageIndex);
+    if (existing != m_rawThumbnails.end()) {
+        existing->second.first = image;
+        m_thumbnailLru.splice(m_thumbnailLru.begin(), m_thumbnailLru, existing->second.second);
+        return;
+    }
+    while (m_rawThumbnails.size() >= kMaxCachedThumbnails && !m_thumbnailLru.empty()) {
+        const int evictPage = m_thumbnailLru.back();
+        m_thumbnailLru.pop_back();
+        m_rawThumbnails.erase(evictPage);
+    }
+    m_thumbnailLru.push_front(pageIndex);
+    m_rawThumbnails.emplace(pageIndex, std::make_pair(image, m_thumbnailLru.begin()));
+}
+
+void OrganizePagesDialog::injectThumbnailForTesting(int pageIndex, const QImage& image) {
+    m_requestedThumbnails.insert(pageIndex);
+    onThumbnailReady(pageIndex, image);
 }
 
 std::vector<int> OrganizePagesDialog::selectedRowsDescending() const {
@@ -237,7 +260,7 @@ void OrganizePagesDialog::updateControls() {
 }
 
 void OrganizePagesDialog::requestVisibleThumbnails() {
-    if (!m_viewer || m_listWidget->count() == 0) {
+    if (!m_viewer || m_organizeTag == 0 || m_listWidget->count() == 0) {
         return;
     }
     const QRect vpRect = m_listWidget->viewport()->rect();
@@ -248,13 +271,15 @@ void OrganizePagesDialog::requestVisibleThumbnails() {
 
     int startIndex = 0;
     int endIndex = m_listWidget->count() - 1;
-    if (hasLayout && m_listWidget->verticalScrollBar()) {
+    if (m_listWidget->verticalScrollBar()) {
         const int itemH = std::max(1, m_listWidget->gridSize().height());
         const int itemW = std::max(1, m_listWidget->gridSize().width());
-        const int cols = std::max(1, vpRect.width() / itemW);
+        const int vpW = hasLayout ? vpRect.width() : 720;
+        const int vpH = hasLayout ? vpRect.height() : 420;
+        const int cols = std::max(1, vpW / itemW);
         const int scrollY = m_listWidget->verticalScrollBar()->value();
         const int startRow = std::max(0, (scrollY - 250) / itemH);
-        const int endRow = (scrollY + vpRect.height() + 250) / itemH + 1;
+        const int endRow = (scrollY + vpH + 250) / itemH + 1;
         startIndex = std::clamp(startRow * cols, 0, m_listWidget->count() - 1);
         endIndex = std::clamp(endRow * cols + cols, startIndex, m_listWidget->count() - 1);
     }
@@ -269,7 +294,7 @@ void OrganizePagesDialog::requestVisibleThumbnails() {
             const int srcIdx = it->data(Qt::UserRole).toInt();
             if (m_rawThumbnails.find(srcIdx) == m_rawThumbnails.end() &&
                 m_requestedThumbnails.insert(srcIdx).second) {
-                m_viewer->requestUnrotatedThumbnail(srcIdx, 128);
+                m_viewer->requestUnrotatedThumbnail(srcIdx, 128, m_organizeTag);
             }
         }
     }
@@ -280,7 +305,7 @@ void OrganizePagesDialog::onThumbnailReady(int pageIndex, const QImage& image) {
         return;
     }
     m_requestedThumbnails.erase(pageIndex);
-    m_rawThumbnails[pageIndex] = image;
+    cacheThumbnail(pageIndex, image);
 
     const auto& specs = m_plan.pageSpecs();
     for (int i = 0; i < m_listWidget->count() && i < static_cast<int>(specs.size()); ++i) {

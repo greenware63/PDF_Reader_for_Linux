@@ -263,8 +263,9 @@ public:
     QString pageLabel(int pageIndex) const;
     const std::vector<QString>& pageLabels() const noexcept { return m_pageLabels; }
     void requestThumbnail(int pageIndex, int targetWidth = 140);
-    void requestUnrotatedThumbnail(int pageIndex, int targetWidth = 128);
-    void setOrganizeThumbnailMode(bool active) noexcept { m_organizeThumbnailMode = active; }
+    uint64_t beginOrganizeThumbnailSession() noexcept;
+    void endOrganizeThumbnailSession(uint64_t tag) noexcept;
+    void requestUnrotatedThumbnail(int pageIndex, int targetWidth, uint64_t requestTag);
     // Redaction APIs
     bool isRedactionMode() const noexcept { return m_redactionController.isMode(); }
     void setRedactionMode(bool enabled);
@@ -384,7 +385,8 @@ private:
 
     bool m_hasDocument{false};
     bool m_outlineRequestPending{false};
-    bool m_organizeThumbnailMode{false};
+    uint64_t m_activeOrganizeTag{0};
+    uint64_t m_nextOrganizeTag{1};
     int m_pageCount{0};
     int64_t m_currentDocumentId{1};
     uint64_t m_currentGeneration{1};

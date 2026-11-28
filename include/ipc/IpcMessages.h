@@ -197,6 +197,7 @@ struct ThumbnailRequest {
     int pageIndex{0};
     int targetWidth{140};
     int rotation{0};
+    uint64_t requestTag{0};
 };
 
 struct ThumbnailResponse {
@@ -206,11 +207,13 @@ struct ThumbnailResponse {
     int height{0};
     int stride{0};
     QByteArray pixelData;
+    uint64_t requestTag{0};
 };
 
 struct ThumbnailFailedResponse {
     int64_t documentId{0};
     int pageIndex{0};
+    uint64_t requestTag{0};
 };
 
 struct RenderPageRequest {

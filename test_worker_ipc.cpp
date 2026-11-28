@@ -455,7 +455,7 @@ int main(int argc, char* argv[]) {
 
     // --- TEST 5.1: Thumbnail Rendering over IPC ---
     std::cout << "[TEST 5.1] Testing page thumbnail rendering over IPC..." << std::endl;
-    pdf::ipc::ThumbnailRequest thumbReq{1, 0, 140};
+    pdf::ipc::ThumbnailRequest thumbReq{1, 0, 140, 0, 4242};
     sendPacket(pdf::ipc::MessageType::ThumbnailRequest, pdf::ipc::serialize(thumbReq));
 
     bool gotThumbResp = waitFor([&]() {
@@ -469,7 +469,8 @@ int main(int argc, char* argv[]) {
     }
 
     pdf::ipc::ThumbnailResponse thumbResp;
-    if (!pdf::ipc::deserialize(msgPayload, thumbResp) || thumbResp.width <= 0 || thumbResp.height <= 0 || thumbResp.pixelData.isEmpty()) {
+    if (!pdf::ipc::deserialize(msgPayload, thumbResp) || thumbResp.width <= 0 || thumbResp.height <= 0 ||
+        thumbResp.pixelData.isEmpty() || thumbResp.requestTag != 4242) {
         std::cerr << "[FAIL] Invalid ThumbnailResponse received over IPC." << std::endl;
         worker.kill();
         return 1;
@@ -4316,8 +4317,8 @@ int main(int argc, char* argv[]) {
     // --- TEST 44: Page Organization over IPC (protocol v15) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 15) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 15 for OrganizePages" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 16) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 16" << std::endl;
             return 1;
         }
 

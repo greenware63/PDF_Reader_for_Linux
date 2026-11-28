@@ -572,7 +572,7 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
         case ipc::MessageType::ThumbnailRequest: {
             ipc::ThumbnailRequest req;
             if (ipc::deserialize(payload, req)) {
-                m_engineWorker.requestThumbnail(req.documentId, req.pageIndex, req.targetWidth, req.rotation);
+                m_engineWorker.requestThumbnail(req.documentId, req.pageIndex, req.targetWidth, req.rotation, req.requestTag);
             }
             break;
         }
@@ -956,7 +956,7 @@ void WorkerServer::onSearchCompleted(int64_t documentId, int64_t searchId, int t
     sendPacket(ipc::MessageType::SearchCompletedResponse, ipc::serialize(resp));
 }
 
-void WorkerServer::onThumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer) {
+void WorkerServer::onThumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer, uint64_t requestTag) {
     ipc::ThumbnailResponse resp;
     resp.documentId = documentId;
     resp.pageIndex = pageIndex;
@@ -964,11 +964,12 @@ void WorkerServer::onThumbnailReady(int64_t documentId, int pageIndex, const pdf
     resp.height = buffer.height();
     resp.stride = static_cast<int>(buffer.stride());
     resp.pixelData = QByteArray(reinterpret_cast<const char*>(buffer.data()), static_cast<qsizetype>(buffer.sizeBytes()));
+    resp.requestTag = requestTag;
     sendPacket(ipc::MessageType::ThumbnailResponse, ipc::serialize(resp));
 }
 
-void WorkerServer::onThumbnailFailed(int64_t documentId, int pageIndex) {
-    ipc::ThumbnailFailedResponse resp{documentId, pageIndex};
+void WorkerServer::onThumbnailFailed(int64_t documentId, int pageIndex, uint64_t requestTag) {
+    ipc::ThumbnailFailedResponse resp{documentId, pageIndex, requestTag};
     sendPacket(ipc::MessageType::ThumbnailFailedResponse, ipc::serialize(resp));
 }
 
