@@ -19,6 +19,24 @@
 #include <iostream>
 #include <sys/stat.h>
 
+template <typename W>
+concept HasConsentPromptSetter = requires(W& w) { w.setOrganizeConsentPromptForTesting({}); };
+
+template <typename W>
+concept HasBeforeValidationHookSetter = requires(W& w) { w.setOrganizeBeforeValidationHookForTesting({}); };
+
+#ifdef PDF_WORKER_TEST_HOOKS
+static_assert(HasConsentPromptSetter<ui::MainWindow>,
+              "setOrganizeConsentPromptForTesting must exist when PDF_WORKER_TEST_HOOKS is defined");
+static_assert(HasBeforeValidationHookSetter<ui::MainWindow>,
+              "setOrganizeBeforeValidationHookForTesting must exist when PDF_WORKER_TEST_HOOKS is defined");
+#else
+static_assert(!HasConsentPromptSetter<ui::MainWindow>,
+              "setOrganizeConsentPromptForTesting must be compiled out of Shipping builds");
+static_assert(!HasBeforeValidationHookSetter<ui::MainWindow>,
+              "setOrganizeBeforeValidationHookForTesting must be compiled out of Shipping builds");
+#endif
+
 namespace {
 
 bool waitForLoaded(ui::PdfViewerWidget* viewer, int timeoutMs = 10000) {
@@ -254,71 +272,103 @@ int main(int argc, char** argv) {
         win.currentViewer()->closeDocument();
     }
     {
-        // Signed -> cancel writes nothing; consent retries once and succeeds
+        // Signed -> SignedNotAcknowledged -> explicit allowInvalidateSignatures retry (runs in all builds)
         ui::MainWindow win;
         win.currentViewer()->openDocument(signedPdf);
         if (!waitForLoaded(win.currentViewer())) {
             std::cerr << "[FAIL] Failed to open signedPdf" << std::endl;
             return 1;
         }
+        const QString signedOutPath = tempDir.filePath(QStringLiteral("signed_org.pdf"));
+        ui::MainWindow::OrganizeOutcome signedOut;
+        if (win.organizeDocumentToFile(signedOutPath, {{0, 0}}, {}, &signedOut) ||
+            signedOut.status != pdf::OrganizeStatus::SignedNotAcknowledged) {
+            std::cerr << "[FAIL] Expected SignedNotAcknowledged" << std::endl;
+            return 1;
+        }
+        pdf::OrganizeOptions sigOpts;
+        sigOpts.allowInvalidateSignatures = true;
+        if (!win.organizeDocumentToFile(signedOutPath, {{0, 0}}, sigOpts, &signedOut) ||
+            signedOut.status != pdf::OrganizeStatus::Ok || !QFileInfo::exists(signedOutPath)) {
+            std::cerr << "[FAIL] Signed explicit-flag retry failed" << std::endl;
+            return 1;
+        }
+#ifdef PDF_WORKER_TEST_HOOKS
         const QString signedCancelPath = tempDir.filePath(QStringLiteral("signed_cancel.pdf"));
         int promptCount = 0;
-        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
+        win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus) {
             ++promptCount;
-            return st != pdf::OrganizeStatus::SignedNotAcknowledged ? false : false;
+            return false;
         });
-        ui::MainWindow::OrganizeOutcome signedOut;
         if (win.runOrganizeWithConsent(signedCancelPath, {{0, 0}}, &signedOut) ||
             promptCount != 1 || QFileInfo::exists(signedCancelPath)) {
             std::cerr << "[FAIL] Signed consent cancel did not abort cleanly with 0 files written" << std::endl;
             return 1;
         }
-
         promptCount = 0;
-        const QString signedOutPath = tempDir.filePath(QStringLiteral("signed_org.pdf"));
+        const QString signedConsentPath = tempDir.filePath(QStringLiteral("signed_consent_org.pdf"));
         win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
             ++promptCount;
             return st == pdf::OrganizeStatus::SignedNotAcknowledged;
         });
-        if (!win.runOrganizeWithConsent(signedOutPath, {{0, 0}}, &signedOut) ||
-            promptCount != 1 || signedOut.status != pdf::OrganizeStatus::Ok || !QFileInfo::exists(signedOutPath)) {
+        if (!win.runOrganizeWithConsent(signedConsentPath, {{0, 0}}, &signedOut) ||
+            promptCount != 1 || signedOut.status != pdf::OrganizeStatus::Ok || !QFileInfo::exists(signedConsentPath)) {
             std::cerr << "[FAIL] Signed consent retry failed" << std::endl;
             return 1;
         }
+#else
+        std::cout << "  -> skipped (hooks off): signed consent prompt seam" << std::endl;
+#endif
         win.currentViewer()->closeDocument();
     }
     {
-        // Encrypted -> cancel writes nothing; consent retries once and succeeds
+        // Encrypted -> EncryptedNotAcknowledged -> explicit allowDecrypt retry (runs in all builds)
         ui::MainWindow win;
         win.currentViewer()->openDocument(r4AllowedPdf, QStringLiteral("userpw"));
         if (!waitForLoaded(win.currentViewer())) {
             std::cerr << "[FAIL] Failed to open r4AllowedPdf" << std::endl;
             return 1;
         }
+        const QString encOutPath = tempDir.filePath(QStringLiteral("enc_org.pdf"));
+        ui::MainWindow::OrganizeOutcome encOut;
+        if (win.organizeDocumentToFile(encOutPath, {{0, 0}}, {}, &encOut) ||
+            encOut.status != pdf::OrganizeStatus::EncryptedNotAcknowledged) {
+            std::cerr << "[FAIL] Expected EncryptedNotAcknowledged" << std::endl;
+            return 1;
+        }
+        pdf::OrganizeOptions decOpts;
+        decOpts.allowDecrypt = true;
+        if (!win.organizeDocumentToFile(encOutPath, {{0, 0}}, decOpts, &encOut) ||
+            encOut.status != pdf::OrganizeStatus::Ok || !encOut.catalogEntriesDropped) {
+            std::cerr << "[FAIL] Encrypted explicit-flag retry failed or catalogEntriesDropped=false" << std::endl;
+            return 1;
+        }
+#ifdef PDF_WORKER_TEST_HOOKS
         const QString encCancelPath = tempDir.filePath(QStringLiteral("enc_cancel.pdf"));
         int promptCount = 0;
         win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus) {
             ++promptCount;
             return false;
         });
-        ui::MainWindow::OrganizeOutcome encOut;
         if (win.runOrganizeWithConsent(encCancelPath, {{0, 0}}, &encOut) ||
             promptCount != 1 || QFileInfo::exists(encCancelPath)) {
             std::cerr << "[FAIL] Encrypted consent cancel did not abort cleanly with 0 files written" << std::endl;
             return 1;
         }
-
         promptCount = 0;
-        const QString encOutPath = tempDir.filePath(QStringLiteral("enc_org.pdf"));
+        const QString encConsentPath = tempDir.filePath(QStringLiteral("enc_consent_org.pdf"));
         win.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus st) {
             ++promptCount;
             return st == pdf::OrganizeStatus::EncryptedNotAcknowledged;
         });
-        if (!win.runOrganizeWithConsent(encOutPath, {{0, 0}}, &encOut) ||
+        if (!win.runOrganizeWithConsent(encConsentPath, {{0, 0}}, &encOut) ||
             promptCount != 1 || encOut.status != pdf::OrganizeStatus::Ok || !encOut.catalogEntriesDropped) {
             std::cerr << "[FAIL] Encrypted consent retry failed or catalogEntriesDropped=false" << std::endl;
             return 1;
         }
+#else
+        std::cout << "  -> skipped (hooks off): encrypted consent prompt seam" << std::endl;
+#endif
         win.currentViewer()->closeDocument();
     }
 
@@ -361,9 +411,11 @@ int main(int argc, char** argv) {
         bool checkedWhileBusy = false;
         bool closeRefused = false;
         bool tabCloseRefused = false;
+#ifdef PDF_WORKER_TEST_HOOKS
         bool checkedBeforeValidation = false;
         bool valCloseRefused = false;
         bool valTabCloseRefused = false;
+#endif
 
         auto verifyBusyRefusesClose = [&](bool& cRefused, bool& tRefused) {
             const int beforeTabs = win.documentTabs()->count();
@@ -380,28 +432,36 @@ int main(int argc, char** argv) {
                 verifyBusyRefusesClose(closeRefused, tabCloseRefused);
             }
         });
+#ifdef PDF_WORKER_TEST_HOOKS
         win.setOrganizeBeforeValidationHookForTesting([&]() {
             if (win.isWorkerBusy()) {
                 checkedBeforeValidation = true;
                 verifyBusyRefusesClose(valCloseRefused, valTabCloseRefused);
             }
         });
+#else
+        std::cout << "  -> skipped (hooks off): pre-validation busy-guard hook" << std::endl;
+#endif
 
         ui::MainWindow::OrganizeOutcome busyOut;
         if (!win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("busy_out.pdf")), specs, {}, &busyOut)) {
             std::cerr << "[FAIL] busy_10k organizeDocumentToFile failed: " << busyOut.errorMessage.toStdString() << std::endl;
             return 1;
         }
-        if (!checkedWhileBusy || !closeRefused || !tabCloseRefused ||
-            !checkedBeforeValidation || !valCloseRefused || !valTabCloseRefused) {
+        if (!checkedWhileBusy || !closeRefused || !tabCloseRefused) {
             std::cerr << "[FAIL] Busy guard check failed (checked=" << checkedWhileBusy
                       << ", closeRefused=" << closeRefused
-                      << ", tabCloseRefused=" << tabCloseRefused
-                      << ", valChecked=" << checkedBeforeValidation
+                      << ", tabCloseRefused=" << tabCloseRefused << ")" << std::endl;
+            return 1;
+        }
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (!checkedBeforeValidation || !valCloseRefused || !valTabCloseRefused) {
+            std::cerr << "[FAIL] Pre-validation busy guard check failed (valChecked=" << checkedBeforeValidation
                       << ", valCloseRefused=" << valCloseRefused
                       << ", valTabCloseRefused=" << valTabCloseRefused << ")" << std::endl;
             return 1;
         }
+#endif
 
         std::cout << "[5] Testing 10,000-page OrganizePagesDialog responsiveness & LRU cache bound..." << std::endl;
         {
@@ -479,16 +539,45 @@ int main(int argc, char** argv) {
         viewer.closeDocument();
     }
 
-    std::cout << "[7] Testing validateOrganizedOutput rejects truncated/corrupt/wrong-page-count files..." << std::endl;
+    std::cout << "[7] Testing validateOrganizedOutput (<16B, early-%%EOF tail check, corrupt PDF)..." << std::endl;
     {
+        // < 16 bytes
+        const QString tinyPdf = tempDir.filePath(QStringLiteral("tiny.pdf"));
+        {
+            QFile f(tinyPdf);
+            if (!f.open(QIODevice::WriteOnly)) return 1;
+            f.write("%PDF-1.4\n%%EOF\n"); // 15 bytes
+        }
+        QByteArray bytes;
+        QString err;
+        if (ui::MainWindow::validateOrganizedOutput(tinyPdf, static_cast<uint64_t>(QFileInfo(tinyPdf).size()), 1, bytes, &err) ||
+            !err.contains(QStringLiteral("PDF structure validation"))) {
+            std::cerr << "[FAIL] validateOrganizedOutput failed <16-byte structure check (err=" << err.toStdString() << ")" << std::endl;
+            return 1;
+        }
+
+        // Only %%EOF is near the start, followed by 4 KB of trailing data (outside final 1024 bytes)
+        const QString earlyEofPdf = tempDir.filePath(QStringLiteral("early_eof.pdf"));
+        {
+            QFile f(earlyEofPdf);
+            if (!f.open(QIODevice::WriteOnly)) return 1;
+            f.write("%PDF-1.4\n%%EOF\n");
+            f.write(QByteArray(4096, ' '));
+        }
+        err.clear();
+        if (ui::MainWindow::validateOrganizedOutput(earlyEofPdf, static_cast<uint64_t>(QFileInfo(earlyEofPdf).size()), 1, bytes, &err) ||
+            !err.contains(QStringLiteral("PDF structure validation"))) {
+            std::cerr << "[FAIL] validateOrganizedOutput failed tail %%EOF structure check (err=" << err.toStdString() << ")" << std::endl;
+            return 1;
+        }
+
         const QString badPdf = tempDir.filePath(QStringLiteral("corrupt.pdf"));
         {
             QFile f(badPdf);
             if (!f.open(QIODevice::WriteOnly)) return 1;
             f.write("%PDF-1.4\ngarbage\n%%EOF\n");
         }
-        QByteArray bytes;
-        QString err;
+        err.clear();
         if (ui::MainWindow::validateOrganizedOutput(badPdf, static_cast<uint64_t>(QFileInfo(badPdf).size()), 1, bytes, &err)) {
             std::cerr << "[FAIL] validateOrganizedOutput accepted corrupt PDF" << std::endl;
             return 1;
