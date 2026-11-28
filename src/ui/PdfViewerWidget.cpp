@@ -100,18 +100,26 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::searchProgress, this, &PdfViewerWidget::onSearchProgress);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::searchCompleted, this, &PdfViewerWidget::onSearchCompleted);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::thumbnailReady, this,
-            [this](int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer) {
+            [this](int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer, uint64_t requestTag) {
                 if (documentId == m_currentDocumentId && buffer.isValid()) {
                     QImage img(reinterpret_cast<const uchar*>(buffer.data()),
                                buffer.width(), buffer.height(), static_cast<qsizetype>(buffer.stride()),
                                QImage::Format_RGB32);
-                    Q_EMIT thumbnailReady(pageIndex, img.copy());
+                    if (requestTag == 0) {
+                        Q_EMIT thumbnailReady(pageIndex, img.copy());
+                    } else if (m_activeOrganizeTag != 0 && requestTag == m_activeOrganizeTag) {
+                        Q_EMIT organizeThumbnailReady(pageIndex, img.copy());
+                    }
                 }
             });
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::thumbnailFailed, this,
-            [this](int64_t documentId, int pageIndex) {
+            [this](int64_t documentId, int pageIndex, uint64_t requestTag) {
                 if (documentId == m_currentDocumentId) {
-                    Q_EMIT thumbnailFailed(pageIndex);
+                    if (requestTag == 0) {
+                        Q_EMIT thumbnailFailed(pageIndex);
+                    } else if (m_activeOrganizeTag != 0 && requestTag == m_activeOrganizeTag) {
+                        Q_EMIT organizeThumbnailFailed(pageIndex);
+                    }
                 }
             });
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::formFieldsReady, this,
@@ -538,7 +546,27 @@ QString PdfViewerWidget::pageLabel(int pageIndex) const {
 
 void PdfViewerWidget::requestThumbnail(int pageIndex, int targetWidth) {
     if (m_hasDocument && pageIndex >= 0 && pageIndex < m_pageCount) {
-        m_renderWorker.requestThumbnail(m_currentDocumentId, pageIndex, targetWidth, rotation());
+        m_renderWorker.requestThumbnail(m_currentDocumentId, pageIndex, targetWidth, rotation(), 0);
+    }
+}
+
+uint64_t PdfViewerWidget::beginOrganizeThumbnailSession() noexcept {
+    m_activeOrganizeTag = m_nextOrganizeTag++;
+    if (m_activeOrganizeTag == 0) {
+        m_activeOrganizeTag = m_nextOrganizeTag++;
+    }
+    return m_activeOrganizeTag;
+}
+
+void PdfViewerWidget::endOrganizeThumbnailSession(uint64_t tag) noexcept {
+    if (m_activeOrganizeTag == tag) {
+        m_activeOrganizeTag = 0;
+    }
+}
+
+void PdfViewerWidget::requestUnrotatedThumbnail(int pageIndex, int targetWidth, uint64_t requestTag) {
+    if (m_hasDocument && pageIndex >= 0 && pageIndex < m_pageCount && requestTag != 0) {
+        m_renderWorker.requestThumbnail(m_currentDocumentId, pageIndex, targetWidth, 0, requestTag);
     }
 }
 

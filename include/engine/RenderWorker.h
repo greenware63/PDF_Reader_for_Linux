@@ -100,7 +100,7 @@ public:
      * @brief Requests rendering a miniature thumbnail for the given page.
      * Delivered via thumbnailReady() or thumbnailFailed().
      */
-    void requestThumbnail(int64_t documentId, int pageIndex, int targetWidth = 140, int rotation = 0);
+    void requestThumbnail(int64_t documentId, int pageIndex, int targetWidth = 140, int rotation = 0, uint64_t requestTag = 0);
 
     /**
      * @brief Requests high-resolution rendering of a full page for printing or export.
@@ -323,8 +323,8 @@ Q_SIGNALS:
     /// Emitted when the document outline (bookmarks) has been extracted.
     void documentOutlineReady(int64_t documentId, const std::vector<pdf::OutlineItem>& outline);
     /// Emitted when thumbnail rendering completes.
-    void thumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
-    void thumbnailFailed(int64_t documentId, int pageIndex);
+    void thumbnailReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer, uint64_t requestTag);
+    void thumbnailFailed(int64_t documentId, int pageIndex, uint64_t requestTag);
     /// Emitted when full page rendering for printing completes.
     void printPageReady(int64_t documentId, int pageIndex, const pdf::PixelBuffer& buffer);
     void printPageFailed(int64_t documentId, int pageIndex);

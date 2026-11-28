@@ -1043,7 +1043,8 @@ QDataStream& operator<<(QDataStream& out, const ThumbnailRequest& req) {
     out << static_cast<qint64>(req.documentId)
         << static_cast<qint32>(req.pageIndex)
         << static_cast<qint32>(req.targetWidth)
-        << static_cast<qint32>(req.rotation);
+        << static_cast<qint32>(req.rotation)
+        << static_cast<quint64>(req.requestTag);
     return out;
 }
 
@@ -1052,11 +1053,13 @@ QDataStream& operator>>(QDataStream& in, ThumbnailRequest& req) {
     qint32 pIdx = 0;
     qint32 tW = 0;
     qint32 rot = 0;
-    in >> docId >> pIdx >> tW >> rot;
+    quint64 tag = 0;
+    in >> docId >> pIdx >> tW >> rot >> tag;
     req.documentId = docId;
     req.pageIndex = pIdx;
     req.targetWidth = tW;
     req.rotation = rot;
+    req.requestTag = tag;
     return in;
 }
 
@@ -1067,35 +1070,41 @@ QDataStream& operator<<(QDataStream& out, const ThumbnailResponse& res) {
         << static_cast<qint32>(res.width)
         << static_cast<qint32>(res.height)
         << static_cast<qint32>(res.stride)
-        << res.pixelData;
+        << res.pixelData
+        << static_cast<quint64>(res.requestTag);
     return out;
 }
 
 QDataStream& operator>>(QDataStream& in, ThumbnailResponse& res) {
     qint64 docId = 0;
     qint32 pIdx = 0, w = 0, h = 0, s = 0;
-    in >> docId >> pIdx >> w >> h >> s >> res.pixelData;
+    quint64 tag = 0;
+    in >> docId >> pIdx >> w >> h >> s >> res.pixelData >> tag;
     res.documentId = docId;
     res.pageIndex = pIdx;
     res.width = w;
     res.height = h;
     res.stride = s;
+    res.requestTag = tag;
     return in;
 }
 
 // ThumbnailFailedResponse
 QDataStream& operator<<(QDataStream& out, const ThumbnailFailedResponse& res) {
     out << static_cast<qint64>(res.documentId)
-        << static_cast<qint32>(res.pageIndex);
+        << static_cast<qint32>(res.pageIndex)
+        << static_cast<quint64>(res.requestTag);
     return out;
 }
 
 QDataStream& operator>>(QDataStream& in, ThumbnailFailedResponse& res) {
     qint64 docId = 0;
     qint32 pIdx = 0;
-    in >> docId >> pIdx;
+    quint64 tag = 0;
+    in >> docId >> pIdx >> tag;
     res.documentId = docId;
     res.pageIndex = pIdx;
+    res.requestTag = tag;
     return in;
 }
 

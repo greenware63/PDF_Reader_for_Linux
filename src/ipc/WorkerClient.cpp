@@ -928,13 +928,13 @@ void WorkerClient::killWorkerForTesting() {
     }
 }
 
-void WorkerClient::requestThumbnail(int64_t documentId, int pageIndex, int targetWidth, int rotation) {
+void WorkerClient::requestThumbnail(int64_t documentId, int pageIndex, int targetWidth, int rotation, uint64_t requestTag) {
     if (m_stopping || m_failureReported) {
-        Q_EMIT thumbnailFailed(documentId, pageIndex);
+        Q_EMIT thumbnailFailed(documentId, pageIndex, requestTag);
         return;
     }
     sendMessage(MessageType::ThumbnailRequest,
-                serialize(ThumbnailRequest{documentId, pageIndex, targetWidth, rotation}));
+                serialize(ThumbnailRequest{documentId, pageIndex, targetWidth, rotation, requestTag}));
 }
 
 void WorkerClient::requestPrintPage(int64_t documentId, int pageIndex, double scale, double dpr, int rotation) {
@@ -1636,7 +1636,7 @@ void WorkerClient::dispatchMessage(MessageType type, const QByteArray& payload) 
                         height <= MAX_THUMBNAIL_BYTES / stride &&
                         stride * height <= static_cast<size_t>(response.pixelData.size());
                     if (!validSize) {
-                        Q_EMIT thumbnailFailed(response.documentId, response.pageIndex);
+                        Q_EMIT thumbnailFailed(response.documentId, response.pageIndex, response.requestTag);
                         break;
                     }
 
@@ -1647,12 +1647,12 @@ void WorkerClient::dispatchMessage(MessageType type, const QByteArray& payload) 
                                         response.pixelData.constData() + static_cast<size_t>(row) * stride,
                                         rowBytes);
                         }
-                        Q_EMIT thumbnailReady(response.documentId, response.pageIndex, buf);
+                        Q_EMIT thumbnailReady(response.documentId, response.pageIndex, buf, response.requestTag);
                     } else {
-                        Q_EMIT thumbnailFailed(response.documentId, response.pageIndex);
+                        Q_EMIT thumbnailFailed(response.documentId, response.pageIndex, response.requestTag);
                     }
                 } else {
-                    Q_EMIT thumbnailFailed(response.documentId, response.pageIndex);
+                    Q_EMIT thumbnailFailed(response.documentId, response.pageIndex, response.requestTag);
                 }
             }
             break;
@@ -1660,7 +1660,7 @@ void WorkerClient::dispatchMessage(MessageType type, const QByteArray& payload) 
         case MessageType::ThumbnailFailedResponse: {
             ThumbnailFailedResponse response;
             if (deserialize(payload, response)) {
-                Q_EMIT thumbnailFailed(response.documentId, response.pageIndex);
+                Q_EMIT thumbnailFailed(response.documentId, response.pageIndex, response.requestTag);
             }
             break;
         }
