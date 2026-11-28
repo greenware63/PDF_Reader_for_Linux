@@ -2058,8 +2058,10 @@ bool MainWindow::validateOrganizedOutput(const QString& filePath,
         return false;
     }
     outBytes = f.readAll();
-    if (outBytes.isEmpty() || static_cast<uint64_t>(outBytes.size()) != expectedBytes ||
-        !outBytes.startsWith("%PDF-") || !outBytes.contains("%%EOF")) {
+    const qsizetype tailStart = std::max<qsizetype>(0, outBytes.size() - 1024);
+    const bool hasEofNearEnd = outBytes.indexOf("%%EOF", tailStart) >= 0;
+    if (outBytes.size() < 16 || static_cast<uint64_t>(outBytes.size()) != expectedBytes ||
+        !outBytes.startsWith("%PDF-") || !hasEofNearEnd) {
         if (error) *error = tr("Organized output failed PDF structure validation.");
         outBytes.clear();
         return false;
@@ -2161,9 +2163,11 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         return finish(false);
     }
 
+#ifdef PDF_WORKER_TEST_HOOKS
     if (m_organizeBeforeValidationHookForTesting) {
         m_organizeBeforeValidationHookForTesting();
     }
+#endif
 
     // Validate the worker's output before reading/committing fresh bytes.
     if (!tempFile.flush()) {
@@ -2216,9 +2220,11 @@ bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
     bool ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
 
     auto askConsent = [this](pdf::OrganizeStatus status) -> bool {
+#ifdef PDF_WORKER_TEST_HOOKS
         if (m_organizeConsentPromptForTesting) {
             return m_organizeConsentPromptForTesting(status);
         }
+#endif
         if (status == pdf::OrganizeStatus::SignedNotAcknowledged) {
             return QMessageBox::warning(
                        this,
