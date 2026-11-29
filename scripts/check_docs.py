@@ -8,7 +8,11 @@ Validates that:
 3. Shape-based check: every backtick span in docs/*.md matching a test-title shape
    appears verbatim in a test source (test_*.cpp, tests/**/*.cpp, tests/**/*.py)
    or as a CTest name in CMakeLists.txt.
-4. Vacuity guard: prints verified citation counts per doc and fails if
+4. README CTest suite table matches all CTest names registered in CMakeLists.txt
+   1:1 (with a vacuity guard on matched count).
+5. README Docs Index lists every docs/*.md file.
+6. README contains no hard-coded test or suite counts (e.g. "N Tests", "N CTest Entries").
+7. Vacuity guard: prints verified citation counts per doc and fails if
    docs/threat_model.md has zero verified citations.
 """
 
@@ -25,6 +29,43 @@ TEST_TITLE_SHAPE_RE = re.compile(
 LINE_CITE_RE = re.compile(
     r'([A-Za-z0-9_./-]+\.(?:cpp|h|hpp|py|txt|md|yml|yaml|sh|cmake):\d+|#L\d+)'
 )
+
+TEST_COUNT_RE = re.compile(
+    r'\b\d[\d,]*\+?\s+(?:(?:ctest|unit|integration|fuzz|automated|total)\s+)?'
+    r'(?:tests?|test\s+(?:cases?|sections?|suites?|entries)|ctest\s+(?:entries|suites?|tests?)|suites?)\b',
+    re.IGNORECASE,
+)
+
+
+def parse_readme_suite_table(readme_text):
+    """Extract suite names from the README CTest suite table (`| Suite | ... |`)."""
+    lines = readme_text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r'^\|\s*Suite\s*\|', line):
+            if i + 1 >= len(lines) or not re.match(r'^\|\s*[: -]+(?:\|\s*[: -]+)*\|?\s*$', lines[i + 1]):
+                return None
+            suites = []
+            for row in lines[i + 2:]:
+                stripped = row.strip()
+                if not stripped.startswith('|'):
+                    break
+                cols = [c.strip() for c in stripped.split('|')[1:-1]]
+                if cols:
+                    name = cols[0].strip('`* ').strip()
+                    if name:
+                        suites.append(name)
+            return suites
+    return None
+
+
+def extract_readme_docs_index(readme_text):
+    """Return text of the `## Docs Index` section (up to the next `## ` heading)."""
+    m = re.search(r'^##\s+Docs Index\s*$', readme_text, re.MULTILINE)
+    if not m:
+        return None
+    rest = readme_text[m.end():]
+    next_h2 = re.search(r'^##\s+', rest, re.MULTILINE)
+    return rest[:next_h2.start()] if next_h2 else rest
 
 
 def extract_paren_group(text, open_idx):
@@ -146,7 +187,79 @@ def main():
                 else:
                     verified_counts[rel_doc] += 1
 
-    # 4. Vacuity guard & per-doc summary
+    # 4. README drift guards: CTest suite table, docs index coverage, no hard-coded counts
+    if os.path.exists(readme_path):
+        with open(readme_path, 'r', encoding='utf-8', errors='ignore') as rf:
+            readme_text = rf.read()
+
+        cmake_no_comments = re.sub(r'#.*', '', cmake_text)
+        ctest_names = re.findall(r'add_test\s*\(\s*NAME\s+([A-Za-z0-9_.-]+)\b', cmake_no_comments)
+        if not ctest_names:
+            print("ERROR: Vacuity guard failed — 0 CTest entries parsed from CMakeLists.txt")
+            errors += 1
+
+        table_suites = parse_readme_suite_table(readme_text)
+        if table_suites is None:
+            print("ERROR in README.md: CTest suite table (`| Suite | ... |`) not found")
+            errors += 1
+        else:
+            seen_suites = set()
+            dup_suites = set()
+            for s in table_suites:
+                if s in seen_suites:
+                    dup_suites.add(s)
+                seen_suites.add(s)
+            for d in sorted(dup_suites):
+                print(f"ERROR in README.md: Duplicate suite entry in table: {d}")
+                errors += 1
+
+            ctest_set = set(ctest_names)
+            for expected in ctest_names:
+                if expected not in seen_suites:
+                    print(f"ERROR in README.md: Registered CTest \"{expected}\" missing from suite table")
+                    errors += 1
+            for listed in table_suites:
+                if listed not in ctest_set:
+                    print(f"ERROR in README.md: Suite table entry \"{listed}\" is not registered in CMakeLists.txt")
+                    errors += 1
+
+            matched_suites = len(seen_suites & ctest_set)
+            print(f"Matched README suites against CMakeLists.txt CTest entries: {matched_suites}/{len(ctest_names)}")
+            if matched_suites != len(ctest_names) or len(table_suites) != len(ctest_names):
+                print(
+                    f"ERROR in README.md: CTest suite count mismatch (matched {matched_suites}, "
+                    f"table rows {len(table_suites)}, registered CTest {len(ctest_names)})"
+                )
+                errors += 1
+
+        docs_index = extract_readme_docs_index(readme_text)
+        expected_docs = [os.path.relpath(p, repo_root).replace('\\', '/') for p in doc_files]
+        if not expected_docs:
+            print("ERROR: Vacuity guard failed — 0 docs/*.md files found")
+            errors += 1
+        if docs_index is None:
+            print("ERROR in README.md: `## Docs Index` section not found")
+            errors += 1
+        else:
+            matched_docs = 0
+            for rel_doc in expected_docs:
+                if re.search(rf'(?<![A-Za-z0-9_./-]){re.escape(rel_doc)}(?![A-Za-z0-9_./-])', docs_index):
+                    matched_docs += 1
+                else:
+                    print(f"ERROR in README.md: `{rel_doc}` missing from Docs Index")
+                    errors += 1
+            for cited_doc in sorted(set(re.findall(r'docs/[A-Za-z0-9_.-]+\.md', docs_index))):
+                if cited_doc not in expected_docs:
+                    print(f"ERROR in README.md: Docs Index lists missing file `{cited_doc}`")
+                    errors += 1
+            print(f"Matched README Docs Index entries: {matched_docs}/{len(expected_docs)}")
+
+        for lineno, line in enumerate(readme_text.splitlines(), 1):
+            for m in TEST_COUNT_RE.finditer(line):
+                print(f"ERROR in README.md:{lineno}: Hard-coded test/suite count forbidden: \"{m.group(0)}\"")
+                errors += 1
+
+    # 5. Vacuity guard & per-doc summary
     print("Verified citation counts per doc:")
     for doc_name in sorted(verified_counts):
         print(f"  {doc_name}: {verified_counts[doc_name]}")
