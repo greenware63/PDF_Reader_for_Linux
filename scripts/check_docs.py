@@ -12,7 +12,9 @@ Validates that:
    1:1 (with a vacuity guard on matched count).
 5. README Docs Index lists every docs/*.md file.
 6. README contains no hard-coded test or suite counts (e.g. "N Tests", "N CTest Entries").
-7. Vacuity guard: prints verified citation counts per doc and fails if
+7. Path-existence check: every relative markdown link target and every backticked
+   repo path in README.md and docs/*.md must exist on disk (with a vacuity guard).
+8. Vacuity guard: prints verified citation counts per doc and fails if
    docs/threat_model.md has zero verified citations.
 """
 
@@ -35,6 +37,38 @@ TEST_COUNT_RE = re.compile(
     r'(?:tests?|test\s+(?:cases?|sections?|suites?|entries)|ctest\s+(?:entries|suites?|tests?)|suites?)\b',
     re.IGNORECASE,
 )
+
+MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+
+REPO_ROOT_PREFIX_RE = re.compile(
+    r'^(?:\./)?(?:docs|src|include|tests|scripts|ci|\.github|\.devcontainer|packaging|resources)/[^\s`]+$'
+)
+
+KNOWN_ROOT_FILES = {
+    'README.md',
+    'CMakeLists.txt',
+    'LICENSE',
+    'main.cpp',
+    'sample.pdf',
+    'org.greenware.PDFReader.yaml',
+    'project_status_report.md',
+}
+
+
+def expand_repo_path_token(token):
+    """Expand a backticked repo path token (including `Name.h/.cpp` shorthands) into concrete paths."""
+    clean = token.split('#', 1)[0].strip()
+    if not clean or any(ch in clean for ch in ('*', '{', '<', '>')) or '...' in clean:
+        return []
+    m = re.match(r'^(.+)/([A-Za-z0-9_.-]+)(\.[A-Za-z0-9]+)/(\.[A-Za-z0-9]+)$', clean)
+    if m and REPO_ROOT_PREFIX_RE.match(clean):
+        base = f"{m.group(1)}/{m.group(2)}"
+        return [base + m.group(3), base + m.group(4)]
+    if REPO_ROOT_PREFIX_RE.match(clean):
+        return [clean[2:] if clean.startswith('./') else clean]
+    if clean in KNOWN_ROOT_FILES or re.match(r'^test_[A-Za-z0-9_]+\.cpp$', clean):
+        return [clean]
+    return []
 
 
 def parse_readme_suite_table(readme_text):
@@ -259,7 +293,44 @@ def main():
                 print(f"ERROR in README.md:{lineno}: Hard-coded test/suite count forbidden: \"{m.group(0)}\"")
                 errors += 1
 
-    # 5. Vacuity guard & per-doc summary
+    # 5. Path-existence check across README.md and docs/*.md
+    paths_checked = 0
+    for doc_path in all_scan_files:
+        rel_doc = os.path.relpath(doc_path, repo_root).replace('\\', '/')
+        doc_dir = os.path.dirname(os.path.abspath(doc_path))
+        with open(doc_path, 'r', encoding='utf-8', errors='ignore') as pf:
+            stripped_text = fenced_block_re.sub('', pf.read())
+
+        for m in MD_LINK_RE.finditer(stripped_text):
+            target = m.group(1)
+            if target.startswith(('http://', 'https://', 'mailto:', '#')):
+                continue
+            clean = target.split('#', 1)[0]
+            if not clean:
+                continue
+            resolved = os.path.normpath(os.path.join(doc_dir, clean))
+            paths_checked += 1
+            if not os.path.exists(resolved):
+                print(f"ERROR in {rel_doc}: Broken relative markdown link `{target}`")
+                errors += 1
+
+        for m in inline_span_re.finditer(stripped_text):
+            prefix = stripped_text[max(0, m.start() - 24):m.start()].lower()
+            if 'for example' in prefix:
+                continue
+            for rel_candidate in expand_repo_path_token(m.group(1)):
+                paths_checked += 1
+                full_candidate = os.path.normpath(os.path.join(repo_root, rel_candidate))
+                if not os.path.exists(full_candidate):
+                    print(f"ERROR in {rel_doc}: Nonexistent repo path in backticks: `{m.group(1)}`")
+                    errors += 1
+
+    print(f"Checked README & docs/*.md paths: {paths_checked}")
+    if paths_checked == 0:
+        print("ERROR: Vacuity guard failed — 0 relative links or repo paths checked")
+        errors += 1
+
+    # 6. Vacuity guard & per-doc summary
     print("Verified citation counts per doc:")
     for doc_name in sorted(verified_counts):
         print(f"  {doc_name}: {verified_counts[doc_name]}")
