@@ -412,9 +412,10 @@ void WorkerServer::onReadyRead() {
 }
 
 void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payload, std::vector<int> fds) {
-    // Descriptor policy: only OpenDocumentRequest may carry a descriptor, and exactly one. Anything else is
-    // closed here, before it can be paired with a later request. (Linux only; the vector is always empty
-    // on other platforms.)
+    // Descriptor policy: descriptors are accepted only on OpenDocumentRequest (optional read-only),
+    // SaveDocumentRequest (exactly one writable), and OrganizePagesRequest (exactly one writable).
+    // Anything else is closed here before it can be paired with a later request. (Linux only; the vector
+    // is always empty on other platforms.)
     auto closeAll = [&fds]() {
 #ifdef Q_OS_LINUX
         for (int fd : fds) {

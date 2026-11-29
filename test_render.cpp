@@ -1927,7 +1927,12 @@ int main(int argc, char* argv[]) {
     // Test 18: Document Outline / Bookmarks extraction
     std::cout << "[TEST 18] Testing Document Outline / Bookmarks hierarchical extraction..." << std::endl;
     {
-        std::string outlinePdf = "render_test_outline.pdf";
+        QTemporaryDir outlineTempDir;
+        if (!outlineTempDir.isValid()) {
+            std::cerr << "[FAIL] Test 18: Failed to create temp dir" << std::endl;
+            return 1;
+        }
+        const std::string outlinePdf = outlineTempDir.filePath(QStringLiteral("render_test_outline.pdf")).toStdString();
         generateOutlinePdfFixture(outlinePdf);
 
         auto doc = pdf::createDocument();
@@ -1987,7 +1992,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        const std::string cyclicOutlinePdf = "render_test_cyclic_outline.pdf";
+        const std::string cyclicOutlinePdf = outlineTempDir.filePath(QStringLiteral("render_test_cyclic_outline.pdf")).toStdString();
         generateOutlinePdfFixture(cyclicOutlinePdf, true);
         auto cyclicDoc = pdf::createDocument();
         if (cyclicDoc->loadFromFile(cyclicOutlinePdf) != pdf::DocumentError::None ||
@@ -1995,7 +2000,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "[FAIL] Cyclic outline links were not bounded during extraction." << std::endl;
             return 1;
         }
-        const std::string cyclicChildPdf = "render_test_cyclic_child_outline.pdf";
+        const std::string cyclicChildPdf = outlineTempDir.filePath(QStringLiteral("render_test_cyclic_child_outline.pdf")).toStdString();
         generateOutlinePdfFixture(cyclicChildPdf, false, true);
         auto cyclicChildDoc = pdf::createDocument();
         if (cyclicChildDoc->loadFromFile(cyclicChildPdf) != pdf::DocumentError::None) {
@@ -2009,7 +2014,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Test document with no outline returns empty vector
-        std::string noOutlinePdf = "render_no_outline.pdf";
+        const std::string noOutlinePdf = outlineTempDir.filePath(QStringLiteral("render_no_outline.pdf")).toStdString();
         generateMultiPageFixture(noOutlinePdf);
         auto noOutlineDoc = pdf::createDocument();
         noOutlineDoc->loadFromFile(noOutlinePdf);
@@ -2024,8 +2029,13 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[TEST 19] Testing PDF page labels with and without /PageLabels dictionaries..." << std::endl;
     {
+        QTemporaryDir labelsTempDir;
+        if (!labelsTempDir.isValid()) {
+            std::cerr << "[FAIL] Test 19: Failed to create temp dir" << std::endl;
+            return 1;
+        }
         // 1. Without /PageLabels dictionary: default 1-based decimal labels ("1", "2", "3", "4")
-        std::string noLabelsPdf = "render_no_page_labels.pdf";
+        const std::string noLabelsPdf = labelsTempDir.filePath(QStringLiteral("render_no_page_labels.pdf")).toStdString();
         generateMultiPageFixture(noLabelsPdf);
         auto docNoLabels = pdf::createDocument();
         if (docNoLabels->loadFromFile(noLabelsPdf) != pdf::DocumentError::None) {
@@ -2046,7 +2056,7 @@ int main(int argc, char* argv[]) {
         }
 
         // 2. With /PageLabels dictionary: Roman numerals ("i", "ii") and prefixed decimal ("A-1", "A-2")
-        std::string withLabelsPdf = "render_with_page_labels.pdf";
+        const std::string withLabelsPdf = labelsTempDir.filePath(QStringLiteral("render_with_page_labels.pdf")).toStdString();
         generatePageLabelsPdfFixture(withLabelsPdf);
         auto docWithLabels = pdf::createDocument();
         if (docWithLabels->loadFromFile(withLabelsPdf) != pdf::DocumentError::None) {
@@ -2072,7 +2082,12 @@ int main(int argc, char* argv[]) {
     // Test 20: Rotated whole-page and tile rendering (0, 90, 180, 270 degrees)
     std::cout << "[TEST 20] Testing rotated whole-page, thumbnail, and tile rendering with asymmetric corner-color fixture..." << std::endl;
     {
-        const std::string cornerFixturePath = "corner_color_test.pdf";
+        QTemporaryDir cornerTempDir;
+        if (!cornerTempDir.isValid()) {
+            std::cerr << "[FAIL] Test 20: Failed to create temp dir" << std::endl;
+            return 1;
+        }
+        const std::string cornerFixturePath = cornerTempDir.filePath(QStringLiteral("corner_color_test.pdf")).toStdString();
         generateCornerColorPdfFixture(cornerFixturePath);
 
         auto rotDoc = pdf::createDocument();
