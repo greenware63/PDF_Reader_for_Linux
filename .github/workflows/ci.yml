@@ -2,9 +2,9 @@ name: Linux CI (Release & Sanitizers)
 
 on:
   push:
-    branches: [ main, greenware63-pdf-search-fixes ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, greenware63-pdf-search-fixes ]
+    branches: [ main ]
 
 permissions:
   contents: read

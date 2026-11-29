@@ -451,6 +451,120 @@ def page_org_rich():
     return f.build(cat)
 
 
+def _make_merge_doc(
+    prefix,
+    sizes,
+    outlines=False,
+    labels=False,
+    named_dests=False,
+    widget_page_idx=None,
+    link_first_to_last=False,
+):
+    """Multi-page fixture with unique page dimensions and text markers ('<prefix>-1'...)."""
+    f = Pdf()
+    cat = f.reserve()
+    pages_id = f.reserve()
+    font = f.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    page_ids = [f.reserve() for _ in sizes]
+
+    link_id = None
+    if link_first_to_last and len(page_ids) >= 2:
+        link_id = f.add(
+            b"<< /Type /Annot /Subtype /Link /Rect [72 350 200 380] /Border [0 0 0] /Dest [%d 0 R /Fit] >>"
+            % page_ids[-1]
+        )
+
+    widget_id = None
+    if widget_page_idx is not None:
+        w_page = page_ids[widget_page_idx]
+        widget_id = f.add(
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (%s_field) /V (%s_val) "
+            b"/DA (/Helv 12 Tf 0 g) /Rect [72 260 260 290] /F 4 /P %d 0 R >>"
+            % (prefix.encode("ascii"), prefix.encode("ascii"), w_page)
+        )
+
+    for i, (w, h) in enumerate(sizes):
+        stream = ("BT /F1 18 Tf 72 %d Td (%s-%d) Tj ET" % (h - 72, prefix, i + 1)).encode("ascii")
+        c_id = f.add(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+        annots = []
+        if i == 0 and link_id is not None:
+            annots.append(link_id)
+        if widget_id is not None and i == widget_page_idx:
+            annots.append(widget_id)
+        annots_part = (b" /Annots " + refs(annots)) if annots else b""
+        f.objs[page_ids[i] - 1] = (
+            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R%s >>"
+            % (pages_id, w, h, font, c_id, annots_part)
+        )
+
+    cat_extra = bytearray()
+    if outlines:
+        outlines_id = f.reserve()
+        bm_ids = [f.reserve() for _ in sizes]
+        for i in range(len(sizes)):
+            prev_part = b" /Prev %d 0 R" % bm_ids[i - 1] if i > 0 else b""
+            next_part = b" /Next %d 0 R" % bm_ids[i + 1] if i + 1 < len(sizes) else b""
+            f.objs[bm_ids[i] - 1] = (
+                b"<< /Title (%s Bookmark %d) /Parent %d 0 R%s%s /Dest [%d 0 R /Fit] >>"
+                % (prefix.encode("ascii"), i + 1, outlines_id, prev_part, next_part, page_ids[i])
+            )
+        f.objs[outlines_id - 1] = b"<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count %d >>" % (
+            bm_ids[0], bm_ids[-1], len(sizes)
+        )
+        cat_extra += b" /Outlines %d 0 R" % outlines_id
+
+    if labels:
+        labels_id = f.add(b"<< /Nums [0 << /P (%s-) /S /D >>] >>" % prefix.encode("ascii"))
+        cat_extra += b" /PageLabels %d 0 R" % labels_id
+
+    if named_dests:
+        dests_tree = f.add(
+            b"<< /Names [(%s_DEST_1) [%d 0 R /Fit]] >>" % (prefix.encode("ascii"), page_ids[0])
+        )
+        names_dict = f.add(b"<< /Dests %d 0 R >>" % dests_tree)
+        cat_extra += b" /Names %d 0 R" % names_dict
+
+    if widget_id is not None:
+        acro_id = f.add(
+            b"<< /Fields [%d 0 R] /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv %d 0 R >> >> >>"
+            % (widget_id, font)
+        )
+        cat_extra += b" /AcroForm %d 0 R" % acro_id
+
+    kids = refs(page_ids)
+    f.objs[pages_id - 1] = b"<< /Type /Pages /Kids %s /Count %d >>" % (kids, len(page_ids))
+    f.objs[cat - 1] = b"<< /Type /Catalog /Pages %d 0 R%s >>" % (pages_id, bytes(cat_extra))
+    return f.build(cat)
+
+
+def page_org_merge_a():
+    return _make_merge_doc(
+        "A", [(320, 440), (340, 480), (360, 520)], outlines=True, link_first_to_last=True
+    )
+
+
+def page_org_merge_b():
+    return _make_merge_doc("B", [(380, 540), (410, 560), (430, 580)], outlines=True)
+
+
+def page_org_merge_c():
+    return _make_merge_doc("C", [(450, 620), (470, 640)])
+
+
+def page_org_merge_meta():
+    return _make_merge_doc(
+        "M", [(350, 500), (370, 510)], labels=True, named_dests=True
+    )
+
+
+def page_org_merge_widgets():
+    return _make_merge_doc("W", [(480, 660), (490, 680)], widget_page_idx=1)
+
+
+def page_org_merge_enc():
+    return _make_merge_doc("E", [(510, 700), (530, 720)])
+
+
 def qpdf_encrypt(raw_bytes, out_path, key_bits, extra_flags):
     tmp = out_path + ".tmp.pdf"
     with open(tmp, "wb") as fh:
@@ -487,6 +601,12 @@ FIXTURES = [
     ("page_org_perm_r3_denied.pdf", page_org_rich, (256, ["--assemble=n", "--modify-other=n"])),
     ("page_org_perm_r4_allowed.pdf", page_org_rich, (256, ["--assemble=y", "--modify-other=n"])),
     ("page_org_perm_r2_denied.pdf", page_org_rich, (40, ["--modify=n"])),
+    ("page_org_merge_a.pdf", page_org_merge_a, True),
+    ("page_org_merge_b.pdf", page_org_merge_b, True),
+    ("page_org_merge_c.pdf", page_org_merge_c, True),
+    ("page_org_merge_meta.pdf", page_org_merge_meta, True),
+    ("page_org_merge_widgets.pdf", page_org_merge_widgets, True),
+    ("page_org_merge_enc.pdf", page_org_merge_enc, (256, [])),
 ]
 
 

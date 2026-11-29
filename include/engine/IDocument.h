@@ -164,19 +164,22 @@ public:
     }
 
     /**
-     * @brief Reorders, subsets, and/or rotates pages into a new non-incremental PDF written to writeFd.
+     * @brief Reorders, subsets, rotates, and/or merges pages across documents into a new non-incremental PDF written to writeFd.
      * The live document is never modified.
-     * @param pages Declarative output page list (sourceIndex, rotationDegrees).
+     * @param pages Declarative output page list (sourceIndex, rotationDegrees, sourceId).
      * @param writeFd Writable file descriptor (caller retains ownership).
      * @param options Guard acknowledgment flags.
-     * @param progressCallback Optional heartbeat callback invoked with bytes written.
-     * @return OrganizeResult with status, bytes written, and dangling outline/link counts.
+     * @param progressCallback Optional heartbeat callback invoked per imported batch and during save/scans.
+     * @param secondaryBuffers Optional secondary PDF byte buffers referenced by sourceId 1..K (K <= kMaxSecondarySources).
+     * @return OrganizeResult with status, bytes written, dangling/dropped metadata flags, and outputPath.
      */
-    virtual OrganizeResult organizePages(const std::vector<PageSpec>& pages,
-                                         int writeFd,
-                                         const OrganizeOptions& options = {},
-                                         std::function<void(uint64_t)> progressCallback = nullptr) const {
-        (void)pages; (void)writeFd; (void)options; (void)progressCallback;
+    virtual OrganizeResult organizePages(
+        const std::vector<PageSpec>& pages,
+        int writeFd,
+        const OrganizeOptions& options = {},
+        std::function<void(uint64_t)> progressCallback = nullptr,
+        const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaryBuffers = {}) const {
+        (void)pages; (void)writeFd; (void)options; (void)progressCallback; (void)secondaryBuffers;
         OrganizeResult result;
         result.status = OrganizeStatus::InternalError;
         return result;

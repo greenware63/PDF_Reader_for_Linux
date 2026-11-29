@@ -10,6 +10,8 @@ Generates output PDFs from the application's engine save and export paths:
   6. compat_redacted_export.pdf: Redacted export asserting canary text elimination.
   7. compat_organized_pages.pdf: Reorganized subset/reordered/rotated PDF.
   8. compat_organized_signed.pdf: Reorganized signed PDF verifying signature invalidation.
+  9. compat_merged_2docs.pdf: Cross-document merge (PrimaryScratch, 2 docs).
+ 10. compat_merged_3docs_fresh.pdf: Cross-document merge (FreshCreate, 3 docs).
 
 Runs each produced output through independent external PDF analysis and rendering engines:
   - qpdf --check: structural validation and cross-reference integrity.
@@ -28,6 +30,7 @@ Behavior:
   - Local workstation: Gracefully reports missing tools and skips if environment lacks external dependencies.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -224,12 +227,15 @@ def main():
         ("compat_redacted_export.pdf", "Redacted Document Export"),
         ("compat_organized_pages.pdf", "Organized Pages Subset/Reorder/Rotate"),
         ("compat_organized_signed.pdf", "Organized Signed Document (Invalidated Signature)"),
+        ("compat_merged_2docs.pdf", "Cross-Document Merge (PrimaryScratch, 2 docs)"),
+        ("compat_merged_3docs_fresh.pdf", "Cross-Document Merge (FreshCreate, 3 docs)"),
     ]
 
     failures = []
     redaction_pixel_verified_poppler = False
     redaction_pixel_verified_mupdf = False
     form_value_assertions = 0
+    merge_compat_verified = 0
 
     with tempfile.TemporaryDirectory() as scratch_dir:
         # Step B: Run external tools and deepened assertions on each output
@@ -315,7 +321,22 @@ def main():
                     print("  [PASS] qdf inspection: Flattened page streams contain all three form values")
 
             # 3. pdfinfo
-            code, out, err = run_command([pdfinfo_exe, fpath])
+            merged_specs = {
+                "compat_merged_2docs.pdf": {
+                    "pages": [(410, 560, 0), (320, 440, 0), (380, 540, 90), (360, 520, 180), (430, 580, 0)],
+                    "markers": ["B-2", "A-1", "B-1", "A-3", "B-3"],
+                    "absent": ["A-2"],
+                },
+                "compat_merged_3docs_fresh.pdf": {
+                    "pages": [(470, 640, 0), (430, 580, 0), (380, 540, 0), (450, 620, 90)],
+                    "markers": ["C-2", "B-3", "B-1", "C-1"],
+                    "absent": ["A-1", "A-2", "A-3"],
+                },
+            }
+            pdfinfo_cmd = [pdfinfo_exe, fpath]
+            if fname in merged_specs:
+                pdfinfo_cmd = [pdfinfo_exe, "-f", "1", "-l", str(len(merged_specs[fname]["pages"])), fpath]
+            code, out, err = run_command(pdfinfo_cmd)
             if code != 0 or "Pages:" not in out:
                 print(f"  [FAIL] pdfinfo failed on {fname} (code {code}):\n{err}", file=sys.stderr)
                 failures.append(f"{fname}: pdfinfo failed")
@@ -324,6 +345,24 @@ def main():
                 if fname == "compat_organized_pages.pdf" and "Pages:          3" not in out and "Pages: 3" not in " ".join(out.split()):
                     print(f"  [FAIL] pdfinfo: Expected 3 pages in {fname}, got:\n{out}", file=sys.stderr)
                     failures.append(f"{fname}: expected 3 pages")
+                elif fname in merged_specs:
+                    expected_pages = merged_specs[fname]["pages"]
+                    if f"Pages: {len(expected_pages)}" not in " ".join(out.split()):
+                        print(f"  [FAIL] pdfinfo: Expected {len(expected_pages)} pages in {fname}, got:\n{out}", file=sys.stderr)
+                        failures.append(f"{fname}: expected {len(expected_pages)} pages")
+                    else:
+                        size_ok = True
+                        for idx, (ew, eh, erot) in enumerate(expected_pages, 1):
+                            size_pat = rf"Page\s+{idx}\s+size:\s+{ew}\s+x\s+{eh}\s+pts"
+                            rot_pat = rf"Page\s+{idx}\s+rot:\s+{erot}\b"
+                            if not re.search(size_pat, out) or not re.search(rot_pat, out):
+                                print(f"  [FAIL] pdfinfo: Page {idx} size/rot mismatch in {fname} (expected {ew}x{eh} rot={erot}):\n{out}",
+                                      file=sys.stderr)
+                                failures.append(f"{fname}: page {idx} size/rot mismatch in pdfinfo")
+                                size_ok = False
+                                break
+                        if size_ok:
+                            print(f"  [PASS] pdfinfo: Verified {len(expected_pages)} pages with exact sizes & rotations")
                 else:
                     print(f"  [PASS] pdfinfo: Readable by Poppler ({pages_line[0].strip() if pages_line else 'Pages verified'})")
 
@@ -371,6 +410,21 @@ def main():
                     else:
                         print(f"  [FAIL] pdftotext: Unexpected page markers in {fname}: {out!r}", file=sys.stderr)
                         failures.append(f"{fname}: Unexpected page markers in pdftotext")
+
+                elif fname in merged_specs:
+                    raw_pages = out.split("\x0c")
+                    if raw_pages and raw_pages[-1].strip() == "":
+                        raw_pages = raw_pages[:-1]
+                    got_markers = [p.strip() for p in raw_pages]
+                    exp_markers = merged_specs[fname]["markers"]
+                    absent_markers = merged_specs[fname]["absent"]
+                    if got_markers != exp_markers or any(a in out for a in absent_markers):
+                        print(f"  [FAIL] pdftotext: Page order/markers mismatch in {fname}: got={got_markers!r}, expected={exp_markers!r}",
+                              file=sys.stderr)
+                        failures.append(f"{fname}: Unexpected page order/markers in pdftotext")
+                    else:
+                        merge_compat_verified += 1
+                        print(f"  [PASS] pdftotext: Verified exact page order {got_markers!r}")
 
                 elif fname in ("compat_form_filled.pdf", "compat_form_flattened.pdf"):
                     for val in ("CompatibilityTester", "Germany"):
@@ -506,6 +560,11 @@ def main():
             failures.append(f"form_value_assertions mismatch: expected {expected_form_value_assertions}, ran {form_value_assertions}")
         else:
             print(f"  [PASS] Vacuity guard: {form_value_assertions}/{expected_form_value_assertions} form-value assertions executed")
+        if merge_compat_verified != 2:
+            print(f"  [FAIL] Regression guard: expected 2 merged-PDF checks, ran {merge_compat_verified}!", file=sys.stderr)
+            failures.append(f"merge_compat_verified mismatch: expected 2, ran {merge_compat_verified}")
+        else:
+            print(f"  [PASS] Vacuity guard: {merge_compat_verified}/2 cross-document merge outputs verified")
 
         if failures:
             print("\n====================================================")

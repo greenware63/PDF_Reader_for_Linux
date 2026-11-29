@@ -135,6 +135,19 @@ def main():
         if not fixtures:
             print("Error: generator registry FIXTURES is empty", file=sys.stderr)
             return 1
+        expected_merge_fixtures = {
+            "page_org_merge_a.pdf",
+            "page_org_merge_b.pdf",
+            "page_org_merge_c.pdf",
+            "page_org_merge_meta.pdf",
+            "page_org_merge_widgets.pdf",
+            "page_org_merge_enc.pdf",
+        }
+        present_names = {entry[0] for entry in fixtures}
+        missing_merge = sorted(expected_merge_fixtures - present_names)
+        if missing_merge:
+            print(f"Error: missing expected page-merge fixtures in FIXTURES: {missing_merge}", file=sys.stderr)
+            return 1
 
         mismatches = []
         for name, compress_spec in fixtures:

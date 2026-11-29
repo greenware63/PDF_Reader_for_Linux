@@ -39,10 +39,12 @@ public:
     FlattenResult flatten(FlattenMode mode = FlattenMode::NormalDisplay) override;
     bool saveAsCopy(int writeFd, bool incremental, uint64_t& outBytesWritten,
                     std::function<void(uint64_t)> progressCallback = nullptr) override;
-    OrganizeResult organizePages(const std::vector<PageSpec>& pages,
-                                 int writeFd,
-                                 const OrganizeOptions& options = {},
-                                 std::function<void(uint64_t)> progressCallback = nullptr) const override;
+    OrganizeResult organizePages(
+        const std::vector<PageSpec>& pages,
+        int writeFd,
+        const OrganizeOptions& options = {},
+        std::function<void(uint64_t)> progressCallback = nullptr,
+        const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaryBuffers = {}) const override;
     int signatureCount() const override;
     void close() override;
     bool isOpen() const override { return m_doc != nullptr; }

@@ -1,14 +1,17 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace pdf {
 
 constexpr size_t kMaxOrganizedPages = 10000;
+constexpr size_t kMaxSecondarySources = 8;
 
 struct PageSpec {
     int sourceIndex{0};
     int rotationDegrees{0}; // 0, 90, 180, or 270 (added to existing page rotation)
+    int sourceId{0};        // 0 = primary open document, 1..K = secondaryBuffers[sourceId - 1]
 };
 
 struct OrganizeOptions {
@@ -24,7 +27,18 @@ enum class OrganizeStatus {
     EncryptedNotAcknowledged,
     StreamedSourceUnsupported,
     SaveFailed,
+    TooManySources,
+    SecondaryInvalid,
+    SecondaryEncrypted,
+    WidgetPagesUnsupported,
+    SourceOutOfRange,
     InternalError
+};
+
+enum class OrganizeOutputPath {
+    None,
+    PrimaryScratch,
+    FreshCreate
 };
 
 struct OrganizeResult {
@@ -33,6 +47,8 @@ struct OrganizeResult {
     int danglingOutlineCount{0};
     int danglingLinkCount{0};
     bool catalogEntriesDropped{false};
+    bool secondaryCatalogDropped{false};
+    OrganizeOutputPath outputPath{OrganizeOutputPath::None};
 };
 
 } // namespace pdf

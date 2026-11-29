@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
+#include <memory>
 #include <cmath>
 #include <cerrno>
 #include <fstream>
@@ -784,6 +785,352 @@ struct FdWriter : public FPDF_FILEWRITE {
     }
 };
 
+struct ScopedPdfDoc {
+    FPDF_DOCUMENT handle{nullptr};
+
+    ScopedPdfDoc() = default;
+    explicit ScopedPdfDoc(FPDF_DOCUMENT doc) : handle(doc) {}
+    ~ScopedPdfDoc() {
+        if (handle) {
+            FPDF_CloseDocument(handle);
+        }
+    }
+
+    ScopedPdfDoc(const ScopedPdfDoc&) = delete;
+    ScopedPdfDoc& operator=(const ScopedPdfDoc&) = delete;
+    ScopedPdfDoc(ScopedPdfDoc&& other) noexcept : handle(other.handle) {
+        other.handle = nullptr;
+    }
+    ScopedPdfDoc& operator=(ScopedPdfDoc&& other) noexcept {
+        if (this != &other) {
+            if (handle) {
+                FPDF_CloseDocument(handle);
+            }
+            handle = other.handle;
+            other.handle = nullptr;
+        }
+        return *this;
+    }
+};
+
+struct ScopedPdfPage {
+    FPDF_PAGE handle{nullptr};
+    explicit ScopedPdfPage(FPDF_PAGE page) : handle(page) {}
+    ~ScopedPdfPage() {
+        if (handle) {
+            FPDF_ClosePage(handle);
+        }
+    }
+    ScopedPdfPage(const ScopedPdfPage&) = delete;
+    ScopedPdfPage& operator=(const ScopedPdfPage&) = delete;
+};
+
+OrganizeStatus validateOrganizeSpec(int writeFd,
+                                    int primaryPageCount,
+                                    const std::vector<PageSpec>& pages,
+                                    size_t secondaryBufferCount) {
+    if (writeFd < 0 || primaryPageCount <= 0 || pages.empty() || pages.size() > kMaxOrganizedPages) {
+        return OrganizeStatus::InvalidSpec;
+    }
+    if (secondaryBufferCount > kMaxSecondarySources) {
+        return OrganizeStatus::TooManySources;
+    }
+
+    std::unordered_set<uint64_t> seenPairs;
+    seenPairs.reserve(pages.size());
+    for (const auto& spec : pages) {
+        if (spec.sourceId < 0 || spec.sourceId > static_cast<int>(secondaryBufferCount)) {
+            return OrganizeStatus::SourceOutOfRange;
+        }
+        if (spec.rotationDegrees != 0 && spec.rotationDegrees != 90 &&
+            spec.rotationDegrees != 180 && spec.rotationDegrees != 270) {
+            return OrganizeStatus::InvalidSpec;
+        }
+        if (spec.sourceIndex < 0) {
+            return OrganizeStatus::InvalidSpec;
+        }
+        if (spec.sourceId == 0 && spec.sourceIndex >= primaryPageCount) {
+            return OrganizeStatus::InvalidSpec;
+        }
+        const uint64_t pairKey = (static_cast<uint64_t>(static_cast<uint32_t>(spec.sourceId)) << 32) |
+                                 static_cast<uint32_t>(spec.sourceIndex);
+        if (!seenPairs.insert(pairKey).second) {
+            return OrganizeStatus::InvalidSpec;
+        }
+    }
+    return OrganizeStatus::Ok;
+}
+
+OrganizeStatus checkPrimaryGuards(FPDF_DOCUMENT doc,
+                                  int secRev,
+                                  bool isStreamedSource,
+                                  const std::shared_ptr<const std::vector<uint8_t>>& sourceBuffer,
+                                  const OrganizeOptions& options) {
+    if (secRev != -1) {
+        const unsigned long perms = FPDF_GetDocPermissions(doc);
+        // ISO 32000-1 Table 22 (1-based bits): R3+ requires assemble (bit 11 = 1<<10); R2 requires modify (bit 4 = 1<<3).
+        const unsigned long requiredBit = (secRev >= 3) ? (1UL << 10) : (1UL << 3);
+        if ((perms & requiredBit) == 0) {
+            return OrganizeStatus::PermissionDenied;
+        }
+    }
+
+    if (FPDF_GetSignatureCount(doc) > 0 && !options.allowInvalidateSignatures) {
+        return OrganizeStatus::SignedNotAcknowledged;
+    }
+
+    if (secRev != -1 && !options.allowDecrypt) {
+        return OrganizeStatus::EncryptedNotAcknowledged;
+    }
+
+    if (isStreamedSource || !sourceBuffer || sourceBuffer->empty()) {
+        return OrganizeStatus::StreamedSourceUnsupported;
+    }
+
+    return OrganizeStatus::Ok;
+}
+
+bool pageHasWidgetAnnotation(FPDF_PAGE page) {
+    const int annotCount = FPDFPage_GetAnnotCount(page);
+    for (int a = 0; a < annotCount; ++a) {
+        FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, a);
+        if (!annot) {
+            continue;
+        }
+        const bool isWidget = (FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_WIDGET);
+        FPDFPage_CloseAnnot(annot);
+        if (isWidget) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasSecondaryCatalogEntries(FPDF_DOCUMENT doc, int pageCount) {
+    if (FPDFBookmark_GetFirstChild(doc, nullptr) != nullptr) {
+        return true;
+    }
+    if (FPDF_CountNamedDests(doc) > 0) {
+        return true;
+    }
+    for (int p = 0; p < pageCount; ++p) {
+        if (FPDF_GetPageLabel(doc, p, nullptr, 0) > 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+OrganizeStatus loadAndValidateSecondaries(
+    const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaryBuffers,
+    const std::vector<PageSpec>& pages,
+    const std::function<void()>& pingProgress,
+    std::vector<ScopedPdfDoc>& outDocs,
+    bool& outSecondaryCatalogDropped) {
+    outSecondaryCatalogDropped = false;
+    const size_t kCount = secondaryBuffers.size();
+    outDocs.clear();
+    outDocs.reserve(kCount);
+    std::vector<int> secPageCounts(kCount, 0);
+    std::vector<bool> secondaryUsed(kCount, false);
+
+    for (size_t i = 0; i < kCount; ++i) {
+        const auto& buf = secondaryBuffers[i];
+        if (!buf || buf->empty()) {
+            return OrganizeStatus::SecondaryInvalid;
+        }
+        FPDF_DOCUMENT rawDoc = FPDF_LoadMemDocument64(buf->data(), buf->size(), nullptr);
+        if (!rawDoc) {
+            const unsigned long err = FPDF_GetLastError();
+            return (err == FPDF_ERR_PASSWORD) ? OrganizeStatus::SecondaryEncrypted
+                                              : OrganizeStatus::SecondaryInvalid;
+        }
+        outDocs.emplace_back(rawDoc);
+        if (FPDF_GetSecurityHandlerRevision(rawDoc) != -1) {
+            return OrganizeStatus::SecondaryEncrypted;
+        }
+        const int secPages = FPDF_GetPageCount(rawDoc);
+        if (secPages <= 0) {
+            return OrganizeStatus::SecondaryInvalid;
+        }
+        secPageCounts[i] = secPages;
+        pingProgress();
+    }
+
+    for (const auto& spec : pages) {
+        if (spec.sourceId == 0) {
+            continue;
+        }
+        const size_t secIdx = static_cast<size_t>(spec.sourceId - 1);
+        if (spec.sourceIndex >= secPageCounts[secIdx]) {
+            return OrganizeStatus::InvalidSpec;
+        }
+        secondaryUsed[secIdx] = true;
+
+        ScopedPdfPage pg(FPDF_LoadPage(outDocs[secIdx].handle, spec.sourceIndex));
+        if (!pg.handle) {
+            return OrganizeStatus::SecondaryInvalid;
+        }
+        if (pageHasWidgetAnnotation(pg.handle)) {
+            return OrganizeStatus::WidgetPagesUnsupported;
+        }
+    }
+
+    for (size_t i = 0; i < kCount; ++i) {
+        if (secondaryUsed[i] && hasSecondaryCatalogEntries(outDocs[i].handle, secPageCounts[i])) {
+            outSecondaryCatalogDropped = true;
+            break;
+        }
+    }
+    return OrganizeStatus::Ok;
+}
+
+bool importSecondaryRuns(FPDF_DOCUMENT destDoc,
+                         const std::vector<PageSpec>& pages,
+                         const std::vector<ScopedPdfDoc>& secondaryDocs,
+                         const std::function<void()>& pingProgress) {
+    constexpr size_t kImportBatchSize = 64;
+    size_t i = 0;
+    int insertPos = 0;
+    std::vector<int> runIndices;
+    while (i < pages.size()) {
+        if (pages[i].sourceId == 0) {
+            ++i;
+            ++insertPos;
+            continue;
+        }
+        const int srcId = pages[i].sourceId;
+        runIndices.clear();
+        while (i < pages.size() && pages[i].sourceId == srcId &&
+               runIndices.size() < kImportBatchSize) {
+            runIndices.push_back(pages[i].sourceIndex);
+            ++i;
+        }
+        FPDF_DOCUMENT secDoc = secondaryDocs[static_cast<size_t>(srcId - 1)].handle;
+        if (!secDoc ||
+            !FPDF_ImportPagesByIndex(destDoc,
+                                     secDoc,
+                                     runIndices.data(),
+                                     static_cast<unsigned long>(runIndices.size()),
+                                     insertPos)) {
+            return false;
+        }
+        insertPos += static_cast<int>(runIndices.size());
+        pingProgress();
+    }
+    return true;
+}
+
+bool applyPageRotations(FPDF_DOCUMENT doc,
+                        const std::vector<PageSpec>& pages,
+                        const std::function<void()>& pingProgress) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        if ((i & 63) == 63) {
+            pingProgress();
+        }
+        const int deg = pages[i].rotationDegrees;
+        if (deg == 0) {
+            continue;
+        }
+        ScopedPdfPage pg(FPDF_LoadPage(doc, static_cast<int>(i)));
+        if (!pg.handle) {
+            return false;
+        }
+        int cur = FPDFPage_GetRotation(pg.handle);
+        if (cur < 0) cur = 0;
+        const int delta = deg / 90;
+        FPDFPage_SetRotation(pg.handle, (cur + delta) % 4);
+    }
+    return true;
+}
+
+void scanDanglingOutlinesAndLinks(FPDF_DOCUMENT doc,
+                                  int pageCount,
+                                  const std::function<void()>& pingProgress,
+                                  OrganizeResult& result) {
+    constexpr int kMaxOutlineNodes = 10000;
+    int outlineVisitedCount = 0;
+    std::unordered_set<FPDF_BOOKMARK> visitedBookmarks;
+    std::queue<FPDF_BOOKMARK> bmQueue;
+    for (FPDF_BOOKMARK top = FPDFBookmark_GetFirstChild(doc, nullptr);
+         top && outlineVisitedCount < kMaxOutlineNodes;
+         top = FPDFBookmark_GetNextSibling(doc, top)) {
+        if (visitedBookmarks.insert(top).second) {
+            bmQueue.push(top);
+            ++outlineVisitedCount;
+        } else {
+            break;
+        }
+    }
+    while (!bmQueue.empty()) {
+        FPDF_BOOKMARK bm = bmQueue.front();
+        bmQueue.pop();
+        if ((outlineVisitedCount & 63) == 0) {
+            pingProgress();
+        }
+
+        FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
+        if (!dest) {
+            FPDF_ACTION act = FPDFBookmark_GetAction(bm);
+            if (act) {
+                dest = FPDFAction_GetDest(doc, act);
+            }
+        }
+        if (dest && FPDFDest_GetDestPageIndex(doc, dest) < 0) {
+            ++result.danglingOutlineCount;
+        }
+
+        for (FPDF_BOOKMARK child = FPDFBookmark_GetFirstChild(doc, bm);
+             child && outlineVisitedCount < kMaxOutlineNodes;
+             child = FPDFBookmark_GetNextSibling(doc, child)) {
+            if (visitedBookmarks.insert(child).second) {
+                bmQueue.push(child);
+                ++outlineVisitedCount;
+            } else {
+                break;
+            }
+        }
+    }
+    pingProgress();
+
+    constexpr int kMaxLinkScanAnnotations = 50000;
+    int scannedAnnots = 0;
+    for (int i = 0; i < pageCount && scannedAnnots < kMaxLinkScanAnnotations; ++i) {
+        if ((i & 63) == 0) {
+            pingProgress();
+        }
+        ScopedPdfPage pg(FPDF_LoadPage(doc, i));
+        if (!pg.handle) {
+            continue;
+        }
+        const int annotCount = FPDFPage_GetAnnotCount(pg.handle);
+        for (int a = 0; a < annotCount && scannedAnnots < kMaxLinkScanAnnotations; ++a) {
+            ++scannedAnnots;
+            FPDF_ANNOTATION annot = FPDFPage_GetAnnot(pg.handle, a);
+            if (!annot) {
+                continue;
+            }
+            if (FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_LINK) {
+                FPDF_LINK link = FPDFAnnot_GetLink(annot);
+                if (link) {
+                    FPDF_DEST dest = FPDFLink_GetDest(doc, link);
+                    if (!dest) {
+                        FPDF_ACTION act = FPDFLink_GetAction(link);
+                        if (act) {
+                            dest = FPDFAction_GetDest(doc, act);
+                        }
+                    }
+                    if (dest && FPDFDest_GetDestPageIndex(doc, dest) < 0) {
+                        ++result.danglingLinkCount;
+                    }
+                }
+            }
+            FPDFPage_CloseAnnot(annot);
+        }
+    }
+    pingProgress();
+}
+
 } // namespace
 
 bool PdfiumDocument::saveAsCopy(int writeFd, bool incremental, uint64_t& outBytesWritten,
@@ -815,10 +1162,12 @@ int PdfiumDocument::signatureCount() const {
     return FPDF_GetSignatureCount(m_doc.get());
 }
 
-OrganizeResult PdfiumDocument::organizePages(const std::vector<PageSpec>& pages,
-                                             int writeFd,
-                                             const OrganizeOptions& options,
-                                             std::function<void(uint64_t)> progressCallback) const {
+OrganizeResult PdfiumDocument::organizePages(
+    const std::vector<PageSpec>& pages,
+    int writeFd,
+    const OrganizeOptions& options,
+    std::function<void(uint64_t)> progressCallback,
+    const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaryBuffers) const {
     OrganizeResult result;
     std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
     if (!m_doc) {
@@ -826,56 +1175,21 @@ OrganizeResult PdfiumDocument::organizePages(const std::vector<PageSpec>& pages,
         return result;
     }
 
-    // 1. Validate spec and fd before checking guards or touching writeFd.
+    // 1. Validate spec and fd before checking guards, loading secondaries, or touching writeFd.
     const int srcCount = FPDF_GetPageCount(m_doc.get());
-    if (writeFd < 0 || srcCount <= 0 || pages.empty() ||
-        pages.size() > kMaxOrganizedPages || pages.size() > static_cast<size_t>(srcCount)) {
-        result.status = OrganizeStatus::InvalidSpec;
+    const OrganizeStatus specStatus =
+        validateOrganizeSpec(writeFd, srcCount, pages, secondaryBuffers.size());
+    if (specStatus != OrganizeStatus::Ok) {
+        result.status = specStatus;
         return result;
     }
 
-    std::vector<bool> keep(static_cast<size_t>(srcCount), false);
-    for (const auto& spec : pages) {
-        if (spec.sourceIndex < 0 || spec.sourceIndex >= srcCount) {
-            result.status = OrganizeStatus::InvalidSpec;
-            return result;
-        }
-        if (keep[static_cast<size_t>(spec.sourceIndex)]) {
-            result.status = OrganizeStatus::InvalidSpec;
-            return result;
-        }
-        if (spec.rotationDegrees != 0 && spec.rotationDegrees != 90 &&
-            spec.rotationDegrees != 180 && spec.rotationDegrees != 270) {
-            result.status = OrganizeStatus::InvalidSpec;
-            return result;
-        }
-        keep[static_cast<size_t>(spec.sourceIndex)] = true;
-    }
-
-    // 2. Guards in order: permissions -> signatures -> encrypted -> streamed source.
+    // 2. Primary guards in order: permissions -> signatures -> encrypted -> streamed source.
     const int secRev = FPDF_GetSecurityHandlerRevision(m_doc.get());
-    if (secRev != -1) {
-        const unsigned long perms = FPDF_GetDocPermissions(m_doc.get());
-        // ISO 32000-1 Table 22 (1-based bits): R3+ requires assemble (bit 11 = 1<<10); R2 requires modify (bit 4 = 1<<3).
-        const unsigned long requiredBit = (secRev >= 3) ? (1UL << 10) : (1UL << 3);
-        if ((perms & requiredBit) == 0) {
-            result.status = OrganizeStatus::PermissionDenied;
-            return result;
-        }
-    }
-
-    if (FPDF_GetSignatureCount(m_doc.get()) > 0 && !options.allowInvalidateSignatures) {
-        result.status = OrganizeStatus::SignedNotAcknowledged;
-        return result;
-    }
-
-    if (secRev != -1 && !options.allowDecrypt) {
-        result.status = OrganizeStatus::EncryptedNotAcknowledged;
-        return result;
-    }
-
-    if (m_isStreamedSource || !m_sourceBuffer || m_sourceBuffer->empty()) {
-        result.status = OrganizeStatus::StreamedSourceUnsupported;
+    const OrganizeStatus guardStatus =
+        checkPrimaryGuards(m_doc.get(), secRev, m_isStreamedSource, m_sourceBuffer, options);
+    if (guardStatus != OrganizeStatus::Ok) {
+        result.status = guardStatus;
         return result;
     }
 
@@ -885,194 +1199,127 @@ OrganizeResult PdfiumDocument::organizePages(const std::vector<PageSpec>& pages,
         }
     };
 
-    // 3. Open scratch document from retained immutable source bytes and password (never from a path).
-    const char* pwd = m_sourcePassword.empty() ? nullptr : m_sourcePassword.c_str();
-    FPDF_DOCUMENT scratchDoc = FPDF_LoadMemDocument64(m_sourceBuffer->data(), m_sourceBuffer->size(), pwd);
-    if (!scratchDoc) {
-        result.status = OrganizeStatus::InternalError;
+    // 3. Load and validate all secondary sources and refuse /Widget annotations on imported pages.
+    std::vector<ScopedPdfDoc> secondaryDocs;
+    const OrganizeStatus secStatus = loadAndValidateSecondaries(
+        secondaryBuffers, pages, pingProgress, secondaryDocs, result.secondaryCatalogDropped);
+    if (secStatus != OrganizeStatus::Ok) {
+        result.status = secStatus;
         return result;
     }
-    struct ScratchGuard {
-        FPDF_DOCUMENT doc;
-        ~ScratchGuard() {
-            if (doc) FPDF_CloseDocument(doc);
-        }
-    } scratchGuard{scratchDoc};
 
-    if (FPDF_GetPageCount(scratchDoc) != srcCount) {
-        result.status = OrganizeStatus::InternalError;
-        return result;
-    }
-    pingProgress();
-
-    // 4a. Delete unlisted pages from highest index to lowest so remaining indices stay valid.
-    for (int i = srcCount - 1; i >= 0; --i) {
-        if (!keep[static_cast<size_t>(i)]) {
-            FPDFPage_Delete(scratchDoc, i);
+    // Determine kept primary pages in output order.
+    std::vector<bool> keepPrimary(static_cast<size_t>(srcCount), false);
+    std::vector<int> keptPrimaryOrder;
+    for (const auto& spec : pages) {
+        if (spec.sourceId == 0) {
+            keepPrimary[static_cast<size_t>(spec.sourceIndex)] = true;
+            keptPrimaryOrder.push_back(spec.sourceIndex);
         }
     }
 
-    const int keptCount = static_cast<int>(pages.size());
-    if (FPDF_GetPageCount(scratchDoc) != keptCount) {
-        result.status = OrganizeStatus::InternalError;
-        return result;
-    }
-    pingProgress();
+    // 4. Assemble output either from the primary scratch document (preserving primary catalog/forms)
+    //    or into a fresh document when no primary pages are kept.
+    ScopedPdfDoc scratchDoc;
+    ScopedPdfDoc freshDoc;
+    ScopedPdfDoc decryptedDoc;
+    FPDF_DOCUMENT docToSave = nullptr;
 
-    // 4b. Map kept source indices to post-delete indices and reorder if not already ascending.
-    std::vector<int> postDeleteIndex(static_cast<size_t>(srcCount), -1);
-    int nextIdx = 0;
-    for (int i = 0; i < srcCount; ++i) {
-        if (keep[static_cast<size_t>(i)]) {
-            postDeleteIndex[static_cast<size_t>(i)] = nextIdx++;
-        }
-    }
-
-    std::vector<int> targetOrder;
-    targetOrder.reserve(pages.size());
-    bool needsMove = false;
-    for (int i = 0; i < keptCount; ++i) {
-        const int mapped = postDeleteIndex[static_cast<size_t>(pages[static_cast<size_t>(i)].sourceIndex)];
-        if (mapped != i) {
-            needsMove = true;
-        }
-        targetOrder.push_back(mapped);
-    }
-
-    if (needsMove) {
-        if (!FPDF_MovePages(scratchDoc, targetOrder.data(), static_cast<unsigned long>(targetOrder.size()), 0)) {
+    if (!keptPrimaryOrder.empty()) {
+        result.outputPath = OrganizeOutputPath::PrimaryScratch;
+        const char* pwd = m_sourcePassword.empty() ? nullptr : m_sourcePassword.c_str();
+        scratchDoc = ScopedPdfDoc(FPDF_LoadMemDocument64(m_sourceBuffer->data(), m_sourceBuffer->size(), pwd));
+        if (!scratchDoc.handle || FPDF_GetPageCount(scratchDoc.handle) != srcCount) {
             result.status = OrganizeStatus::InternalError;
             return result;
         }
-    }
+        pingProgress();
 
-    // 4c. Apply relative rotation (added to each page's existing rotation).
-    for (int i = 0; i < keptCount; ++i) {
-        if ((i & 63) == 63) {
-            pingProgress();
+        // 4a. Delete unlisted primary pages from highest index to lowest so remaining indices stay valid.
+        for (int i = srcCount - 1; i >= 0; --i) {
+            if (!keepPrimary[static_cast<size_t>(i)]) {
+                FPDFPage_Delete(scratchDoc.handle, i);
+            }
         }
-        const int deg = pages[static_cast<size_t>(i)].rotationDegrees;
-        if (deg == 0) {
-            continue;
-        }
-        FPDF_PAGE pg = FPDF_LoadPage(scratchDoc, i);
-        if (!pg) {
+        const int keptCount = static_cast<int>(keptPrimaryOrder.size());
+        if (FPDF_GetPageCount(scratchDoc.handle) != keptCount) {
             result.status = OrganizeStatus::InternalError;
             return result;
         }
-        int cur = FPDFPage_GetRotation(pg);
-        if (cur < 0) cur = 0;
-        const int delta = deg / 90;
-        FPDFPage_SetRotation(pg, (cur + delta) % 4);
-        FPDF_ClosePage(pg);
+        pingProgress();
+
+        // 4b. Reorder kept primary pages into their target relative order before inserting secondary runs.
+        std::vector<int> postDeleteIndex(static_cast<size_t>(srcCount), -1);
+        int nextIdx = 0;
+        for (int i = 0; i < srcCount; ++i) {
+            if (keepPrimary[static_cast<size_t>(i)]) {
+                postDeleteIndex[static_cast<size_t>(i)] = nextIdx++;
+            }
+        }
+
+        std::vector<int> targetOrder;
+        targetOrder.reserve(keptPrimaryOrder.size());
+        bool needsMove = false;
+        for (int i = 0; i < keptCount; ++i) {
+            const int mapped = postDeleteIndex[static_cast<size_t>(keptPrimaryOrder[static_cast<size_t>(i)])];
+            if (mapped != i) {
+                needsMove = true;
+            }
+            targetOrder.push_back(mapped);
+        }
+        if (needsMove &&
+            !FPDF_MovePages(scratchDoc.handle,
+                            targetOrder.data(),
+                            static_cast<unsigned long>(targetOrder.size()),
+                            0)) {
+            result.status = OrganizeStatus::InternalError;
+            return result;
+        }
+
+        // 4c. Import contiguous runs of secondary pages at their exact insertion offsets.
+        if (!importSecondaryRuns(scratchDoc.handle, pages, secondaryDocs, pingProgress) ||
+            FPDF_GetPageCount(scratchDoc.handle) != static_cast<int>(pages.size())) {
+            result.status = OrganizeStatus::InternalError;
+            return result;
+        }
+
+        docToSave = scratchDoc.handle;
+    } else {
+        result.outputPath = OrganizeOutputPath::FreshCreate;
+        freshDoc = ScopedPdfDoc(FPDF_CreateNewDocument());
+        if (!freshDoc.handle ||
+            !importSecondaryRuns(freshDoc.handle, pages, secondaryDocs, pingProgress) ||
+            FPDF_GetPageCount(freshDoc.handle) != static_cast<int>(pages.size())) {
+            result.status = OrganizeStatus::InternalError;
+            return result;
+        }
+        docToSave = freshDoc.handle;
+    }
+
+    // 5. Apply relative rotations across all output pages (both primary and imported secondary).
+    if (!applyPageRotations(docToSave, pages, pingProgress)) {
+        result.status = OrganizeStatus::InternalError;
+        return result;
     }
     pingProgress();
 
-    // 5a. Post-pass: count dangling outline items (cycle-safe, capped).
-    constexpr int kMaxOutlineNodes = 10000;
-    int outlineVisitedCount = 0;
-    std::unordered_set<FPDF_BOOKMARK> visitedBookmarks;
-    std::queue<FPDF_BOOKMARK> bmQueue;
-    for (FPDF_BOOKMARK top = FPDFBookmark_GetFirstChild(scratchDoc, nullptr);
-         top && outlineVisitedCount < kMaxOutlineNodes;
-         top = FPDFBookmark_GetNextSibling(scratchDoc, top)) {
-        if (visitedBookmarks.insert(top).second) {
-            bmQueue.push(top);
-            ++outlineVisitedCount;
-        } else {
-            break;
-        }
-    }
-    while (!bmQueue.empty()) {
-        FPDF_BOOKMARK bm = bmQueue.front();
-        bmQueue.pop();
-        if ((outlineVisitedCount & 63) == 0) {
-            pingProgress();
-        }
+    // 6. Post-pass: count dangling outlines and /Link annotations.
+    scanDanglingOutlinesAndLinks(docToSave, static_cast<int>(pages.size()), pingProgress, result);
 
-        FPDF_DEST dest = FPDFBookmark_GetDest(scratchDoc, bm);
-        if (!dest) {
-            FPDF_ACTION act = FPDFBookmark_GetAction(bm);
-            if (act) {
-                dest = FPDFAction_GetDest(scratchDoc, act);
-            }
-        }
-        if (dest && FPDFDest_GetDestPageIndex(scratchDoc, dest) < 0) {
-            ++result.danglingOutlineCount;
-        }
-
-        for (FPDF_BOOKMARK child = FPDFBookmark_GetFirstChild(scratchDoc, bm);
-             child && outlineVisitedCount < kMaxOutlineNodes;
-             child = FPDFBookmark_GetNextSibling(scratchDoc, child)) {
-            if (visitedBookmarks.insert(child).second) {
-                bmQueue.push(child);
-                ++outlineVisitedCount;
-            } else {
-                break;
-            }
-        }
-    }
-    pingProgress();
-
-    // 5b. Post-pass: count dangling /Link annotations on kept pages (capped).
-    constexpr int kMaxLinkScanAnnotations = 50000;
-    int scannedAnnots = 0;
-    for (int i = 0; i < keptCount && scannedAnnots < kMaxLinkScanAnnotations; ++i) {
-        if ((i & 63) == 0) {
-            pingProgress();
-        }
-        FPDF_PAGE pg = FPDF_LoadPage(scratchDoc, i);
-        if (!pg) {
-            continue;
-        }
-        const int annotCount = FPDFPage_GetAnnotCount(pg);
-        for (int a = 0; a < annotCount && scannedAnnots < kMaxLinkScanAnnotations; ++a) {
-            ++scannedAnnots;
-            FPDF_ANNOTATION annot = FPDFPage_GetAnnot(pg, a);
-            if (!annot) {
-                continue;
-            }
-            if (FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_LINK) {
-                FPDF_LINK link = FPDFAnnot_GetLink(annot);
-                if (link) {
-                    FPDF_DEST dest = FPDFLink_GetDest(scratchDoc, link);
-                    if (!dest) {
-                        FPDF_ACTION act = FPDFLink_GetAction(link);
-                        if (act) {
-                            dest = FPDFAction_GetDest(scratchDoc, act);
-                        }
-                    }
-                    if (dest && FPDFDest_GetDestPageIndex(scratchDoc, dest) < 0) {
-                        ++result.danglingLinkCount;
-                    }
-                }
-            }
-            FPDFPage_CloseAnnot(annot);
-        }
-        FPDF_ClosePage(pg);
-    }
-    pingProgress();
-
-    // 6. Save non-incremental copy to writeFd.
+    // 7. Save non-incremental copy to writeFd.
     // Note: FPDF_SaveAsCopy on an encrypted scratchDoc preserves /Encrypt, so when allowDecrypt
-    // is acknowledged for an encrypted source, import the organized pages into a fresh unencrypted doc.
-    FPDF_DOCUMENT docToSave = scratchDoc;
-    FPDF_DOCUMENT decryptedDoc = nullptr;
-    struct DecryptedGuard {
-        FPDF_DOCUMENT& doc;
-        ~DecryptedGuard() {
-            if (doc) FPDF_CloseDocument(doc);
-        }
-    } decryptedGuard{decryptedDoc};
-
+    // is acknowledged for an encrypted primary source on PrimaryScratch, import into a fresh unencrypted doc.
     if (secRev != -1) {
-        decryptedDoc = FPDF_CreateNewDocument();
-        if (!decryptedDoc || !FPDF_ImportPagesByIndex(decryptedDoc, scratchDoc, nullptr, 0, 0)) {
-            result.status = OrganizeStatus::SaveFailed;
-            return result;
+        if (!keptPrimaryOrder.empty()) {
+            decryptedDoc = ScopedPdfDoc(FPDF_CreateNewDocument());
+            if (!decryptedDoc.handle ||
+                !FPDF_ImportPagesByIndex(decryptedDoc.handle, docToSave, nullptr, 0, 0)) {
+                result.status = OrganizeStatus::SaveFailed;
+                return result;
+            }
+            docToSave = decryptedDoc.handle;
         }
         result.catalogEntriesDropped = true;
-        docToSave = decryptedDoc;
     }
 
     FdWriter writer(writeFd, std::move(progressCallback));
