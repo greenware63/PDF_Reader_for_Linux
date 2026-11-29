@@ -792,18 +792,36 @@ static int dumpCompatOutputs(const std::string& outDir, const std::string& sampl
         std::cout << "  -> Preserved redaction source: " << redactBase << std::endl;
     }
 
-    // 4. Organized Pages Outputs (T44)
+    // 4. Organized & Merged Pages Outputs (T44, T49)
     {
         const QDir srcDir = QFileInfo(QString::fromStdString(samplePath)).dir();
         const QString richPath = srcDir.filePath(QStringLiteral("tests/fixtures/page_org_rich.pdf"));
         const QString signedPath = srcDir.filePath(QStringLiteral("tests/fixtures/redaction/signed.pdf"));
+        const QString mergeAPath = srcDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_a.pdf"));
+        const QString mergeBPath = srcDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_b.pdf"));
+        const QString mergeCPath = srcDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_c.pdf"));
 
-        auto runOrganizeToFile = [](pdf::IDocument& d, const std::vector<pdf::PageSpec>& specs,
-                                    const pdf::OrganizeOptions& opts, const QString& outPath) -> bool {
+        auto loadBytes = [](const QString& path) -> std::shared_ptr<const std::vector<uint8_t>> {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return nullptr;
+            const QByteArray raw = f.readAll();
+            return std::make_shared<std::vector<uint8_t>>(
+                reinterpret_cast<const uint8_t*>(raw.constData()),
+                reinterpret_cast<const uint8_t*>(raw.constData()) + raw.size());
+        };
+
+        auto runOrganizeToFile =
+            [](pdf::IDocument& d,
+               const std::vector<pdf::PageSpec>& specs,
+               const pdf::OrganizeOptions& opts,
+               const QString& outPath,
+               const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaries = {},
+               pdf::OrganizeResult* outRes = nullptr) -> bool {
             QFile outF(outPath);
             if (!outF.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-            const auto res = d.organizePages(specs, outF.handle(), opts);
+            const auto res = d.organizePages(specs, outF.handle(), opts, nullptr, secondaries);
             outF.close();
+            if (outRes) *outRes = res;
             return res.status == pdf::OrganizeStatus::Ok && res.bytesWritten > 0;
         };
 
@@ -824,7 +842,43 @@ static int dumpCompatOutputs(const std::string& outDir, const std::string& sampl
             std::cerr << "[FAIL] dumpCompatOutputs: Failed to generate compat_organized_signed.pdf" << std::endl;
             return 1;
         }
-        std::cout << "  -> Generated: compat_organized_pages.pdf and compat_organized_signed.pdf" << std::endl;
+
+        auto docA = pdf::createDocument();
+        auto bufB = loadBytes(mergeBPath);
+        auto bufC = loadBytes(mergeCPath);
+        if (docA->loadFromFile(mergeAPath.toStdString()) != pdf::DocumentError::None || !bufB || !bufC) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to load merge fixtures" << std::endl;
+            return 1;
+        }
+
+        pdf::OrganizeResult merge2Res;
+        if (!runOrganizeToFile(*docA,
+                               {{1, 0, 1}, {0, 0, 0}, {0, 90, 1}, {2, 180, 0}, {2, 0, 1}},
+                               {},
+                               dir.filePath(QStringLiteral("compat_merged_2docs.pdf")),
+                               {bufB},
+                               &merge2Res) ||
+            merge2Res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+            !merge2Res.secondaryCatalogDropped) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to generate compat_merged_2docs.pdf" << std::endl;
+            return 1;
+        }
+
+        pdf::OrganizeResult merge3Res;
+        if (!runOrganizeToFile(*docA,
+                               {{1, 0, 2}, {2, 0, 1}, {0, 0, 1}, {0, 90, 2}},
+                               {},
+                               dir.filePath(QStringLiteral("compat_merged_3docs_fresh.pdf")),
+                               {bufB, bufC},
+                               &merge3Res) ||
+            merge3Res.outputPath != pdf::OrganizeOutputPath::FreshCreate ||
+            !merge3Res.secondaryCatalogDropped) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to generate compat_merged_3docs_fresh.pdf" << std::endl;
+            return 1;
+        }
+
+        std::cout << "  -> Generated: compat_organized_pages.pdf, compat_organized_signed.pdf, "
+                     "compat_merged_2docs.pdf, and compat_merged_3docs_fresh.pdf" << std::endl;
     }
 
     std::cout << "[COMPAT-DUMP] All compatibility outputs successfully produced." << std::endl;
@@ -6291,8 +6345,657 @@ int main(int argc, char* argv[]) {
         std::cout << "  -> Passed: invalid specs and hostile fixtures handled cleanly." << std::endl;
     }
 
+    // --- TEST 52: Cross-Document Page Organization (T49) - merge, insert, reorder, rotation, heartbeats, output paths ---
+    std::cout << "[TEST 52] Testing PdfiumDocument::organizePages cross-document merge and insert..." << std::endl;
+    {
+        const QDir rootDir = QFileInfo(QString::fromStdString(samplePath)).dir();
+        QTemporaryDir tdir;
+        if (!tdir.isValid()) return 1;
+
+        auto loadBytes = [](const QString& path) -> std::shared_ptr<const std::vector<uint8_t>> {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return nullptr;
+            const QByteArray raw = f.readAll();
+            return std::make_shared<std::vector<uint8_t>>(
+                reinterpret_cast<const uint8_t*>(raw.constData()),
+                reinterpret_cast<const uint8_t*>(raw.constData()) + raw.size());
+        };
+
+        auto buildMinimalPagesPdf = [](int kPages, const char* textPrefix = nullptr) -> std::shared_ptr<const std::vector<uint8_t>> {
+            std::string out = "%PDF-1.4\n";
+            std::vector<size_t> offs(static_cast<size_t>(kPages + 4), 0);
+            const int fontObj = 3;
+            const int firstPageObj = textPrefix ? 4 : 3;
+            const int stride = textPrefix ? 2 : 1;
+            const int totalObjs = (firstPageObj - 1) + kPages * stride;
+            offs.assign(static_cast<size_t>(totalObjs + 1), 0);
+
+            offs[1] = out.size();
+            out += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+            offs[2] = out.size();
+            out += "2 0 obj\n<< /Type /Pages /Kids [";
+            for (int p = 0; p < kPages; ++p) {
+                if (p > 0) out += ' ';
+                out += std::to_string(firstPageObj + p * stride) + " 0 R";
+            }
+            out += "] /Count " + std::to_string(kPages) + " >>\nendobj\n";
+            if (textPrefix) {
+                offs[static_cast<size_t>(fontObj)] = out.size();
+                out += "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+            }
+            for (int p = 0; p < kPages; ++p) {
+                const int pgObj = firstPageObj + p * stride;
+                offs[static_cast<size_t>(pgObj)] = out.size();
+                if (textPrefix) {
+                    const int cObj = pgObj + 1;
+                    out += std::to_string(pgObj) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 330] "
+                           "/Resources << /Font << /F1 3 0 R >> >> /Contents " + std::to_string(cObj) + " 0 R >>\nendobj\n";
+                    const std::string st = std::string("BT /F1 12 Tf 20 280 Td (") + textPrefix + "-" + std::to_string(p + 1) + ") Tj ET";
+                    offs[static_cast<size_t>(cObj)] = out.size();
+                    out += std::to_string(cObj) + " 0 obj\n<< /Length " + std::to_string(st.size()) +
+                           " >>\nstream\n" + st + "\nendstream\nendobj\n";
+                } else {
+                    out += std::to_string(pgObj) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 140] >>\nendobj\n";
+                }
+            }
+            const size_t xrefPos = out.size();
+            out += "xref\n0 " + std::to_string(totalObjs + 1) + "\n0000000000 65535 f \n";
+            for (int i = 1; i <= totalObjs; ++i) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", offs[static_cast<size_t>(i)]);
+                out += buf;
+            }
+            out += "trailer\n<< /Size " + std::to_string(totalObjs + 1) + " /Root 1 0 R >>\nstartxref\n" +
+                   std::to_string(xrefPos) + "\n%%EOF\n";
+            return std::make_shared<std::vector<uint8_t>>(out.begin(), out.end());
+        };
+
+        struct PageExpectation { double w; double h; const char* marker; };
+        auto verifyReloadedPages = [](const QString& pdfPath, const std::vector<PageExpectation>& expected,
+                                      std::unique_ptr<pdf::IDocument>* outLoaded = nullptr) -> bool {
+            auto reloaded = pdf::createDocument();
+            if (reloaded->loadFromFile(pdfPath.toStdString()) != pdf::DocumentError::None ||
+                reloaded->pageCount() != static_cast<int>(expected.size())) {
+                std::cerr << "[FAIL] Test 52: failed to reload " << pdfPath.toStdString()
+                          << " or pageCount mismatch (" << reloaded->pageCount()
+                          << " vs " << expected.size() << ")" << std::endl;
+                return false;
+            }
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const auto sz = reloaded->pageSizePoints(static_cast<int>(i));
+                const QString txt = QString::fromStdU16String(reloaded->getPage(static_cast<int>(i))->extractText().text);
+                if (std::abs(sz.first - expected[i].w) > 1.0 || std::abs(sz.second - expected[i].h) > 1.0 ||
+                    !txt.contains(QString::fromLatin1(expected[i].marker))) {
+                    std::cerr << "[FAIL] Test 52: " << pdfPath.toStdString() << " page " << i
+                              << " mismatch: got size=(" << sz.first << "," << sz.second << ") text=\""
+                              << txt.toStdString() << "\", expected size=(" << expected[i].w << ","
+                              << expected[i].h << ") marker=" << expected[i].marker << std::endl;
+                    return false;
+                }
+            }
+            if (outLoaded) *outLoaded = std::move(reloaded);
+            return true;
+        };
+
+        auto docA = pdf::createDocument();
+        if (docA->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_a.pdf")).toStdString()) != pdf::DocumentError::None ||
+            docA->pageCount() != 3) {
+            std::cerr << "[FAIL] Test 52: failed to load page_org_merge_a.pdf" << std::endl;
+            return 1;
+        }
+        auto bufB = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_b.pdf")));
+        auto bufC = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_c.pdf")));
+        auto bufMeta = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_meta.pdf")));
+        auto bufWidgets = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_widgets.pdf")));
+        if (!bufB || !bufC || !bufMeta || !bufWidgets) {
+            std::cerr << "[FAIL] Test 52: failed to load merge fixture bytes" << std::endl;
+            return 1;
+        }
+
+        // 1. Insert at start: [B-1, B-2, A-1, A-2, A-3], PrimaryScratch preserves A's 3 outlines & link.
+        {
+            const QString out = tdir.filePath(QStringLiteral("insert_start.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages(
+                {{0, 0, 1}, {1, 0, 1}, {0, 0, 0}, {1, 0, 0}, {2, 0, 0}},
+                f.handle(), {}, nullptr, {bufB});
+            f.close();
+            std::unique_ptr<pdf::IDocument> reloaded;
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+                !res.secondaryCatalogDropped || res.catalogEntriesDropped ||
+                res.danglingOutlineCount != 0 || res.danglingLinkCount != 0 ||
+                !verifyReloadedPages(out, {
+                    {380, 540, "B-1"}, {410, 560, "B-2"}, {320, 440, "A-1"}, {340, 480, "A-2"}, {360, 520, "A-3"}
+                }, &reloaded)) {
+                std::cerr << "[FAIL] Test 52: insert_start failed" << std::endl;
+                return 1;
+            }
+            if (reloaded->getOutline().size() != 3) {
+                std::cerr << "[FAIL] Test 52: insert_start lost primary outlines (got "
+                          << reloaded->getOutline().size() << ")" << std::endl;
+                return 1;
+            }
+        }
+
+        // 2. Insert in middle with plain secondary C: [A-1, C-1, C-2, A-2, A-3], secondaryCatalogDropped == false.
+        {
+            const QString out = tdir.filePath(QStringLiteral("insert_middle.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages(
+                {{0, 0, 0}, {0, 0, 1}, {1, 0, 1}, {1, 0, 0}, {2, 0, 0}},
+                f.handle(), {}, nullptr, {bufC});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+                res.secondaryCatalogDropped || res.catalogEntriesDropped ||
+                !verifyReloadedPages(out, {
+                    {320, 440, "A-1"}, {450, 620, "C-1"}, {470, 640, "C-2"}, {340, 480, "A-2"}, {360, 520, "A-3"}
+                })) {
+                std::cerr << "[FAIL] Test 52: insert_middle failed (secondaryCatalogDropped="
+                          << res.secondaryCatalogDropped << ")" << std::endl;
+                return 1;
+            }
+        }
+
+        // 3. Insert out-of-order secondary run at end: [A-1, A-2, B-3, B-1] (deletes A-3 -> dangling=1,1).
+        {
+            const QString out = tdir.filePath(QStringLiteral("insert_end_reverse_run.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages(
+                {{0, 0, 0}, {1, 0, 0}, {2, 0, 1}, {0, 0, 1}},
+                f.handle(), {}, nullptr, {bufB});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+                !res.secondaryCatalogDropped ||
+                res.danglingOutlineCount != 1 || res.danglingLinkCount != 1 ||
+                !verifyReloadedPages(out, {
+                    {320, 440, "A-1"}, {340, 480, "A-2"}, {430, 580, "B-3"}, {380, 540, "B-1"}
+                })) {
+                std::cerr << "[FAIL] Test 52: insert_end_reverse_run failed" << std::endl;
+                return 1;
+            }
+        }
+
+        // 4. Three-document mixed reorder + rotations + heartbeat verification.
+        {
+            const QString out = tdir.filePath(QStringLiteral("merge_3docs_mixed.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            int heartbeats = 0;
+            const auto res = docA->organizePages(
+                {{1, 0, 1}, {2, 90, 0}, {0, 180, 2}, {0, 0, 1}, {0, 270, 0}, {1, 0, 2}},
+                f.handle(), {}, [&](uint64_t) { ++heartbeats; }, {bufB, bufC});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+                !res.secondaryCatalogDropped || heartbeats < 4 ||
+                !verifyReloadedPages(out, {
+                    {410, 560, "B-2"},
+                    {520, 360, "A-3"},
+                    {450, 620, "C-1"},
+                    {380, 540, "B-1"},
+                    {440, 320, "A-1"},
+                    {470, 640, "C-2"},
+                })) {
+                std::cerr << "[FAIL] Test 52: merge_3docs_mixed failed (heartbeats=" << heartbeats << ")" << std::endl;
+                return 1;
+            }
+            // Verify live primary doc A remained completely untouched.
+            if (docA->pageCount() != 3 ||
+                std::abs(docA->pageSizePoints(0).first - 320.0) > 1.0 ||
+                !QString::fromStdU16String(docA->getPage(0)->extractText().text).contains(QStringLiteral("A-1"))) {
+                std::cerr << "[FAIL] Test 52: live primary doc was mutated after merge" << std::endl;
+                return 1;
+            }
+        }
+
+        // 5. No primary pages kept (FreshCreate path): [B-3, C-1(90), B-1].
+        {
+            const QString out = tdir.filePath(QStringLiteral("fresh_create_only_secondaries.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages(
+                {{2, 0, 1}, {0, 90, 2}, {0, 0, 1}},
+                f.handle(), {}, nullptr, {bufB, bufC});
+            f.close();
+            std::unique_ptr<pdf::IDocument> reloaded;
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::FreshCreate ||
+                !res.secondaryCatalogDropped || res.catalogEntriesDropped ||
+                !verifyReloadedPages(out, {
+                    {430, 580, "B-3"}, {620, 450, "C-1"}, {380, 540, "B-1"}
+                }, &reloaded)) {
+                std::cerr << "[FAIL] Test 52: fresh_create_only_secondaries failed" << std::endl;
+                return 1;
+            }
+            if (!reloaded->getOutline().empty()) {
+                std::cerr << "[FAIL] Test 52: FreshCreate output unexpectedly preserved outlines" << std::endl;
+                return 1;
+            }
+        }
+
+        // 6. secondaryCatalogDropped triggers from /PageLabels + /Names /Dests even without outlines.
+        {
+            const QString out = tdir.filePath(QStringLiteral("merge_meta_sec.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, f.handle(), {}, nullptr, {bufMeta});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok || !res.secondaryCatalogDropped ||
+                !verifyReloadedPages(out, {{320, 440, "A-1"}, {350, 500, "M-1"}})) {
+                std::cerr << "[FAIL] Test 52: meta secondary did not set secondaryCatalogDropped" << std::endl;
+                return 1;
+            }
+        }
+
+        // 7. Per-batch progress callbacks on >64 imported secondary pages + exact page order check.
+        {
+            auto bigSec = buildMinimalPagesPdf(75, "H");
+            std::vector<pdf::PageSpec> specs;
+            specs.push_back({0, 0, 0});
+            for (int p = 0; p < 75; ++p) specs.push_back({p, 0, 1});
+            const QString out = tdir.filePath(QStringLiteral("batch_heartbeat_75.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            int ticks = 0;
+            const auto res = docA->organizePages(specs, f.handle(), {}, [&](uint64_t) { ++ticks; }, {bigSec});
+            f.close();
+            auto reloaded = pdf::createDocument();
+            if (res.status != pdf::OrganizeStatus::Ok || ticks < 3 ||
+                reloaded->loadFromFile(out.toStdString()) != pdf::DocumentError::None ||
+                reloaded->pageCount() != 76 ||
+                !QString::fromStdU16String(reloaded->getPage(1)->extractText().text).contains(QStringLiteral("H-1")) ||
+                !QString::fromStdU16String(reloaded->getPage(65)->extractText().text).contains(QStringLiteral("H-65")) ||
+                !QString::fromStdU16String(reloaded->getPage(75)->extractText().text).contains(QStringLiteral("H-75"))) {
+                std::cerr << "[FAIL] Test 52: 75-page batch import or heartbeat check failed (ticks=" << ticks << ")" << std::endl;
+                return 1;
+            }
+        }
+
+        // 8. Primary kept widget pages retain their fields; widget-free page from a widget secondary imports cleanly.
+        {
+            auto docW = pdf::createDocument();
+            if (docW->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_widgets.pdf")).toStdString()) != pdf::DocumentError::None) {
+                std::cerr << "[FAIL] Test 52: failed to load page_org_merge_widgets.pdf" << std::endl;
+                return 1;
+            }
+            const QString outPrimaryWidget = tdir.filePath(QStringLiteral("primary_keeps_widget.pdf"));
+            QFile f1(outPrimaryWidget);
+            if (!f1.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res1 = docW->organizePages({{1, 0, 0}, {0, 0, 1}}, f1.handle(), {}, nullptr, {bufC});
+            f1.close();
+            std::unique_ptr<pdf::IDocument> rel1;
+            if (res1.status != pdf::OrganizeStatus::Ok ||
+                !verifyReloadedPages(outPrimaryWidget, {{490, 680, "W-2"}, {450, 620, "C-1"}}, &rel1) ||
+                rel1->getPage(0)->listFormFields().size() != 1) {
+                std::cerr << "[FAIL] Test 52: primary widget page was refused or lost its widget" << std::endl;
+                return 1;
+            }
+
+            // Importing only widget-free page 0 ("W-1") from page_org_merge_widgets.pdf succeeds.
+            const QString outSecCleanPage = tdir.filePath(QStringLiteral("sec_clean_page_of_widget_doc.pdf"));
+            QFile f2(outSecCleanPage);
+            if (!f2.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res2 = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, f2.handle(), {}, nullptr, {bufWidgets});
+            f2.close();
+            if (res2.status != pdf::OrganizeStatus::Ok ||
+                !verifyReloadedPages(outSecCleanPage, {{320, 440, "A-1"}, {480, 660, "W-1"}})) {
+                std::cerr << "[FAIL] Test 52: widget-free page from widget secondary was unexpectedly rejected" << std::endl;
+                return 1;
+            }
+        }
+
+        // 9. Encrypted primary (allowDecrypt=true) merging unencrypted secondary produces unencrypted output.
+        {
+            auto docEncPrim = pdf::createDocument();
+            if (docEncPrim->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_perm_r4_allowed.pdf")).toStdString(), "userpw") != pdf::DocumentError::None) {
+                std::cerr << "[FAIL] Test 52: failed to load r4_allowed" << std::endl;
+                return 1;
+            }
+            const QString out = tdir.filePath(QStringLiteral("enc_primary_merged.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            pdf::OrganizeOptions opts;
+            opts.allowDecrypt = true;
+            const auto res = docEncPrim->organizePages({{0, 0, 0}, {1, 90, 1}}, f.handle(), opts, nullptr, {bufC});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok ||
+                res.outputPath != pdf::OrganizeOutputPath::PrimaryScratch ||
+                !res.catalogEntriesDropped ||
+                !verifyReloadedPages(out, {{400, 600, "PAGE 1"}, {640, 470, "C-2"}})) {
+                std::cerr << "[FAIL] Test 52: encrypted primary merge with allowDecrypt failed" << std::endl;
+                return 1;
+            }
+        }
+
+        std::cout << "  -> Passed: cross-doc insert, multi-doc merge, rotations, heartbeats, output paths, and catalog flags verified." << std::endl;
+    }
+
+    // --- TEST 53: Cross-Document Guards, Limits, Invalid Specs, Zero-Byte Invariant, Hostile Secondaries ---
+    std::cout << "[TEST 53] Testing PdfiumDocument::organizePages cross-doc guards, caps, and hostile secondaries..." << std::endl;
+    {
+        const QDir rootDir = QFileInfo(QString::fromStdString(samplePath)).dir();
+        QTemporaryDir tdir;
+        if (!tdir.isValid()) return 1;
+
+        auto loadBytes = [](const QString& path) -> std::shared_ptr<const std::vector<uint8_t>> {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return nullptr;
+            const QByteArray raw = f.readAll();
+            return std::make_shared<std::vector<uint8_t>>(
+                reinterpret_cast<const uint8_t*>(raw.constData()),
+                reinterpret_cast<const uint8_t*>(raw.constData()) + raw.size());
+        };
+        auto checkZeroBytes = [](const QString& p) -> bool {
+            return QFileInfo(p).size() == 0;
+        };
+
+        auto docA = pdf::createDocument();
+        if (docA->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_a.pdf")).toStdString()) != pdf::DocumentError::None) {
+            return 1;
+        }
+        auto bufB = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_b.pdf")));
+        auto bufC = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_c.pdf")));
+        auto bufWidgets = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_widgets.pdf")));
+        auto bufEnc = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_enc.pdf")));
+        auto bufForms = loadBytes(rootDir.filePath(QStringLiteral("tests/fixtures/forms_identity_and_topology.pdf")));
+        if (!bufB || !bufC || !bufWidgets || !bufEnc || !bufForms) return 1;
+
+        // 1. Source count cap: 8 secondaries allowed (Ok), 9 secondaries refused (TooManySources, 0 bytes).
+        {
+            std::vector<std::shared_ptr<const std::vector<uint8_t>>> eightBufs(8, bufC);
+            std::vector<pdf::PageSpec> ninePages = {{0, 0, 0}};
+            for (int s = 1; s <= 8; ++s) ninePages.push_back({0, 0, s});
+            const QString outOk = tdir.filePath(QStringLiteral("cap_8_ok.pdf"));
+            QFile fOk(outOk);
+            if (!fOk.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resOk = docA->organizePages(ninePages, fOk.handle(), {}, nullptr, eightBufs);
+            fOk.close();
+            auto reloadedOk = pdf::createDocument();
+            if (resOk.status != pdf::OrganizeStatus::Ok ||
+                reloadedOk->loadFromFile(outOk.toStdString()) != pdf::DocumentError::None ||
+                reloadedOk->pageCount() != 9) {
+                std::cerr << "[FAIL] Test 53: 8 secondary sources should succeed" << std::endl;
+                return 1;
+            }
+
+            std::vector<std::shared_ptr<const std::vector<uint8_t>>> nineBufs(9, bufC);
+            const QString outCap = tdir.filePath(QStringLiteral("cap_9_fail.pdf"));
+            QFile fCap(outCap);
+            if (!fCap.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resCap = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, fCap.handle(), {}, nullptr, nineBufs);
+            fCap.close();
+            if (resCap.status != pdf::OrganizeStatus::TooManySources || resCap.bytesWritten != 0 || !checkZeroBytes(outCap)) {
+                std::cerr << "[FAIL] Test 53: >8 secondaries did not return TooManySources with 0 bytes" << std::endl;
+                return 1;
+            }
+        }
+
+        // 2. SourceOutOfRange: sourceId=-1, sourceId=1 with 0 buffers, sourceId=2 with 1 buffer.
+        {
+            const std::vector<std::pair<std::vector<pdf::PageSpec>, std::vector<std::shared_ptr<const std::vector<uint8_t>>>>> badSources = {
+                {{{0, 0, -1}}, {bufC}},
+                {{{0, 0, 1}}, {}},
+                {{{0, 0, 0}, {0, 0, 2}}, {bufC}},
+            };
+            for (size_t i = 0; i < badSources.size(); ++i) {
+                const QString out = tdir.filePath(QStringLiteral("bad_src_%1.pdf").arg(i));
+                QFile f(out);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                const auto res = docA->organizePages(badSources[i].first, f.handle(), {}, nullptr, badSources[i].second);
+                f.close();
+                if (res.status != pdf::OrganizeStatus::SourceOutOfRange || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                    std::cerr << "[FAIL] Test 53: bad SourceOutOfRange case " << i << " wrote bytes or wrong status" << std::endl;
+                    return 1;
+                }
+            }
+        }
+
+        // 3. SecondaryInvalid: nullptr buffer, empty buffer, corrupt bytes.
+        {
+            auto emptyBuf = std::make_shared<std::vector<uint8_t>>();
+            const std::string garbage = "NOT_A_PDF_AT_ALL_0123456789";
+            auto corruptBuf = std::make_shared<std::vector<uint8_t>>(garbage.begin(), garbage.end());
+            const std::shared_ptr<const std::vector<uint8_t>> badBufs[] = {nullptr, emptyBuf, corruptBuf};
+            for (int i = 0; i < 3; ++i) {
+                const QString out = tdir.filePath(QStringLiteral("sec_invalid_%1.pdf").arg(i));
+                QFile f(out);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                const auto res = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, f.handle(), {}, nullptr, {badBufs[i]});
+                f.close();
+                if (res.status != pdf::OrganizeStatus::SecondaryInvalid || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                    std::cerr << "[FAIL] Test 53: SecondaryInvalid case " << i << " failed (status="
+                              << static_cast<int>(res.status) << ")" << std::endl;
+                    return 1;
+                }
+            }
+        }
+
+        // 4. SecondaryEncrypted: encrypted secondary refused with SecondaryEncrypted & 0 bytes (even when allowDecrypt=true on options).
+        {
+            const QString out = tdir.filePath(QStringLiteral("sec_enc.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            pdf::OrganizeOptions opts;
+            opts.allowDecrypt = true; // Primary allowDecrypt must NOT bypass encrypted secondary refusal.
+            const auto res = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, f.handle(), opts, nullptr, {bufEnc});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::SecondaryEncrypted || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                std::cerr << "[FAIL] Test 53: encrypted secondary was not refused with SecondaryEncrypted and 0 bytes" << std::endl;
+                return 1;
+            }
+        }
+
+        // 5. WidgetPagesUnsupported: secondary page containing /Widget annotations refused with 0 bytes.
+        {
+            for (const auto& [name, secBuf, secIdx] : std::vector<std::tuple<const char*, std::shared_ptr<const std::vector<uint8_t>>, int>>{
+                     {"merge_widgets", bufWidgets, 1},
+                     {"forms_identity", bufForms, 0},
+                 }) {
+                const QString out = tdir.filePath(QStringLiteral("sec_widget_%1.pdf").arg(QString::fromLatin1(name)));
+                QFile f(out);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                const auto res = docA->organizePages({{0, 0, 0}, {secIdx, 0, 1}}, f.handle(), {}, nullptr, {secBuf});
+                f.close();
+                if (res.status != pdf::OrganizeStatus::WidgetPagesUnsupported || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                    std::cerr << "[FAIL] Test 53: widget secondary " << name
+                              << " was not refused with WidgetPagesUnsupported and 0 bytes (status="
+                              << static_cast<int>(res.status) << ")" << std::endl;
+                    return 1;
+                }
+            }
+        }
+
+        // 6. Duplicate (sourceId, sourceIndex) pairs rejected vs same sourceIndex across distinct sourceIds allowed, plus secondary out-of-range page index.
+        {
+            const std::vector<std::vector<pdf::PageSpec>> dupSpecs = {
+                {{0, 0, 1}, {0, 90, 1}},
+                {{0, 0, 0}, {0, 0, 1}, {0, 180, 0}},
+                {{0, 0, 0}, {9, 0, 1}}, // sec page index out of bounds
+            };
+            for (size_t i = 0; i < dupSpecs.size(); ++i) {
+                const QString out = tdir.filePath(QStringLiteral("dup_or_oob_%1.pdf").arg(i));
+                QFile f(out);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                const auto res = docA->organizePages(dupSpecs[i], f.handle(), {}, nullptr, {bufB});
+                f.close();
+                if (res.status != pdf::OrganizeStatus::InvalidSpec || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                    std::cerr << "[FAIL] Test 53: duplicate/OOB secondary spec " << i
+                              << " did not return InvalidSpec with 0 bytes" << std::endl;
+                    return 1;
+                }
+            }
+
+            // Control: index 0 from sourceId 0, 1, 2 is unique by (sourceId, sourceIndex) pair.
+            const QString outSameIdx = tdir.filePath(QStringLiteral("same_idx_distinct_src.pdf"));
+            QFile fOk(outSameIdx);
+            if (!fOk.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resOk = docA->organizePages({{0, 0, 0}, {0, 0, 1}, {0, 0, 2}}, fOk.handle(), {}, nullptr, {bufB, bufC});
+            fOk.close();
+            if (resOk.status != pdf::OrganizeStatus::Ok || resOk.bytesWritten == 0) {
+                std::cerr << "[FAIL] Test 53: same sourceIndex across distinct sourceIds unexpectedly failed" << std::endl;
+                return 1;
+            }
+        }
+
+        // 7. Total output page count > kMaxOrganizedPages (10000) across sources -> InvalidSpec, 0 bytes.
+        {
+            auto makeBlankPagesPdf = [](int kPages) -> std::shared_ptr<const std::vector<uint8_t>> {
+                std::string out = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [";
+                std::vector<size_t> offs(static_cast<size_t>(kPages + 3), 0);
+                for (int p = 0; p < kPages; ++p) {
+                    if (p > 0) out += ' ';
+                    out += std::to_string(p + 3) + " 0 R";
+                }
+                out += "] /Count " + std::to_string(kPages) + " >>\nendobj\n";
+                offs[1] = 9;
+                offs[2] = out.find("2 0 obj");
+                for (int p = 0; p < kPages; ++p) {
+                    offs[static_cast<size_t>(p + 3)] = out.size();
+                    out += std::to_string(p + 3) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n";
+                }
+                const size_t xrefPos = out.size();
+                out += "xref\n0 " + std::to_string(kPages + 3) + "\n0000000000 65535 f \n";
+                for (int i = 1; i <= kPages + 2; ++i) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", offs[static_cast<size_t>(i)]);
+                    out += buf;
+                }
+                out += "trailer\n<< /Size " + std::to_string(kPages + 3) + " /Root 1 0 R >>\nstartxref\n" +
+                       std::to_string(xrefPos) + "\n%%EOF\n";
+                return std::make_shared<std::vector<uint8_t>>(out.begin(), out.end());
+            };
+            auto buf5001 = makeBlankPagesPdf(5001);
+            std::vector<pdf::PageSpec> overCap;
+            overCap.reserve(10002);
+            for (int p = 0; p < 5001; ++p) overCap.push_back({p, 0, 1});
+            for (int p = 0; p < 5001; ++p) overCap.push_back({p, 0, 2});
+            const QString out = tdir.filePath(QStringLiteral("overcap_10002.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto res = docA->organizePages(overCap, f.handle(), {}, nullptr, {buf5001, buf5001});
+            f.close();
+            if (res.status != pdf::OrganizeStatus::InvalidSpec || res.bytesWritten != 0 || !checkZeroBytes(out)) {
+                std::cerr << "[FAIL] Test 53: 10002-page cross-doc spec did not return InvalidSpec with 0 bytes" << std::endl;
+                return 1;
+            }
+        }
+
+        // 8. Existing primary guards still run first even when secondary pages are present or keptPrimaryCount == 0.
+        {
+            auto docPerm = pdf::createDocument();
+            if (docPerm->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_perm_r3_denied.pdf")).toStdString(), "userpw") != pdf::DocumentError::None) return 1;
+            const QString outPerm = tdir.filePath(QStringLiteral("guard_perm_sec.pdf"));
+            QFile fPerm(outPerm);
+            if (!fPerm.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            pdf::OrganizeOptions optsDecrypt;
+            optsDecrypt.allowDecrypt = true;
+            const auto resPerm = docPerm->organizePages({{0, 0, 1}}, fPerm.handle(), optsDecrypt, nullptr, {bufC});
+            fPerm.close();
+            if (resPerm.status != pdf::OrganizeStatus::PermissionDenied || !checkZeroBytes(outPerm)) {
+                std::cerr << "[FAIL] Test 53: PermissionDenied primary guard bypassed with secondary" << std::endl;
+                return 1;
+            }
+
+            auto docSigned = pdf::createDocument();
+            if (docSigned->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/redaction/signed.pdf")).toStdString()) != pdf::DocumentError::None) return 1;
+            const QString outSig = tdir.filePath(QStringLiteral("guard_sig_sec.pdf"));
+            QFile fSig(outSig);
+            if (!fSig.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resSig = docSigned->organizePages({{0, 0, 1}}, fSig.handle(), {}, nullptr, {bufEnc}); // Signed runs before encrypted secondary!
+            fSig.close();
+            if (resSig.status != pdf::OrganizeStatus::SignedNotAcknowledged || !checkZeroBytes(outSig)) {
+                std::cerr << "[FAIL] Test 53: SignedNotAcknowledged guard did not run before secondary validation" << std::endl;
+                return 1;
+            }
+
+            auto docEnc = pdf::createDocument();
+            if (docEnc->loadFromFile(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_perm_r4_allowed.pdf")).toStdString(), "userpw") != pdf::DocumentError::None) return 1;
+            const QString outEnc = tdir.filePath(QStringLiteral("guard_enc_sec.pdf"));
+            QFile fEnc(outEnc);
+            if (!fEnc.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resEnc = docEnc->organizePages({{0, 0, 1}}, fEnc.handle(), {}, nullptr, {bufC});
+            fEnc.close();
+            if (resEnc.status != pdf::OrganizeStatus::EncryptedNotAcknowledged || !checkZeroBytes(outEnc)) {
+                std::cerr << "[FAIL] Test 53: EncryptedNotAcknowledged guard did not run before secondary import" << std::endl;
+                return 1;
+            }
+
+            pdf::PdfiumDocument::setDescriptorStreamThresholdForTesting(64);
+            QFile srcF(rootDir.filePath(QStringLiteral("tests/fixtures/page_org_merge_a.pdf")));
+            if (!srcF.open(QIODevice::ReadOnly)) return 1;
+            auto docStreamed = pdf::createDocument();
+            const auto streamErr = docStreamed->loadFromDescriptor(srcF.handle(), "", false);
+            srcF.close();
+            pdf::PdfiumDocument::resetDescriptorStreamThresholdForTesting();
+            if (streamErr != pdf::DocumentError::None) return 1;
+            const QString outStream = tdir.filePath(QStringLiteral("guard_stream_sec.pdf"));
+            QFile fStream(outStream);
+            if (!fStream.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            const auto resStream = docStreamed->organizePages({{0, 0, 1}}, fStream.handle(), {}, nullptr, {bufC});
+            fStream.close();
+            if (resStream.status != pdf::OrganizeStatus::StreamedSourceUnsupported || !checkZeroBytes(outStream)) {
+                std::cerr << "[FAIL] Test 53: StreamedSourceUnsupported guard did not fire with secondary" << std::endl;
+                return 1;
+            }
+        }
+
+        // 9. Hostile fixtures reused as secondary sources: no crash/hang, clean status, zero-byte failure invariant.
+        {
+            const char* hostileSecNames[] = {
+                "tests/fixtures/hostile_form_cycles_and_malformed.pdf",
+                "tests/fixtures/hostile_form_many_widgets.pdf",
+                "tests/fixtures/hostile_form_oversize_values.pdf",
+                "tests/fixtures/hostile_form_deep_hierarchy.pdf",
+                "tests/fixtures/hostile_form_long_names.pdf",
+                "tests/fixtures/redaction/pagetree_loop.pdf",
+                "tests/fixtures/redaction/lying_length.pdf",
+                "tests/fixtures/redaction/form_recursion.pdf",
+                "tests/fixtures/redaction/huge_page.pdf",
+            };
+            for (const char* name : hostileSecNames) {
+                auto hBuf = loadBytes(rootDir.filePath(QString::fromLatin1(name)));
+                if (!hBuf) {
+                    std::cerr << "[FAIL] Test 53: missing hostile fixture " << name << std::endl;
+                    return 1;
+                }
+                const QString out = tdir.filePath(QStringLiteral("hostile_sec_%1.pdf")
+                    .arg(QFileInfo(QString::fromLatin1(name)).baseName()));
+                QFile f(out);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                const auto res = docA->organizePages({{0, 0, 0}, {0, 0, 1}}, f.handle(), {}, nullptr, {hBuf});
+                f.close();
+                const bool validOutcome =
+                    (res.status == pdf::OrganizeStatus::Ok && res.bytesWritten > 0 && QFileInfo(out).size() > 0) ||
+                    (res.status != pdf::OrganizeStatus::Ok && res.bytesWritten == 0 && QFileInfo(out).size() == 0);
+                if (!validOutcome) {
+                    std::cerr << "[FAIL] Test 53: hostile secondary " << name
+                              << " produced inconsistent status=" << static_cast<int>(res.status)
+                              << " bytes=" << res.bytesWritten
+                              << " fileSize=" << QFileInfo(out).size() << std::endl;
+                    return 1;
+                }
+                if (res.status == pdf::OrganizeStatus::Ok) {
+                    auto rel = pdf::createDocument();
+                    if (rel->loadFromFile(out.toStdString()) != pdf::DocumentError::None || rel->pageCount() != 2) {
+                        std::cerr << "[FAIL] Test 53: hostile secondary " << name
+                                  << " claimed Ok but output failed reload" << std::endl;
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        std::cout << "  -> Passed: cross-doc guards, caps, invalid specs, zero-byte failures, and hostile secondaries verified." << std::endl;
+    }
+
     std::cout << "========================================" << std::endl;
-    std::cout << " ALL 51 TESTS PASSED SUCCESSFULLY!      " << std::endl;
+    std::cout << " ALL 53 TESTS PASSED SUCCESSFULLY!      " << std::endl;
     std::cout << "========================================" << std::endl;
     return 0;
 }
