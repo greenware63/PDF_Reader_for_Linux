@@ -4317,8 +4317,8 @@ int main(int argc, char* argv[]) {
     // --- TEST 44: Page Organization over IPC (protocol v15) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 16) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 16" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 17) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 17" << std::endl;
             return 1;
         }
 
@@ -4670,9 +4670,9 @@ int main(int argc, char* argv[]) {
                 ds.setVersion(QDataStream::Qt_6_4);
                 ds << static_cast<qint64>(443) << static_cast<quint32>(pdf::kMaxOrganizedPages + 1);
                 for (size_t i = 0; i <= pdf::kMaxOrganizedPages; ++i) {
-                    ds << static_cast<qint32>(0) << static_cast<qint32>(0);
+                    ds << static_cast<qint32>(0) << static_cast<qint32>(0) << static_cast<qint32>(0);
                 }
-                ds << false << false;
+                ds << false << false << static_cast<quint32>(0);
                 pdf::ipc::OrganizePagesRequest parsedOverCap;
                 if (pdf::ipc::deserialize(overCap, parsedOverCap)) {
                     std::cerr << "[FAIL] 44c: OrganizePagesRequest deserializer accepted > kMaxOrganizedPages entries" << std::endl;
@@ -4858,6 +4858,953 @@ int main(int argc, char* argv[]) {
 #endif
 
         std::cout << "  -> Passed: OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog) verified." << std::endl;
+    }
+
+    // --- TEST 45: Cross-document Page Organization over IPC (protocol v17) ---
+    std::cout << "[TEST 45] Testing cross-document OrganizePages over IPC v17 (multi-fd, caps, inode, heartbeat, worst-case)..." << std::endl;
+    {
+        auto resolveFixture = [&](const QString& rel) -> QString {
+            QString p = QFileInfo(samplePdf).dir().filePath(QStringLiteral("tests/fixtures/") + rel);
+            if (!QFileInfo::exists(p)) {
+                p = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tests/fixtures/") + rel);
+            }
+            if (!QFileInfo::exists(p)) {
+                p = QStringLiteral("tests/fixtures/") + rel;
+            }
+            return p;
+        };
+
+        const QString mergeA = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+        const QString mergeB = resolveFixture(QStringLiteral("page_org_merge_b.pdf"));
+        const QString mergeC = resolveFixture(QStringLiteral("page_org_merge_c.pdf"));
+        const QString mergeWidgets = resolveFixture(QStringLiteral("page_org_merge_widgets.pdf"));
+        const QString mergeEnc = resolveFixture(QStringLiteral("page_org_merge_enc.pdf"));
+
+        QTemporaryDir rootTemp;
+        if (!rootTemp.isValid()) {
+            std::cerr << "[FAIL] 45: Failed to create root temp directory" << std::endl;
+            return 1;
+        }
+        const QString workSubdir = rootTemp.filePath(QStringLiteral("sec_work"));
+        if (!QDir().mkpath(workSubdir)) {
+            std::cerr << "[FAIL] 45: Failed to create sec_work subdir" << std::endl;
+            return 1;
+        }
+
+        auto openWriteFd = [](const QString& path) -> int {
+#ifdef _WIN32
+            return ::_wopen(path.toStdWString().c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+            return ::open(path.toLocal8Bit().constData(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
+        };
+        auto openReadFd = [](const QString& path) -> int {
+#ifdef _WIN32
+            return ::_wopen(path.toStdWString().c_str(), _O_RDONLY | _O_BINARY);
+#else
+            return ::open(path.toLocal8Bit().constData(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+#endif
+        };
+        auto writeSparseValidPdf = [](const QString& path, uint64_t exactBytes, const char* marker = "S-1") -> bool {
+            QByteArray header("%PDF-1.4\n");
+            const qint64 off1 = header.size();
+            header += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+            const qint64 off2 = header.size();
+            header += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+            const qint64 off3 = header.size();
+            header += "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n";
+            const qint64 off4 = header.size();
+            header += "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+            const QByteArray st = QByteArray("BT /F1 14 Tf 20 360 Td (") + marker + ") Tj ET";
+            const qint64 off5 = header.size();
+            header += "5 0 obj\n<< /Length " + QByteArray::number(st.size()) + " >>\nstream\n" + st + "\nendstream\nendobj\n";
+            const qint64 off6 = header.size();
+
+            // Place a dead unreferenced stream object containing a sparse hole so total file size == exactBytes.
+            const QByteArray s6Prefix = "6 0 obj\n<< /Length ";
+            const QByteArray s6Mid = " >>\nstream\n";
+            const QByteArray s6Suffix = "\nendstream\nendobj\n";
+            auto buildTail = [&](qint64 endObjOffset) {
+                QByteArray tail = s6Suffix;
+                const qint64 xrefPos = endObjOffset + tail.size();
+                tail += "xref\n0 7\n0000000000 65535 f \n";
+                auto fmtOff = [](qint64 o) { return QByteArray::number(o).rightJustified(10, '0') + " 00000 n \n"; };
+                tail += fmtOff(off1) + fmtOff(off2) + fmtOff(off3) + fmtOff(off4) + fmtOff(off5) + fmtOff(off6);
+                tail += "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xrefPos) + "\n%%EOF\n";
+                return tail;
+            };
+
+            // Solve fixed-point length so formatted byte lengths match exactBytes.
+            qint64 streamLen = static_cast<qint64>(exactBytes) - off6 - 250;
+            for (int iter = 0; iter < 5; ++iter) {
+                const QByteArray obj6Hdr = s6Prefix + QByteArray::number(streamLen) + s6Mid;
+                const qint64 holeEnd = off6 + obj6Hdr.size() + streamLen;
+                const QByteArray tail = buildTail(holeEnd);
+                const qint64 total = holeEnd + tail.size();
+                streamLen += static_cast<qint64>(exactBytes) - total;
+            }
+            if (streamLen < 0) return false;
+            const QByteArray obj6Hdr = s6Prefix + QByteArray::number(streamLen) + s6Mid;
+            const qint64 holeEnd = off6 + obj6Hdr.size() + streamLen;
+            const QByteArray tail = buildTail(holeEnd);
+            if (static_cast<uint64_t>(holeEnd + tail.size()) != exactBytes) return false;
+
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            if (f.write(header) != header.size() || f.write(obj6Hdr) != obj6Hdr.size()) return false;
+            if (!f.resize(static_cast<qint64>(exactBytes))) return false;
+            if (!f.seek(holeEnd) || f.write(tail) != tail.size()) return false;
+            f.flush();
+            return static_cast<uint64_t>(QFileInfo(path).size()) == exactBytes;
+        };
+
+#ifdef Q_OS_LINUX
+        auto countWorkerSecWorkFds = [&](qint64 workerPid) -> int {
+            if (workerPid <= 0) return -1;
+            const QString fdDir = QStringLiteral("/proc/%1/fd").arg(workerPid);
+            QDir dir(fdDir);
+            if (!dir.exists()) return -1;
+            int count = 0;
+            for (const QFileInfo& entry : dir.entryInfoList(QDir::System | QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+                if (entry.symLinkTarget().contains(QStringLiteral("sec_work"))) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+#endif
+
+        // 45a. Wire serialization round-trip (kills sourceId off-by-one and validates caps)
+        {
+            pdf::ipc::OrganizePagesRequest wireReq{
+                450,
+                {{2, 90, 0}, {0, 180, 1}, {1, 270, 7}},
+                true,
+                false,
+                8,
+            };
+            const QByteArray reqBytes = pdf::ipc::serialize(wireReq);
+            pdf::ipc::OrganizePagesRequest reqOut;
+            if (!pdf::ipc::deserialize(reqBytes, reqOut)) {
+                std::cerr << "[FAIL] 45a: failed to deserialize valid v17 OrganizePagesRequest" << std::endl;
+                return 1;
+            }
+            if (reqOut.pages.size() != 3 || reqOut.pages[0].sourceId != 0 ||
+                reqOut.pages[1].sourceId != 1 || reqOut.pages[2].sourceId != 7) {
+                std::cerr << "[FAIL] 45a: PageSpec::sourceId round-trip mismatch" << std::endl;
+                return 1;
+            }
+            if (reqOut.secondaryCount != 8 || !reqOut.allowInvalidateSignatures || reqOut.allowDecrypt) {
+                std::cerr << "[FAIL] 45a: OrganizePagesRequest secondaryCount/flags round-trip mismatch" << std::endl;
+                return 1;
+            }
+
+            // Deserializer must reject secondaryCount > 8
+            pdf::ipc::OrganizePagesRequest overSecReq = wireReq;
+            overSecReq.secondaryCount = 9;
+            pdf::ipc::OrganizePagesRequest parsedOverSec;
+            if (pdf::ipc::deserialize(pdf::ipc::serialize(overSecReq), parsedOverSec)) {
+                std::cerr << "[FAIL] 45a: deserializer accepted secondaryCount > 8" << std::endl;
+                return 1;
+            }
+
+            // Response serialization round-trip for new status and outputPath/secondaryCatalogDropped
+            pdf::ipc::OrganizePagesResponse wireRes{
+                450, false, pdf::OrganizeStatus::SecondaryTooLarge, 0, 1, 2, true,
+                QStringLiteral("too large"), true, pdf::OrganizeOutputPath::FreshCreate
+            };
+            pdf::ipc::OrganizePagesResponse resOut;
+            if (!pdf::ipc::deserialize(pdf::ipc::serialize(wireRes), resOut)) {
+                std::cerr << "[FAIL] 45a: failed to deserialize v17 OrganizePagesResponse" << std::endl;
+                return 1;
+            }
+            if (resOut.status != pdf::OrganizeStatus::SecondaryTooLarge ||
+                !resOut.secondaryCatalogDropped ||
+                resOut.outputPath != pdf::OrganizeOutputPath::FreshCreate) {
+                std::cerr << "[FAIL] 45a: OrganizePagesResponse fields mismatch on round-trip" << std::endl;
+                return 1;
+            }
+        }
+
+        // 45b. Live IPC merge & insert round-trips (PrimaryScratch, FreshCreate, plain control, 8-doc max)
+        {
+            pdf::ipc::WorkerClient client;
+            if (client.openDocumentSync(451, mergeA.toStdString()).error != pdf::DocumentError::None) {
+                std::cerr << "[FAIL] 45b: failed to open mergeA" << std::endl;
+                return 1;
+            }
+
+            // 1. PrimaryScratch: [B-2, A-1, B-1(90), A-3(180)]
+            const QString scratchOut = rootTemp.filePath(QStringLiteral("sec_work/merged_scratch.pdf"));
+            const int wfd1 = openWriteFd(scratchOut);
+            const int sfd1 = openReadFd(mergeB);
+            auto r1 = client.organizePagesSync(
+                451,
+                {{1, 0, 1}, {0, 0, 0}, {0, 90, 1}, {2, 180, 0}},
+                {},
+                wfd1,
+                {sfd1});
+#ifdef Q_OS_LINUX
+            if (::fcntl(wfd1, F_GETFD) != -1 || errno != EBADF) {
+                std::cerr << "[FAIL] 45b: caller writeFd was not closed after PrimaryScratch merge" << std::endl;
+                return 1;
+            }
+            if (::fcntl(sfd1, F_GETFD) != -1 || errno != EBADF) {
+                std::cerr << "[FAIL] 45b: caller secondaryFd was not closed after PrimaryScratch merge" << std::endl;
+                return 1;
+            }
+#endif
+            if (!r1.success || r1.status != pdf::OrganizeStatus::Ok) {
+                std::cerr << "[FAIL] 45b: PrimaryScratch merge returned failure (" << r1.errorMessage.toStdString() << ")" << std::endl;
+                return 1;
+            }
+            if (r1.outputPath != pdf::OrganizeOutputPath::PrimaryScratch) {
+                std::cerr << "[FAIL] 45b: expected PrimaryScratch outputPath" << std::endl;
+                return 1;
+            }
+            if (!r1.secondaryCatalogDropped) {
+                std::cerr << "[FAIL] 45b: expected secondaryCatalogDropped=true when mergeB contributed" << std::endl;
+                return 1;
+            }
+            if (r1.bytesWritten == 0 || static_cast<qint64>(r1.bytesWritten) != QFileInfo(scratchOut).size()) {
+                std::cerr << "[FAIL] 45b: PrimaryScratch bytesWritten does not match file size" << std::endl;
+                return 1;
+            }
+
+            // Reload PrimaryScratch output in fresh client and verify order, sizes, text markers
+            {
+                pdf::ipc::WorkerClient verClient;
+                auto vo = verClient.openDocumentSync(452, scratchOut.toStdString());
+                if (vo.error != pdf::DocumentError::None || vo.pageCount != 4 || vo.pageSizes.size() != 4) {
+                    std::cerr << "[FAIL] 45b: failed to reload PrimaryScratch output or wrong page count" << std::endl;
+                    return 1;
+                }
+                const struct { double w; double h; const char* marker; } exp[4] = {
+                    {410.0, 560.0, "B-2"},
+                    {320.0, 440.0, "A-1"},
+                    {540.0, 380.0, "B-1"},
+                    {360.0, 520.0, "A-3"},
+                };
+                for (int i = 0; i < 4; ++i) {
+                    if (std::abs(vo.pageSizes[static_cast<size_t>(i)].first - exp[i].w) > 1.0 ||
+                        std::abs(vo.pageSizes[static_cast<size_t>(i)].second - exp[i].h) > 1.0) {
+                        std::cerr << "[FAIL] 45b: reloaded page " << i << " size mismatch" << std::endl;
+                        return 1;
+                    }
+                    auto pt = verClient.getPageTextSync(452, i);
+                    const QString txt = pt ? QString::fromStdU16String(pt->text) : QString();
+                    if (!txt.contains(QString::fromLatin1(exp[i].marker))) {
+                        std::cerr << "[FAIL] 45b: reloaded page " << i << " missing marker " << exp[i].marker << std::endl;
+                        return 1;
+                    }
+                }
+                verClient.closeDocumentSync();
+                verClient.stop();
+            }
+
+            // 2. FreshCreate across 3 docs (C and B; 0 primary pages kept)
+            const QString freshOut = rootTemp.filePath(QStringLiteral("sec_work/merged_fresh.pdf"));
+            const int wfd2 = openWriteFd(freshOut);
+            const int sfdC = openReadFd(mergeC);
+            const int sfdB = openReadFd(mergeB);
+            auto r2 = client.organizePagesSync(451, {{1, 0, 1}, {0, 0, 2}}, {}, wfd2, {sfdC, sfdB});
+            if (!r2.success || r2.status != pdf::OrganizeStatus::Ok) {
+                std::cerr << "[FAIL] 45b: FreshCreate merge failed (" << r2.errorMessage.toStdString() << ")" << std::endl;
+                return 1;
+            }
+            if (r2.outputPath != pdf::OrganizeOutputPath::FreshCreate) {
+                std::cerr << "[FAIL] 45b: expected FreshCreate outputPath" << std::endl;
+                return 1;
+            }
+            if (!r2.secondaryCatalogDropped) {
+                std::cerr << "[FAIL] 45b: FreshCreate with mergeB did not set secondaryCatalogDropped" << std::endl;
+                return 1;
+            }
+            {
+                pdf::ipc::WorkerClient verClient;
+                auto vo = verClient.openDocumentSync(453, freshOut.toStdString());
+                if (vo.error != pdf::DocumentError::None || vo.pageCount != 2) {
+                    std::cerr << "[FAIL] 45b: failed to reload FreshCreate output" << std::endl;
+                    return 1;
+                }
+                auto t0 = verClient.getPageTextSync(453, 0);
+                auto t1 = verClient.getPageTextSync(453, 1);
+                if (!t0 || !QString::fromStdU16String(t0->text).contains(QStringLiteral("C-2"))) {
+                    std::cerr << "[FAIL] 45b: FreshCreate page 0 missing C-2" << std::endl;
+                    return 1;
+                }
+                if (!t1 || !QString::fromStdU16String(t1->text).contains(QStringLiteral("B-1"))) {
+                    std::cerr << "[FAIL] 45b: FreshCreate page 1 missing B-1" << std::endl;
+                    return 1;
+                }
+                verClient.closeDocumentSync();
+                verClient.stop();
+            }
+
+            // 3. Plain-secondary control: secondaryCatalogDropped must be false
+            const QString plainOut = rootTemp.filePath(QStringLiteral("sec_work/merged_plain.pdf"));
+            auto rPlain = client.organizePagesSync(451, {{0, 0, 0}, {0, 0, 1}}, {}, openWriteFd(plainOut), {openReadFd(mergeC)});
+            if (!rPlain.success || rPlain.secondaryCatalogDropped) {
+                std::cerr << "[FAIL] 45b: plain secondary unexpectedly reported secondaryCatalogDropped=true" << std::endl;
+                return 1;
+            }
+
+            // 4. Max 8 secondaries (9 total fds in one sendmsg) -> Ok, 9 pages
+            std::vector<int> eightFds;
+            std::vector<pdf::PageSpec> nineSpecs = {{0, 0, 0}};
+            for (int i = 0; i < 8; ++i) {
+                eightFds.push_back(openReadFd(mergeC));
+                nineSpecs.push_back({0, 0, i + 1});
+            }
+            const QString eightOut = rootTemp.filePath(QStringLiteral("sec_work/merged_8secs.pdf"));
+            auto rEight = client.organizePagesSync(451, nineSpecs, {}, openWriteFd(eightOut), eightFds);
+            if (!rEight.success || rEight.status != pdf::OrganizeStatus::Ok) {
+                std::cerr << "[FAIL] 45b: 8-secondary merge over IPC failed (" << rEight.errorMessage.toStdString() << ")" << std::endl;
+                return 1;
+            }
+            client.closeDocumentSync();
+            client.stop();
+        }
+
+        // 45c. Guard statuses + sparse-file caps + descriptor rejections + /proc/<pid>/fd zero-leak check
+        {
+            pdf::ipc::WorkerClient client;
+            if (client.openDocumentSync(454, mergeA.toStdString()).error != pdf::DocumentError::None) {
+                std::cerr << "[FAIL] 45c: failed to open mergeA" << std::endl;
+                return 1;
+            }
+
+            const QString corruptPath = rootTemp.filePath(QStringLiteral("sec_work/corrupt.pdf"));
+            {
+                QFile cf(corruptPath);
+                if (!cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+                cf.write("NOT_A_PDF_BYTES_123456");
+            }
+
+            auto assertStatusAndZeroBytes = [&](const QString& tag,
+                                                const std::vector<pdf::PageSpec>& specs,
+                                                const std::vector<int>& secFds,
+                                                pdf::OrganizeStatus expectedStatus,
+                                                const QString& expectedErrSubstr = {}) -> bool {
+                const QString outPath = rootTemp.filePath(QStringLiteral("sec_work/fail_%1.pdf").arg(tag));
+                const int wfd = openWriteFd(outPath);
+                auto resp = client.organizePagesSync(454, specs, {}, wfd, secFds);
+#ifdef Q_OS_LINUX
+                if (::fcntl(wfd, F_GETFD) != -1 || errno != EBADF) {
+                    std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): caller writeFd leaked after failure" << std::endl;
+                    return false;
+                }
+                for (size_t i = 0; i < secFds.size(); ++i) {
+                    if (secFds[i] >= 0 && (::fcntl(secFds[i], F_GETFD) != -1 || errno != EBADF)) {
+                        std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): caller secFd[" << i << "] leaked" << std::endl;
+                        return false;
+                    }
+                }
+#endif
+                if (resp.success) {
+                    std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): expected failure, got success=true" << std::endl;
+                    return false;
+                }
+                if (resp.status != expectedStatus) {
+                    std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): expected status="
+                              << static_cast<int>(expectedStatus) << ", got status="
+                              << static_cast<int>(resp.status) << " (err=" << resp.errorMessage.toStdString() << ")" << std::endl;
+                    return false;
+                }
+                if (!expectedErrSubstr.isEmpty() && !resp.errorMessage.contains(expectedErrSubstr, Qt::CaseInsensitive)) {
+                    std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): expected error containing '"
+                              << expectedErrSubstr.toStdString() << "', got '" << resp.errorMessage.toStdString() << "'" << std::endl;
+                    return false;
+                }
+                if (resp.bytesWritten != 0 || QFileInfo(outPath).size() != 0) {
+                    std::cerr << "[FAIL] 45c (" << tag.toStdString() << "): expected 0 bytes written, got "
+                              << resp.bytesWritten << " (disk " << QFileInfo(outPath).size() << ")" << std::endl;
+                    return false;
+                }
+                return true;
+            };
+
+            // Statuses over IPC
+            if (!assertStatusAndZeroBytes(QStringLiteral("sec_enc"), {{0, 0, 0}, {0, 0, 1}}, {openReadFd(mergeEnc)}, pdf::OrganizeStatus::SecondaryEncrypted)) return 1;
+            if (!assertStatusAndZeroBytes(QStringLiteral("sec_invalid"), {{0, 0, 0}, {0, 0, 1}}, {openReadFd(corruptPath)}, pdf::OrganizeStatus::SecondaryInvalid)) return 1;
+            if (!assertStatusAndZeroBytes(QStringLiteral("sec_widgets"), {{0, 0, 0}, {1, 0, 1}}, {openReadFd(mergeWidgets)}, pdf::OrganizeStatus::WidgetPagesUnsupported)) return 1;
+            if (!assertStatusAndZeroBytes(QStringLiteral("src_oob"), {{0, 0, 0}, {0, 0, 2}}, {openReadFd(mergeC)}, pdf::OrganizeStatus::SourceOutOfRange)) return 1;
+            {
+                std::vector<int> nineFds;
+                for (int i = 0; i < 9; ++i) nineFds.push_back(openReadFd(mergeC));
+                if (!assertStatusAndZeroBytes(QStringLiteral("too_many"), {{0, 0, 0}, {0, 0, 1}}, nineFds, pdf::OrganizeStatus::TooManySources)) return 1;
+            }
+
+            // Sparse SecondaryTooLarge: per-file > 128 MiB and aggregate > 256 MiB
+            const QString sparse129Path = rootTemp.filePath(QStringLiteral("sec_work/sparse_129m.pdf"));
+            if (!writeSparseValidPdf(sparse129Path, pdf::kMaxSecondaryFileBytes + 1, "BIG1")) {
+                std::cerr << "[FAIL] 45c: failed to create sparse_129m.pdf" << std::endl;
+                return 1;
+            }
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("too_large_file"),
+                    {{0, 0, 0}, {0, 0, 1}},
+                    {openReadFd(sparse129Path)},
+                    pdf::OrganizeStatus::SecondaryTooLarge,
+                    QStringLiteral("per-file"))) {
+                return 1;
+            }
+
+            const QString sparse90Path = rootTemp.filePath(QStringLiteral("sec_work/sparse_90m.pdf"));
+            if (!writeSparseValidPdf(sparse90Path, 90ULL * 1024ULL * 1024ULL, "S90")) {
+                std::cerr << "[FAIL] 45c: failed to create sparse_90m.pdf" << std::endl;
+                return 1;
+            }
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("too_large_agg"),
+                    {{0, 0, 0}, {0, 0, 1}, {0, 0, 2}, {0, 0, 3}},
+                    {openReadFd(sparse90Path), openReadFd(sparse90Path), openReadFd(sparse90Path)},
+                    pdf::OrganizeStatus::SecondaryTooLarge,
+                    QStringLiteral("aggregate"))) {
+                return 1;
+            }
+
+#ifdef Q_OS_LINUX
+            // O_RDWR secondary descriptor must be rejected (pread would otherwise succeed!)
+            const QString rwSecCopy = rootTemp.filePath(QStringLiteral("sec_work/rw_copy.pdf"));
+            if (!QFile::copy(mergeC, rwSecCopy)) return 1;
+            const int rwSecFd = ::open(rwSecCopy.toLocal8Bit().constData(), O_RDWR | O_CLOEXEC);
+            if (rwSecFd < 0) return 1;
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("sec_rdwr"),
+                    {{0, 0, 0}, {0, 0, 1}},
+                    {rwSecFd},
+                    pdf::OrganizeStatus::InvalidSpec,
+                    QStringLiteral("read-only"))) {
+                return 1;
+            }
+
+            // Directory, pipe, and /dev/null (non-regular files) rejected with S_ISREG check
+            const int dirSecFd = ::open(workSubdir.toLocal8Bit().constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dirSecFd < 0) return 1;
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("sec_dir"),
+                    {{0, 0, 0}, {0, 0, 1}},
+                    {dirSecFd},
+                    pdf::OrganizeStatus::InvalidSpec,
+                    QStringLiteral("regular file"))) {
+                return 1;
+            }
+
+            const int devNullFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (devNullFd < 0) return 1;
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("sec_devnull"),
+                    {{0, 0, 0}, {0, 0, 1}},
+                    {devNullFd},
+                    pdf::OrganizeStatus::InvalidSpec,
+                    QStringLiteral("regular file"))) {
+                return 1;
+            }
+
+            int pipeSec[2]{-1, -1};
+            if (::pipe2(pipeSec, O_CLOEXEC) != 0) return 1;
+            if (!assertStatusAndZeroBytes(
+                    QStringLiteral("sec_pipe"),
+                    {{0, 0, 0}, {0, 0, 1}},
+                    {pipeSec[0]},
+                    pdf::OrganizeStatus::InvalidSpec,
+                    QStringLiteral("regular file"))) {
+                ::close(pipeSec[1]);
+                return 1;
+            }
+            // Verify write-end sees POLLERR (worker closed rejected pipe secondary)
+            struct pollfd secPfd{};
+            secPfd.fd = pipeSec[1];
+            secPfd.events = POLLOUT;
+            const int secPoll = ::poll(&secPfd, 1, 200);
+            ::close(pipeSec[1]);
+            if (secPoll <= 0 || (secPfd.revents & POLLERR) == 0) {
+                std::cerr << "[FAIL] 45c: worker leaked rejected secondary pipe fd (no POLLERR)" << std::endl;
+                return 1;
+            }
+
+            // Same-inode check: output fd and secondary fd pointing to identical inode (would overwrite itself without check!)
+            const QString sameInodePath = rootTemp.filePath(QStringLiteral("sec_work/same_inode.pdf"));
+            if (!QFile::copy(mergeC, sameInodePath)) return 1;
+            const int sameWriteFd = ::open(sameInodePath.toLocal8Bit().constData(), O_RDWR | O_CLOEXEC);
+            const int sameReadFd = ::open(sameInodePath.toLocal8Bit().constData(), O_RDONLY | O_CLOEXEC);
+            auto rSame = client.organizePagesSync(454, {{0, 0, 1}}, {}, sameWriteFd, {sameReadFd});
+            if (rSame.success || rSame.status != pdf::OrganizeStatus::InvalidSpec ||
+                !rSame.errorMessage.contains(QStringLiteral("inode"), Qt::CaseInsensitive)) {
+                std::cerr << "[FAIL] 45c: same-inode output and secondary did not fail with InvalidSpec inode error" << std::endl;
+                return 1;
+            }
+
+            // Verify worker still alive and /proc/<pid>/fd holds zero leaked descriptors in sec_work
+            if (!client.listAnnotationsSync(454, 0).success) {
+                std::cerr << "[FAIL] 45c: worker failed health check after rejected requests" << std::endl;
+                return 1;
+            }
+            const int leakedAfterGuards = countWorkerSecWorkFds(client.workerPid());
+            if (leakedAfterGuards != 0) {
+                std::cerr << "[FAIL] 45c: /proc/<pid>/fd leaked " << leakedAfterGuards << " sec_work descriptor(s)" << std::endl;
+                return 1;
+            }
+
+            // EBADF early-fail check on caller's valid fds passed alongside an already-closed fd >= 0
+            {
+                const QString ebadfOut = rootTemp.filePath(QStringLiteral("sec_work/ebadf_out.pdf"));
+                const int validWfd = openWriteFd(ebadfOut);
+                const int validSecFd = openReadFd(mergeC);
+                int closedFd = openReadFd(mergeB);
+                ::close(closedFd);
+                auto rEbadf = client.organizePagesSync(454, {{0, 0, 0}}, {}, validWfd, {validSecFd, closedFd});
+                if (::fcntl(validWfd, F_GETFD) != -1 || errno != EBADF) {
+                    std::cerr << "[FAIL] 45c: caller writeFd leaked on EBADF sendmsg failure" << std::endl;
+                    return 1;
+                }
+                if (::fcntl(validSecFd, F_GETFD) != -1 || errno != EBADF) {
+                    std::cerr << "[FAIL] 45c: caller secondaryFd leaked on EBADF sendmsg failure" << std::endl;
+                    return 1;
+                }
+                if (rEbadf.success) {
+                    std::cerr << "[FAIL] 45c: EBADF organizePagesSync unexpectedly succeeded" << std::endl;
+                    return 1;
+                }
+            }
+#endif
+            client.closeDocumentSync();
+
+            // Early-fail on stopped WorkerClient must close both writeFd and secondaryFds
+            client.stop();
+            const int stoppedWfd = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/stopped_out.pdf")));
+            const int stoppedSfd = openReadFd(mergeC);
+            client.requestOrganizePages(454, {{0, 0, 0}, {0, 0, 1}}, {}, stoppedWfd, {stoppedSfd});
+#ifdef Q_OS_LINUX
+            if (::fcntl(stoppedWfd, F_GETFD) != -1 || errno != EBADF ||
+                ::fcntl(stoppedSfd, F_GETFD) != -1 || errno != EBADF) {
+                std::cerr << "[FAIL] 45c: stopped WorkerClient leaked caller fds on early-fail" << std::endl;
+                return 1;
+            }
+
+            // Deterministic idempotent-close regression test for pdf::ipc::OwnedFdList:
+            // closing fd N via closeAll() and immediately opening another file reuses fd N;
+            // the subsequent destructor must not double-close the stranger's descriptor.
+            {
+                const QString fileA = rootTemp.filePath(QStringLiteral("sec_work/idempotent_a.tmp"));
+                const QString fileB = rootTemp.filePath(QStringLiteral("sec_work/idempotent_b.tmp"));
+                int reusedFd = -1;
+                {
+                    const int fdA = ::open(fileA.toUtf8().constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+                    if (fdA < 0) {
+                        std::cerr << "[FAIL] 45c: failed to open idempotent_a.tmp" << std::endl;
+                        return 1;
+                    }
+                    const int fdN = fdA;
+                    pdf::ipc::OwnedFdList owner({fdA});
+                    owner.closeAll();
+                    if (owner.fds.size() != 1 || owner.fds[0] != -1) {
+                        std::cerr << "[FAIL] 45c: OwnedFdList::closeAll() did not reset slot to -1" << std::endl;
+                        return 1;
+                    }
+                    const int fdB = ::open(fileB.toUtf8().constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+                    if (fdB < 0) {
+                        std::cerr << "[FAIL] 45c: failed to open idempotent_b.tmp" << std::endl;
+                        return 1;
+                    }
+                    if (fdB != fdN) {
+                        ::close(fdB);
+                        std::cerr << "[FAIL] 45c: expected reused fd " << fdN << ", got " << fdB << std::endl;
+                        return 1;
+                    }
+                    reusedFd = fdB;
+                }
+                if (::fcntl(reusedFd, F_GETFD) == -1) {
+                    std::cerr << "[FAIL] 45c: OwnedFdList destructor double-closed reused fd " << reusedFd << std::endl;
+                    return 1;
+                }
+                if (::write(reusedFd, "ok", 2) != 2) {
+                    ::close(reusedFd);
+                    std::cerr << "[FAIL] 45c: reused fd write failed after OwnedFdList destructor" << std::endl;
+                    return 1;
+                }
+                ::close(reusedFd);
+            }
+#endif
+        }
+
+#ifdef Q_OS_LINUX
+        // 45d. Raw socket descriptor count mismatch & secondaryCount > 8 & worker fd leak verification
+        {
+            const QString rawSocketName = QStringLiteral("pdf_test45_hygiene_%1").arg(QCoreApplication::applicationPid());
+            QProcess rawWorker;
+            rawWorker.start(workerExe, QStringList() << QStringLiteral("--socket") << rawSocketName);
+            if (!rawWorker.waitForStarted(5000)) return 1;
+            QLocalSocket rawSock;
+            rawSock.setSocketOptions(QLocalSocket::AbstractNamespaceOption);
+            if (!waitFor([&]() {
+                    if (rawSock.state() != QLocalSocket::ConnectedState && rawSock.state() != QLocalSocket::ConnectingState) {
+                        rawSock.connectToServer(rawSocketName);
+                    }
+                    return rawSock.state() == QLocalSocket::ConnectedState;
+                }, 5000)) {
+                rawWorker.kill();
+                return 1;
+            }
+            QByteArray rawIn;
+            QObject::connect(&rawSock, &QLocalSocket::readyRead, [&]() { rawIn.append(rawSock.readAll()); });
+            auto waitReply = [&](pdf::ipc::MessageType expectedType, QByteArray& outPayload) -> bool {
+                return waitFor([&]() {
+                    while (static_cast<size_t>(rawIn.size()) >= sizeof(pdf::ipc::PacketHeader)) {
+                        pdf::ipc::PacketHeader hdr;
+                        std::memcpy(&hdr, rawIn.constData(), sizeof(hdr));
+                        const size_t full = sizeof(hdr) + hdr.payloadSize;
+                        if (static_cast<size_t>(rawIn.size()) < full) return false;
+                        const auto t = static_cast<pdf::ipc::MessageType>(hdr.type);
+                        QByteArray pl = rawIn.mid(static_cast<qsizetype>(sizeof(hdr)), static_cast<qsizetype>(hdr.payloadSize));
+                        rawIn.remove(0, static_cast<qsizetype>(full));
+                        if (t == expectedType) {
+                            outPayload = pl;
+                            return true;
+                        }
+                    }
+                    return false;
+                }, 5000);
+            };
+            auto sendRaw = [&](pdf::ipc::MessageType msgType, const QByteArray& payload, const std::vector<int>& sendFds) {
+                QByteArray pkt = pdf::ipc::buildPacket(msgType, payload);
+                struct msghdr msg{};
+                struct iovec iov{};
+                iov.iov_base = pkt.data();
+                iov.iov_len = static_cast<size_t>(pkt.size());
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                std::vector<char> cmsgBuf;
+                if (!sendFds.empty()) {
+                    const size_t fdBytes = sendFds.size() * sizeof(int);
+                    cmsgBuf.resize(CMSG_SPACE(fdBytes), 0);
+                    msg.msg_control = cmsgBuf.data();
+                    msg.msg_controllen = cmsgBuf.size();
+                    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+                    cmsg->cmsg_level = SOL_SOCKET;
+                    cmsg->cmsg_type = SCM_RIGHTS;
+                    cmsg->cmsg_len = CMSG_LEN(fdBytes);
+                    std::memcpy(CMSG_DATA(cmsg), sendFds.data(), fdBytes);
+                }
+                ::sendmsg(static_cast<int>(rawSock.socketDescriptor()), &msg, 0);
+            };
+
+            // Open mergeA on docId=455 so mismatch cases test WorkerServer descriptor validation rather than missing-doc failure.
+            {
+                pdf::ipc::OpenDocumentRequest openReq{455, mergeA, QString()};
+                int afd = openReadFd(mergeA);
+                sendRaw(pdf::ipc::MessageType::OpenDocumentRequest, pdf::ipc::serialize(openReq), {afd});
+                ::close(afd);
+                QByteArray opl;
+                pdf::ipc::OpenDocumentResponse oresp;
+                if (!waitReply(pdf::ipc::MessageType::OpenDocumentResponse, opl) ||
+                    !pdf::ipc::deserialize(opl, oresp) || oresp.result.error != pdf::DocumentError::None) {
+                    std::cerr << "[FAIL] 45d: failed to open mergeA on rawWorker" << std::endl;
+                    rawWorker.kill();
+                    return 1;
+                }
+            }
+
+            // Mismatch 1: secondaryCount=1 but 3 fds sent [writeFd, sec1, extraSec2] (kills allowing count mismatch)
+            {
+                pdf::ipc::OrganizePagesRequest req{455, {{0, 0, 0}}, false, false, 1};
+                int wf = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/mismatch_over.pdf")));
+                int s1 = openReadFd(mergeB);
+                int s2 = openReadFd(mergeC);
+                sendRaw(pdf::ipc::MessageType::OrganizePagesRequest, pdf::ipc::serialize(req), {wf, s1, s2});
+                ::close(wf); ::close(s1); ::close(s2);
+                QByteArray pl;
+                pdf::ipc::OrganizePagesResponse resp;
+                if (!waitReply(pdf::ipc::MessageType::OrganizePagesResponse, pl) ||
+                    !pdf::ipc::deserialize(pl, resp) || resp.success) {
+                    std::cerr << "[FAIL] 45d: fd count mismatch (1+2 vs 1+1) was not rejected" << std::endl;
+                    rawWorker.kill();
+                    return 1;
+                }
+            }
+
+            // Mismatch 2: secondaryCount=2 but only [writeFd, sec1] sent
+            {
+                pdf::ipc::OrganizePagesRequest req{455, {{0, 0, 0}}, false, false, 2};
+                int wf = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/mismatch_under.pdf")));
+                int s1 = openReadFd(mergeB);
+                sendRaw(pdf::ipc::MessageType::OrganizePagesRequest, pdf::ipc::serialize(req), {wf, s1});
+                ::close(wf); ::close(s1);
+                QByteArray pl;
+                pdf::ipc::OrganizePagesResponse resp;
+                if (!waitReply(pdf::ipc::MessageType::OrganizePagesResponse, pl) ||
+                    !pdf::ipc::deserialize(pl, resp) || resp.success) {
+                    std::cerr << "[FAIL] 45d: fd count mismatch (1+1 vs 1+2) was not rejected" << std::endl;
+                    rawWorker.kill();
+                    return 1;
+                }
+            }
+
+            // Raw wire packet claiming secondaryCount = 9 (rejected by deserializer) + closed sec fd check
+            {
+                pdf::ipc::OrganizePagesRequest badSecCount{455, {{0, 0, 0}}, false, false, 9};
+                int wf = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/wire_9.pdf")));
+                int leakPipe[2]{-1, -1};
+                if (::pipe2(leakPipe, O_CLOEXEC) != 0) return 1;
+                sendRaw(pdf::ipc::MessageType::OrganizePagesRequest, pdf::ipc::serialize(badSecCount), {wf, leakPipe[0]});
+                ::close(wf);
+                ::close(leakPipe[0]);
+                QByteArray pl;
+                pdf::ipc::OrganizePagesResponse resp;
+                if (!waitReply(pdf::ipc::MessageType::OrganizePagesResponse, pl) ||
+                    !pdf::ipc::deserialize(pl, resp) || resp.success) {
+                    std::cerr << "[FAIL] 45d: raw secondaryCount=9 did not return failure response" << std::endl;
+                    ::close(leakPipe[1]);
+                    rawWorker.kill();
+                    return 1;
+                }
+                // Ping sync before checking POLLERR and /proc/<pid>/fd
+                rawSock.write(pdf::ipc::buildPacket(pdf::ipc::MessageType::Ping, pdf::ipc::serialize(pdf::ipc::PingRequest{9})));
+                rawSock.flush();
+                QByteArray pongPl;
+                if (!waitReply(pdf::ipc::MessageType::Pong, pongPl)) {
+                    ::close(leakPipe[1]);
+                    rawWorker.kill();
+                    return 1;
+                }
+                struct pollfd pfd{};
+                pfd.fd = leakPipe[1];
+                pfd.events = POLLOUT;
+                const int rc = ::poll(&pfd, 1, 200);
+                ::close(leakPipe[1]);
+                if (rc <= 0 || (pfd.revents & POLLERR) == 0) {
+                    std::cerr << "[FAIL] 45d: worker leaked secondary fd on rejected packet (no POLLERR)" << std::endl;
+                    rawWorker.kill();
+                    return 1;
+                }
+                if (countWorkerSecWorkFds(rawWorker.processId()) != 0) {
+                    std::cerr << "[FAIL] 45d: /proc/<pid>/fd showed leaked sec_work fd on rawWorker" << std::endl;
+                    rawWorker.kill();
+                    return 1;
+                }
+            }
+
+            rawSock.disconnectFromServer();
+            rawWorker.kill();
+            rawWorker.waitForFinished(3000);
+        }
+#endif
+
+        // 45e. Hostile fixtures as secondaries over IPC + hang/kill/heartbeat/growth hooks
+        {
+            pdf::ipc::WorkerClient hostClient;
+            if (hostClient.openDocumentSync(456, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+            const char* hostileRelPaths[] = {
+                "hostile_form_cycles_and_malformed.pdf",
+                "hostile_form_many_widgets.pdf",
+                "redaction/pagetree_loop.pdf",
+                "redaction/lying_length.pdf",
+                "redaction/form_recursion.pdf",
+                "redaction/huge_page.pdf",
+            };
+            for (const char* rel : hostileRelPaths) {
+                const QString hPath = resolveFixture(QString::fromLatin1(rel));
+                const QString outPath = rootTemp.filePath(QStringLiteral("sec_work/hostile_%1.pdf").arg(QFileInfo(hPath).baseName()));
+                auto r = hostClient.organizePagesSync(456, {{0, 0, 0}, {0, 0, 1}}, {}, openWriteFd(outPath), {openReadFd(hPath)});
+                const qint64 diskSize = QFileInfo(outPath).size();
+                if (r.success && (r.bytesWritten == 0 || diskSize == 0)) {
+                    std::cerr << "[FAIL] 45e: hostile secondary " << rel << " claimed success with 0 bytes" << std::endl;
+                    return 1;
+                }
+                if (!r.success && (r.bytesWritten != 0 || diskSize != 0)) {
+                    std::cerr << "[FAIL] 45e: hostile secondary " << rel << " wrote non-zero bytes on failure" << std::endl;
+                    return 1;
+                }
+            }
+            if (!hostClient.listAnnotationsSync(456, 0).success) {
+                std::cerr << "[FAIL] 45e: worker crashed or stopped responding after hostile secondaries" << std::endl;
+                return 1;
+            }
+            hostClient.closeDocumentSync();
+            hostClient.stop();
+        }
+
+#ifdef PDF_WORKER_TEST_HOOKS
+        // Hang + kill recovery with secondaries + growth between fstat and pread + read-loop heartbeat
+        {
+            // 1. Growth between fstat and read
+            {
+                pdf::ipc::WorkerClient growClient;
+                if (growClient.openDocumentSync(457, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+                const QString growPath = rootTemp.filePath(QStringLiteral("sec_work/grows_during_read.pdf"));
+                if (!QFile::copy(mergeC, growPath)) return 1;
+                growClient.setOrganizeDelaysForTesting(200, -1);
+                QTimer::singleShot(40, [&growPath]() {
+                    QFile f(growPath);
+                    if (f.open(QIODevice::Append)) {
+                        f.write(QByteArray(2048, '\n'));
+                        f.flush();
+                    }
+                });
+                const QString growOut = rootTemp.filePath(QStringLiteral("sec_work/grow_out.pdf"));
+                auto rGrow = growClient.organizePagesSync(457, {{0, 0, 0}, {0, 0, 1}}, {}, openWriteFd(growOut), {openReadFd(growPath)});
+                growClient.setOrganizeDelaysForTesting(0, 0);
+                if (rGrow.success || rGrow.status != pdf::OrganizeStatus::SecondaryTooLarge ||
+                    !rGrow.errorMessage.contains(QStringLiteral("grew"), Qt::CaseInsensitive)) {
+                    std::cerr << "[FAIL] 45e: growth between fstat and read was not rejected with SecondaryTooLarge (status="
+                              << static_cast<int>(rGrow.status) << ", err=" << rGrow.errorMessage.toStdString() << ")" << std::endl;
+                    return 1;
+                }
+                if (QFileInfo(growOut).size() != 0) {
+                    std::cerr << "[FAIL] 45e: growth failure wrote non-zero bytes to output" << std::endl;
+                    return 1;
+                }
+                growClient.closeDocumentSync();
+                growClient.stop();
+            }
+
+            // 2. Hang and kill with secondary fds + recovery
+            {
+                pdf::ipc::WorkerClient hangC;
+                hangC.setWatchdogParams(100, 2, 300);
+                if (hangC.openDocumentSync(458, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+                hangC.hangEngineForTesting();
+                const int hw = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/hang_m.pdf")));
+                const int hs = openReadFd(mergeB);
+                QElapsedTimer ht; ht.start();
+                auto hResp = hangC.organizePagesSync(458, {{0, 0, 0}, {0, 0, 1}}, {}, hw, {hs}, 5000);
+                if (hResp.success || ht.elapsed() >= 2500) {
+                    std::cerr << "[FAIL] 45e: hung secondary organize did not fail within timeout" << std::endl;
+                    return 1;
+                }
+                if (::fcntl(hw, F_GETFD) != -1 || ::fcntl(hs, F_GETFD) != -1) {
+                    std::cerr << "[FAIL] 45e: caller fds leaked after hung organize" << std::endl;
+                    return 1;
+                }
+                hangC.stop();
+
+                pdf::ipc::WorkerClient killC;
+                if (killC.openDocumentSync(459, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+                killC.killWorkerForTesting();
+                const int kw = openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/kill_m.pdf")));
+                const int ks = openReadFd(mergeB);
+                QElapsedTimer kt; kt.start();
+                auto kResp = killC.organizePagesSync(459, {{0, 0, 0}, {0, 0, 1}}, {}, kw, {ks}, 5000);
+                if (kResp.success || kt.elapsed() >= 2500) {
+                    std::cerr << "[FAIL] 45e: killed secondary organize did not fail within timeout" << std::endl;
+                    return 1;
+                }
+                killC.stop();
+
+                pdf::ipc::WorkerClient freshC;
+                if (freshC.openDocumentSync(460, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+                auto recR = freshC.organizePagesSync(
+                    460, {{0, 0, 0}, {0, 0, 1}}, {},
+                    openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/rec_m.pdf"))),
+                    {openReadFd(mergeC)}, 5000);
+                if (!recR.success || recR.bytesWritten == 0) {
+                    std::cerr << "[FAIL] 45e: fresh client failed after hang/kill" << std::endl;
+                    return 1;
+                }
+                freshC.closeDocumentSync();
+                freshC.stop();
+            }
+
+            // 3. Read-loop heartbeat test: 3 MiB valid sparse PDF (~12 pread chunks) * 25 ms > 150 ms stall limit
+            {
+                const QString hbSecPath = rootTemp.filePath(QStringLiteral("sec_work/hb_3m.pdf"));
+                if (!writeSparseValidPdf(hbSecPath, 3ULL * 1024ULL * 1024ULL, "HB3M")) return 1;
+                pdf::ipc::WorkerClient hbClient;
+                hbClient.setWatchdogParams(10, 50, 150);
+                if (hbClient.openDocumentSync(461, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+                hbClient.setOrganizeDelaysForTesting(0, 25);
+                int progTicks = 0;
+                QObject::connect(&hbClient, &pdf::ipc::WorkerClient::engineProgressed,
+                                 &hbClient, [&]() { ++progTicks; });
+                auto hbResp = hbClient.organizePagesSync(
+                    461, {{0, 0, 0}, {0, 0, 1}}, {},
+                    openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/hb_out.pdf"))),
+                    {openReadFd(hbSecPath)}, 5000);
+                hbClient.setOrganizeDelaysForTesting(0, 0);
+                if (!hbResp.success) {
+                    std::cerr << "[FAIL] 45e: read-loop heartbeat organize failed (" << hbResp.errorMessage.toStdString() << ")" << std::endl;
+                    return 1;
+                }
+                if (progTicks < 2) {
+                    std::cerr << "[FAIL] 45e: read-loop did not advance engineProgressed heartbeat enough (ticks=" << progTicks << ")" << std::endl;
+                    return 1;
+                }
+                hbClient.closeDocumentSync();
+                hbClient.stop();
+            }
+        }
+#endif
+
+        // 45f. Worst-case timing measurements: (1) 10,000-page secondary, (2) 8 secondaries at 256 MiB aggregate cap
+        {
+            const QString tenKPath = rootTemp.filePath(QStringLiteral("sec_work/sec_10000p.pdf"));
+            {
+                QByteArray pdfBytes("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+                QList<qint64> offs;
+                offs << 0 << 9;
+                constexpr int kPages = 10000;
+                QByteArray kids;
+                kids.reserve(kPages * 10);
+                for (int i = 0; i < kPages; ++i) kids += QByteArray::number(3 + i) + " 0 R ";
+                offs << pdfBytes.size();
+                pdfBytes += "2 0 obj\n<< /Type /Pages /Count " + QByteArray::number(kPages) + " /Kids [ " + kids + "] >>\nendobj\n";
+                for (int i = 0; i < kPages; ++i) {
+                    offs << pdfBytes.size();
+                    pdfBytes += QByteArray::number(3 + i) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n";
+                }
+                const qint64 xrefPos = pdfBytes.size();
+                pdfBytes += "xref\n0 " + QByteArray::number(3 + kPages) + "\n0000000000 65535 f \n";
+                for (int i = 1; i < offs.size(); ++i) pdfBytes += QByteArray::number(offs[i]).rightJustified(10, '0') + " 00000 n \n";
+                pdfBytes += "trailer\n<< /Size " + QByteArray::number(3 + kPages) + " /Root 1 0 R >>\nstartxref\n" +
+                            QByteArray::number(xrefPos) + "\n%%EOF\n";
+                QFile bf(tenKPath);
+                if (!bf.open(QIODevice::WriteOnly | QIODevice::Truncate) || bf.write(pdfBytes) != pdfBytes.size()) return 1;
+            }
+
+            pdf::ipc::WorkerClient benchClient;
+            benchClient.setWatchdogParams(50, 20, 10000);
+            if (benchClient.openDocumentSync(462, mergeA.toStdString()).error != pdf::DocumentError::None) return 1;
+            std::vector<pdf::PageSpec> tenKSpecs;
+            tenKSpecs.reserve(10000);
+            for (int p = 0; p < 10000; ++p) tenKSpecs.push_back({p, 0, 1});
+            QElapsedTimer t10k; t10k.start();
+            auto r10k = benchClient.organizePagesSync(
+                462, tenKSpecs, {},
+                openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/out_10000p.pdf"))),
+                {openReadFd(tenKPath)}, 60000);
+            const qint64 ms10k = t10k.elapsed();
+            if (!r10k.success || r10k.status != pdf::OrganizeStatus::Ok) {
+                std::cerr << "[FAIL] 45f: 10,000-page secondary organize failed (" << r10k.errorMessage.toStdString() << ")" << std::endl;
+                return 1;
+            }
+            std::cout << "  -> Timing [10,000-page secondary via IPC]: " << ms10k << " ms (" << r10k.bytesWritten << " bytes written)" << std::endl;
+
+            // 8 secondaries x 32 MiB = 256 MiB aggregate cap
+            const QString sparse32Path = rootTemp.filePath(QStringLiteral("sec_work/sparse_32m.pdf"));
+            if (!writeSparseValidPdf(sparse32Path, 32ULL * 1024ULL * 1024ULL, "CAP32")) return 1;
+            std::vector<int> eightCapFds;
+            std::vector<pdf::PageSpec> eightCapSpecs = {{0, 0, 0}};
+            for (int s = 1; s <= 8; ++s) {
+                eightCapFds.push_back(openReadFd(sparse32Path));
+                eightCapSpecs.push_back({0, 0, s});
+            }
+            QElapsedTimer t256m; t256m.start();
+            auto r256m = benchClient.organizePagesSync(
+                462, eightCapSpecs, {},
+                openWriteFd(rootTemp.filePath(QStringLiteral("sec_work/out_256m.pdf"))),
+                eightCapFds, 60000);
+            const qint64 ms256m = t256m.elapsed();
+            if (!r256m.success || r256m.status != pdf::OrganizeStatus::Ok) {
+                std::cerr << "[FAIL] 45f: 8x32 MiB (256 MiB cap) organize failed (" << r256m.errorMessage.toStdString() << ")" << std::endl;
+                return 1;
+            }
+            std::cout << "  -> Timing [8 secondaries @ 256 MiB cap via IPC]: " << ms256m << " ms (" << r256m.bytesWritten << " bytes written)" << std::endl;
+            benchClient.closeDocumentSync();
+            benchClient.stop();
+        }
+
+        std::cout << "  -> Passed: Cross-document OrganizePages over IPC v17 verified." << std::endl;
     }
 
     std::cout << "========================================" << std::endl;

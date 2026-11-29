@@ -7,6 +7,8 @@ namespace pdf {
 
 constexpr size_t kMaxOrganizedPages = 10000;
 constexpr size_t kMaxSecondarySources = 8;
+constexpr uint64_t kMaxSecondaryFileBytes = 128ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxTotalSecondaryBytes = 256ULL * 1024ULL * 1024ULL;
 
 struct PageSpec {
     int sourceIndex{0};
@@ -32,6 +34,7 @@ enum class OrganizeStatus {
     SecondaryEncrypted,
     WidgetPagesUnsupported,
     SourceOutOfRange,
+    SecondaryTooLarge,
     InternalError
 };
 

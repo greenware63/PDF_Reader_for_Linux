@@ -16,9 +16,11 @@ constexpr uint32_t IPC_MAGIC = 0x50444657; // 'PDFW'
 // v7 added RemoveAnnotationRequest and RemoveAnnotationResponse (undo of an added annotation).
 // v6 added AddAnnotationRequest, AddAnnotationResponse, SaveDocumentRequest, SaveDocumentResponse and WorkerOp::Save.
 // v16 added uint64_t requestTag to ThumbnailRequest, ThumbnailResponse, and ThumbnailFailedResponse.
+// v17 added PageSpec::sourceId, OrganizePagesRequest::secondaryCount, OrganizePagesResponse::outputPath and
+//     secondaryCatalogDropped, and OrganizeStatus::SecondaryTooLarge for cross-document merge IPC.
 // Bump this whenever a serialised layout changes: the frame-level version check is the only thing
 // that turns a wire mismatch into a clean rejection instead of silent garbage.
-constexpr uint32_t IPC_PROTOCOL_VERSION = 16;
+constexpr uint32_t IPC_PROTOCOL_VERSION = 17;
 constexpr uint32_t MAX_IPC_PAYLOAD_SIZE = 64 * 1024 * 1024;
 
 enum class WorkerOp : uint32_t {

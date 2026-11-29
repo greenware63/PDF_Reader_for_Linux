@@ -12,6 +12,33 @@
 
 namespace pdf::ipc {
 
+/// Owns a list of raw file descriptors and closes each valid entry at most once.
+struct OwnedFdList {
+    std::vector<int> fds;
+
+    explicit OwnedFdList(std::vector<int> descriptors = {})
+        : fds(std::move(descriptors)) {}
+
+    OwnedFdList(const OwnedFdList&) = delete;
+    OwnedFdList& operator=(const OwnedFdList&) = delete;
+    OwnedFdList(OwnedFdList&& other) noexcept : fds(std::move(other.fds)) {
+        other.fds.clear();
+    }
+    OwnedFdList& operator=(OwnedFdList&& other) noexcept {
+        if (this != &other) {
+            closeAll();
+            fds = std::move(other.fds);
+            other.fds.clear();
+        }
+        return *this;
+    }
+
+    ~OwnedFdList() { closeAll(); }
+
+    /// Closes every non-negative descriptor once and resets its slot to -1.
+    void closeAll() noexcept;
+};
+
 class WorkerClient final : public QObject {
     Q_OBJECT
 
@@ -68,6 +95,7 @@ public:
     qint64 workerPid() const noexcept { return m_process.processId(); }
 #ifdef PDF_WORKER_TEST_HOOKS
     void hangEngineForTesting();
+    void setOrganizeDelaysForTesting(int preReadDelayMs, int chunkDelayMs = -1);
 #endif
     void requestThumbnail(int64_t documentId, int pageIndex, int targetWidth = 140, int rotation = 0, uint64_t requestTag = 0);
     void requestPrintPage(int64_t documentId, int pageIndex, double scale = 1.0, double dpr = 2.0, int rotation = 0);
@@ -112,10 +140,30 @@ public:
     void requestOrganizePages(int64_t documentId, int writeFd,
                               const std::vector<pdf::PageSpec>& pages,
                               const pdf::OrganizeOptions& options = {});
+    /**
+     * @brief Requests asynchronous cross-document page organization into @p writeFd using @p secondaryFds.
+     * Takes ownership of @p writeFd and every descriptor in @p secondaryFds, closing all of them
+     * after sending or on any early/validation failure.
+     */
+    void requestOrganizePages(int64_t documentId,
+                              const std::vector<pdf::PageSpec>& pages,
+                              const pdf::OrganizeOptions& options,
+                              int writeFd,
+                              const std::vector<int>& secondaryFds);
     /// Synchronous wrapper around requestOrganizePages(). Takes ownership of @p writeFd and closes it.
     OrganizePagesResponse organizePagesSync(int64_t documentId, int writeFd,
                                             const std::vector<pdf::PageSpec>& pages,
                                             const pdf::OrganizeOptions& options = {},
+                                            int timeoutMs = 60000);
+    /**
+     * @brief Synchronous cross-document organize/merge wrapper. Takes ownership of @p writeFd and all
+     * descriptors in @p secondaryFds, closing all of them after sending or on any early failure.
+     */
+    OrganizePagesResponse organizePagesSync(int64_t documentId,
+                                            const std::vector<pdf::PageSpec>& pages,
+                                            const pdf::OrganizeOptions& options,
+                                            int writeFd,
+                                            const std::vector<int>& secondaryFds,
                                             int timeoutMs = 60000);
 
 Q_SIGNALS:
@@ -178,8 +226,10 @@ private:
     bool sendPacket(MessageType type, const QByteArray& payload);
     bool sendOpenDocumentPacket(const OpenDocumentRequest& request, int docFd);
     bool sendPacketWithFd(MessageType type, const QByteArray& payload, int fd);
+    bool sendPacketWithFds(MessageType type, const QByteArray& payload, const std::vector<int>& fds);
     bool sendSaveDocumentPacket(const SaveDocumentRequest& request, int saveFd);
-    bool sendOrganizePagesPacket(const OrganizePagesRequest& request, int writeFd);
+    bool sendOrganizePagesPacket(const OrganizePagesRequest& request, int writeFd,
+                                 const std::vector<int>& secondaryFds);
     void flushOutgoing();
     void failWorker(const QString& message);
     WorkerControlResponse requestControl(const WorkerControlRequest& request);

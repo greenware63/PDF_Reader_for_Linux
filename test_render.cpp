@@ -6673,6 +6673,37 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // 10. Worst-case 10,000-page secondary scan heartbeat verification (widget-scan + page-label loops).
+        {
+            auto sec10k = buildMinimalPagesPdf(10000);
+            std::vector<pdf::PageSpec> specs10k;
+            specs10k.reserve(10000);
+            for (int p = 0; p < 10000; ++p) specs10k.push_back({p, 0, 1});
+            const QString out = tdir.filePath(QStringLiteral("sec_10k_heartbeats.pdf"));
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+            int enginePhaseTicks = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = docA->organizePages(
+                specs10k,
+                f.handle(),
+                {},
+                [&](uint64_t bytes) {
+                    if (bytes == 0) ++enginePhaseTicks;
+                },
+                {sec10k});
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            f.close();
+            if (res.status != pdf::OrganizeStatus::Ok || enginePhaseTicks < 700) {
+                std::cerr << "[FAIL] Test 52: 10,000-page secondary heartbeat check failed (status="
+                          << static_cast<int>(res.status) << ", enginePhaseTicks=" << enginePhaseTicks << ")" << std::endl;
+                return 1;
+            }
+            std::cout << "  -> Engine 10,000-page secondary organizePages completed in "
+                      << elapsedMs << " ms (" << enginePhaseTicks << " engine phase ticks)" << std::endl;
+        }
+
         std::cout << "  -> Passed: cross-doc insert, multi-doc merge, rotations, heartbeats, output paths, and catalog flags verified." << std::endl;
     }
 

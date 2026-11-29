@@ -233,21 +233,51 @@ bool WorkerClient::sendPacket(MessageType type, const QByteArray& payload) {
     return true;
 }
 
-bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload, int fd) {
-#ifdef Q_OS_LINUX
-    if (!ensureConnected()) {
+void OwnedFdList::closeAll() noexcept {
+    for (int& fd : fds) {
         if (fd >= 0) {
+#if defined(_WIN32)
+            ::_close(fd);
+#else
             ::close(fd);
+#endif
+            fd = -1;
         }
+    }
+}
+
+bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload, int fd) {
+    if (fd < 0) {
+        return sendPacket(type, payload);
+    }
+    return sendPacketWithFds(type, payload, {fd});
+}
+
+bool WorkerClient::sendPacketWithFds(MessageType type, const QByteArray& payload, const std::vector<int>& fds) {
+    OwnedFdList fdOwner(fds);
+
+#ifdef Q_OS_LINUX
+    if (fds.empty()) {
+        return sendPacket(type, payload);
+    }
+    if (!ensureConnected()) {
+        return false;
+    }
+
+    for (int fd : fds) {
+        if (fd < 0) {
+            failWorker(tr("Invalid file descriptor passed to IPC client."));
+            return false;
+        }
+    }
+    if (fds.size() > pdf::kMaxSecondarySources + 1) {
+        failWorker(tr("Too many file descriptors attached to one IPC request."));
         return false;
     }
 
     flushOutgoing();
     while (m_socket.bytesToWrite() > 0) {
         if (!m_socket.waitForBytesWritten(200)) {
-            if (fd >= 0) {
-                ::close(fd);
-            }
             failWorker(tr("Timed out waiting to flush socket before sending descriptor."));
             return false;
         }
@@ -255,20 +285,12 @@ bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload,
 
     const QByteArray packet = buildPacket(type, payload);
     if (packet.isEmpty()) {
-        if (fd >= 0) {
-            ::close(fd);
-        }
         failWorker(tr("An IPC message exceeded the protocol size limit."));
         return false;
     }
 
-    if (fd < 0) {
-        return sendPacket(type, payload);
-    }
-
     int sockfd = static_cast<int>(m_socket.socketDescriptor());
     if (sockfd < 0) {
-        ::close(fd);
         failWorker(tr("Worker socket descriptor is invalid."));
         return false;
     }
@@ -280,15 +302,16 @@ bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload,
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
 
-    char cmsgBuf[CMSG_SPACE(sizeof(int))];
-    msg.msg_control = cmsgBuf;
-    msg.msg_controllen = sizeof(cmsgBuf);
+    const size_t fdBytes = fds.size() * sizeof(int);
+    std::vector<char> cmsgBuf(CMSG_SPACE(fdBytes), 0);
+    msg.msg_control = cmsgBuf.data();
+    msg.msg_controllen = cmsgBuf.size();
 
     struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-    std::memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+    cmsg->cmsg_len = CMSG_LEN(fdBytes);
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), fdBytes);
 
     ssize_t sent = 0;
     while (true) {
@@ -297,14 +320,15 @@ bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload,
             if (errno == EINTR) {
                 continue;
             }
-            ::close(fd);
             failWorker(tr("Failed to send descriptor to worker: %1").arg(strerror(errno)));
             return false;
         }
         break;
     }
 
-    ::close(fd);
+    // Close caller descriptors once before finishing remaining payload bytes; fdOwner's destructor
+    // shares the same idempotent closeAll() on early errors and skips already-closed (-1) slots.
+    fdOwner.closeAll();
 
     if (sent < packet.size()) {
         const char* remainingData = packet.constData() + sent;
@@ -323,13 +347,6 @@ bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload,
 
     return true;
 #else
-    if (fd >= 0) {
-#if defined(_WIN32)
-        _close(fd);
-#else
-        ::close(fd);
-#endif
-    }
     return sendPacket(type, payload);
 #endif
 }
@@ -342,8 +359,13 @@ bool WorkerClient::sendSaveDocumentPacket(const SaveDocumentRequest& request, in
     return sendPacketWithFd(MessageType::SaveDocumentRequest, serialize(request), saveFd);
 }
 
-bool WorkerClient::sendOrganizePagesPacket(const OrganizePagesRequest& request, int writeFd) {
-    return sendPacketWithFd(MessageType::OrganizePagesRequest, serialize(request), writeFd);
+bool WorkerClient::sendOrganizePagesPacket(const OrganizePagesRequest& request, int writeFd,
+                                           const std::vector<int>& secondaryFds) {
+    std::vector<int> allFds;
+    allFds.reserve(1 + secondaryFds.size());
+    allFds.push_back(writeFd);
+    allFds.insert(allFds.end(), secondaryFds.begin(), secondaryFds.end());
+    return sendPacketWithFds(MessageType::OrganizePagesRequest, serialize(request), allFds);
 }
 
 void WorkerClient::flushOutgoing() {
@@ -1322,15 +1344,46 @@ SaveDocumentResponse WorkerClient::saveDocumentSync(int64_t documentId, int writ
 void WorkerClient::requestOrganizePages(int64_t documentId, int writeFd,
                                           const std::vector<pdf::PageSpec>& pages,
                                           const pdf::OrganizeOptions& options) {
-    if (m_stopping || m_failureReported) {
+    requestOrganizePages(documentId, pages, options, writeFd, {});
+}
+
+void WorkerClient::requestOrganizePages(int64_t documentId,
+                                          const std::vector<pdf::PageSpec>& pages,
+                                          const pdf::OrganizeOptions& options,
+                                          int writeFd,
+                                          const std::vector<int>& secondaryFds) {
+    auto closeAllCallerFds = [writeFd, &secondaryFds]() noexcept {
         if (writeFd >= 0) {
 #if defined(_WIN32)
-            _close(writeFd);
+            ::_close(writeFd);
 #else
             ::close(writeFd);
 #endif
         }
+        for (int fd : secondaryFds) {
+            if (fd >= 0) {
+#if defined(_WIN32)
+                ::_close(fd);
+#else
+                ::close(fd);
+#endif
+            }
+        }
+    };
+
+    if (m_stopping || m_failureReported) {
+        closeAllCallerFds();
         Q_EMIT organizePagesFailed(documentId, tr("Worker is stopped or failed."));
+        return;
+    }
+    if (secondaryFds.size() > pdf::kMaxSecondarySources) {
+        closeAllCallerFds();
+        OrganizePagesResponse tooMany;
+        tooMany.documentId = documentId;
+        tooMany.success = false;
+        tooMany.status = pdf::OrganizeStatus::TooManySources;
+        tooMany.errorMessage = tr("Too many secondary documents (maximum 8).");
+        Q_EMIT pagesOrganized(tooMany);
         return;
     }
     OrganizePagesRequest req;
@@ -1338,21 +1391,54 @@ void WorkerClient::requestOrganizePages(int64_t documentId, int writeFd,
     req.pages = pages;
     req.allowInvalidateSignatures = options.allowInvalidateSignatures;
     req.allowDecrypt = options.allowDecrypt;
-    sendOrganizePagesPacket(req, writeFd);
+    req.secondaryCount = static_cast<uint32_t>(secondaryFds.size());
+    sendOrganizePagesPacket(req, writeFd, secondaryFds);
 }
 
 OrganizePagesResponse WorkerClient::organizePagesSync(int64_t documentId, int writeFd,
                                                       const std::vector<pdf::PageSpec>& pages,
                                                       const pdf::OrganizeOptions& options,
                                                       int timeoutMs) {
-    if (!ensureConnected()) {
+    return organizePagesSync(documentId, pages, options, writeFd, {}, timeoutMs);
+}
+
+OrganizePagesResponse WorkerClient::organizePagesSync(int64_t documentId,
+                                                      const std::vector<pdf::PageSpec>& pages,
+                                                      const pdf::OrganizeOptions& options,
+                                                      int writeFd,
+                                                      const std::vector<int>& secondaryFds,
+                                                      int timeoutMs) {
+    auto closeAllCallerFds = [writeFd, &secondaryFds]() noexcept {
         if (writeFd >= 0) {
 #if defined(_WIN32)
-            _close(writeFd);
+            ::_close(writeFd);
 #else
             ::close(writeFd);
 #endif
         }
+        for (int fd : secondaryFds) {
+            if (fd >= 0) {
+#if defined(_WIN32)
+                ::_close(fd);
+#else
+                ::close(fd);
+#endif
+            }
+        }
+    };
+
+    if (secondaryFds.size() > pdf::kMaxSecondarySources) {
+        closeAllCallerFds();
+        OrganizePagesResponse fail;
+        fail.documentId = documentId;
+        fail.success = false;
+        fail.status = pdf::OrganizeStatus::TooManySources;
+        fail.errorMessage = tr("Too many secondary documents (maximum 8).");
+        return fail;
+    }
+
+    if (!ensureConnected()) {
+        closeAllCallerFds();
         OrganizePagesResponse fail;
         fail.documentId = documentId;
         fail.success = false;
@@ -1401,7 +1487,15 @@ OrganizePagesResponse WorkerClient::organizePagesSync(int64_t documentId, int wr
 
     connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
 
-    requestOrganizePages(documentId, writeFd, pages, options);
+    requestOrganizePages(documentId, pages, options, writeFd, secondaryFds);
+    if (result.status != pdf::OrganizeStatus::InternalError || !result.errorMessage.isEmpty()) {
+        // Early synchronous failure delivered while queueing request.
+        disconnect(readyConn);
+        disconnect(failConn);
+        disconnect(workerFailConn);
+        disconnect(progressConn);
+        return result;
+    }
     timeout.start(timeoutMs);
     loop.exec();
 
@@ -1904,6 +1998,14 @@ void WorkerClient::hangEngineForTesting() {
     req.requestId = m_nextControlRequestId++;
     req.hangEngine = true;
     sendMessage(MessageType::WorkerControlRequest, serialize(req));
+}
+
+void WorkerClient::setOrganizeDelaysForTesting(int preReadDelayMs, int chunkDelayMs) {
+    WorkerControlRequest req;
+    req.requestId = m_nextControlRequestId++;
+    req.organizePreReadDelayMs = preReadDelayMs;
+    req.organizeChunkDelayMs = chunkDelayMs;
+    requestControl(req);
 }
 #endif
 

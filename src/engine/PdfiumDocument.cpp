@@ -906,7 +906,9 @@ bool pageHasWidgetAnnotation(FPDF_PAGE page) {
     return false;
 }
 
-bool hasSecondaryCatalogEntries(FPDF_DOCUMENT doc, int pageCount) {
+bool hasSecondaryCatalogEntries(FPDF_DOCUMENT doc,
+                                int pageCount,
+                                const std::function<void()>& pingProgress) {
     if (FPDFBookmark_GetFirstChild(doc, nullptr) != nullptr) {
         return true;
     }
@@ -914,6 +916,9 @@ bool hasSecondaryCatalogEntries(FPDF_DOCUMENT doc, int pageCount) {
         return true;
     }
     for (int p = 0; p < pageCount; ++p) {
+        if ((p & 63) == 63) {
+            pingProgress();
+        }
         if (FPDF_GetPageLabel(doc, p, nullptr, 0) > 2) {
             return true;
         }
@@ -957,10 +962,15 @@ OrganizeStatus loadAndValidateSecondaries(
         pingProgress();
     }
 
+    size_t scannedSecondaryPages = 0;
     for (const auto& spec : pages) {
         if (spec.sourceId == 0) {
             continue;
         }
+        if ((scannedSecondaryPages & 63) == 63) {
+            pingProgress();
+        }
+        ++scannedSecondaryPages;
         const size_t secIdx = static_cast<size_t>(spec.sourceId - 1);
         if (spec.sourceIndex >= secPageCounts[secIdx]) {
             return OrganizeStatus::InvalidSpec;
@@ -977,7 +987,8 @@ OrganizeStatus loadAndValidateSecondaries(
     }
 
     for (size_t i = 0; i < kCount; ++i) {
-        if (secondaryUsed[i] && hasSecondaryCatalogEntries(outDocs[i].handle, secPageCounts[i])) {
+        if (secondaryUsed[i] &&
+            hasSecondaryCatalogEntries(outDocs[i].handle, secPageCounts[i], pingProgress)) {
             outSecondaryCatalogDropped = true;
             break;
         }

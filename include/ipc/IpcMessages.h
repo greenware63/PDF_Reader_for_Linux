@@ -183,6 +183,8 @@ struct WorkerControlRequest {
     bool queryStatus{false};
 #ifdef PDF_WORKER_TEST_HOOKS
     bool hangEngine{false};
+    int organizePreReadDelayMs{-1};
+    int organizeChunkDelayMs{-1};
 #endif
 };
 
@@ -372,6 +374,7 @@ struct OrganizePagesRequest {
     std::vector<pdf::PageSpec> pages;
     bool allowInvalidateSignatures{false};
     bool allowDecrypt{false};
+    uint32_t secondaryCount{0};
 };
 
 struct OrganizePagesResponse {
@@ -383,6 +386,8 @@ struct OrganizePagesResponse {
     int danglingLinkCount{0};
     bool catalogEntriesDropped{false};
     QString errorMessage;
+    bool secondaryCatalogDropped{false};
+    pdf::OrganizeOutputPath outputPath{pdf::OrganizeOutputPath::None};
 };
 
 // AcroForms (Phase 2 M5 Slice 1 Read-Only)

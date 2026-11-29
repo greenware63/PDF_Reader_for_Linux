@@ -10,6 +10,7 @@
 #ifdef Q_OS_LINUX
 #include <QSocketNotifier>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -271,7 +272,7 @@ void WorkerServer::onSocketDisconnected() {
 }
 
 namespace {
-constexpr size_t kMaxFdsPerPacket = 4;
+constexpr size_t kMaxFdsPerPacket = pdf::kMaxSecondarySources + 1;
 }
 
 void WorkerServer::closePacketFds() {
@@ -413,7 +414,8 @@ void WorkerServer::onReadyRead() {
 
 void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payload, std::vector<int> fds) {
     // Descriptor policy: descriptors are accepted only on OpenDocumentRequest (optional read-only),
-    // SaveDocumentRequest (exactly one writable), and OrganizePagesRequest (exactly one writable).
+    // SaveDocumentRequest (exactly one writable), and OrganizePagesRequest (fds[0] writable output plus
+    // 0..kMaxSecondarySources read-only regular-file secondaries, non-aliasing, within byte caps).
     // Anything else is closed here before it can be paired with a later request. (Linux only; the vector
     // is always empty on other platforms.)
     auto closeAll = [&fds]() {
@@ -450,6 +452,117 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
         const int fd = incomingFds.empty() ? -1 : incomingFds.front();
         incomingFds.clear();
         return fd;
+#endif
+    };
+    auto validateOrganizeDescriptors = [&closeAll](std::vector<int>& incomingFds,
+                                                   size_t expectedSecondaryCount,
+                                                   int& outWriteFd,
+                                                   std::vector<int>& outSecondaryFds,
+                                                   pdf::OrganizeStatus& outFailStatus,
+                                                   QString& outError) -> bool {
+        outWriteFd = -1;
+        outSecondaryFds.clear();
+#ifdef Q_OS_LINUX
+        if (expectedSecondaryCount > pdf::kMaxSecondarySources ||
+            incomingFds.size() != 1 + expectedSecondaryCount) {
+            std::cerr << "[WorkerServer] Rejected OrganizePagesRequest with " << incomingFds.size()
+                      << " descriptors (expected " << (1 + expectedSecondaryCount) << ")." << std::endl;
+            closeAll();
+            outFailStatus = (expectedSecondaryCount > pdf::kMaxSecondarySources)
+                                ? pdf::OrganizeStatus::TooManySources
+                                : pdf::OrganizeStatus::InvalidSpec;
+            outError = QStringLiteral("OrganizePagesRequest descriptor count mismatch (expected %1)")
+                           .arg(static_cast<qulonglong>(1 + expectedSecondaryCount));
+            return false;
+        }
+
+        const int writeFd = incomingFds[0];
+        const int writeFl = ::fcntl(writeFd, F_GETFL);
+        if (writeFl == -1 || ((writeFl & O_ACCMODE) != O_WRONLY && (writeFl & O_ACCMODE) != O_RDWR)) {
+            std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: descriptor is not open for writing." << std::endl;
+            closeAll();
+            outFailStatus = pdf::OrganizeStatus::InvalidSpec;
+            outError = QStringLiteral("Descriptor is not open for writing");
+            return false;
+        }
+        struct stat outSt{};
+        if (::fstat(writeFd, &outSt) != 0) {
+            std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: fstat failed on output descriptor." << std::endl;
+            closeAll();
+            outFailStatus = pdf::OrganizeStatus::InvalidSpec;
+            outError = QStringLiteral("Failed to stat output descriptor");
+            return false;
+        }
+
+        uint64_t totalSecondaryBytes = 0;
+        for (size_t i = 1; i < incomingFds.size(); ++i) {
+            const int secFd = incomingFds[i];
+            const int secFl = ::fcntl(secFd, F_GETFL);
+            if (secFl == -1 || (secFl & O_ACCMODE) != O_RDONLY) {
+                std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: secondary descriptor "
+                          << i << " is not opened read-only." << std::endl;
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::InvalidSpec;
+                outError = QStringLiteral("Secondary descriptor is not opened read-only");
+                return false;
+            }
+            struct stat secSt{};
+            if (::fstat(secFd, &secSt) != 0 || !S_ISREG(secSt.st_mode)) {
+                std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: secondary descriptor "
+                          << i << " is not a regular file." << std::endl;
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::InvalidSpec;
+                outError = QStringLiteral("Secondary descriptor is not a regular file");
+                return false;
+            }
+            if (secSt.st_dev == outSt.st_dev && secSt.st_ino == outSt.st_ino) {
+                std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: secondary descriptor "
+                          << i << " aliases output inode." << std::endl;
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::InvalidSpec;
+                outError = QStringLiteral("Secondary descriptor matches output inode");
+                return false;
+            }
+            if (secSt.st_size < 0) {
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::SecondaryInvalid;
+                outError = QStringLiteral("Secondary descriptor has negative size");
+                return false;
+            }
+            const uint64_t secBytes = static_cast<uint64_t>(secSt.st_size);
+            if (secBytes > pdf::kMaxSecondaryFileBytes) {
+                std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: secondary descriptor "
+                          << i << " exceeds per-file 128 MiB limit (" << secBytes << " bytes)." << std::endl;
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::SecondaryTooLarge;
+                outError = QStringLiteral("Secondary file exceeds per-file 128 MiB limit");
+                return false;
+            }
+            if (totalSecondaryBytes + secBytes > pdf::kMaxTotalSecondaryBytes) {
+                std::cerr << "[WorkerServer] Rejected OrganizePagesRequest: total secondary bytes "
+                          << "exceed aggregate 256 MiB limit." << std::endl;
+                closeAll();
+                outFailStatus = pdf::OrganizeStatus::SecondaryTooLarge;
+                outError = QStringLiteral("Total secondary size exceeds aggregate 256 MiB limit");
+                return false;
+            }
+            totalSecondaryBytes += secBytes;
+        }
+
+        outWriteFd = writeFd;
+        outSecondaryFds.assign(incomingFds.begin() + 1, incomingFds.end());
+        incomingFds.clear();
+        return true;
+#else
+        (void)expectedSecondaryCount;
+        if (!incomingFds.empty()) {
+            outWriteFd = incomingFds.front();
+            incomingFds.erase(incomingFds.begin());
+            closeAll();
+        }
+        outFailStatus = pdf::OrganizeStatus::Ok;
+        outError.clear();
+        return true;
 #endif
     };
 
@@ -699,32 +812,28 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
 
         case ipc::MessageType::OrganizePagesRequest: {
             ipc::OrganizePagesRequest req;
-            const bool parsed = ipc::deserialize(payload, req);
-            QString fdError;
-            const int writeFd = validateWritableDescriptor(fds, "OrganizePagesRequest", fdError);
-#ifdef Q_OS_LINUX
-            if (writeFd < 0) {
-                pdf::OrganizeResult fail;
-                fail.status = pdf::OrganizeStatus::InvalidSpec;
-                onPagesOrganized(parsed ? req.documentId : 0, fail, fdError);
-                break;
-            }
-#endif
-            if (parsed) {
-                pdf::OrganizeOptions opts;
-                opts.allowInvalidateSignatures = req.allowInvalidateSignatures;
-                opts.allowDecrypt = req.allowDecrypt;
-                m_engineWorker.requestOrganizePages(req.documentId, writeFd, req.pages, opts);
-            } else {
-                if (writeFd >= 0) {
-#ifdef Q_OS_LINUX
-                    ::close(writeFd);
-#endif
-                }
+            if (!ipc::deserialize(payload, req)) {
+                closeAll();
                 pdf::OrganizeResult fail;
                 fail.status = pdf::OrganizeStatus::InvalidSpec;
                 onPagesOrganized(0, fail, QStringLiteral("Malformed OrganizePagesRequest payload"));
+                break;
             }
+            int writeFd = -1;
+            std::vector<int> secondaryFds;
+            pdf::OrganizeStatus fdFailStatus = pdf::OrganizeStatus::InvalidSpec;
+            QString fdError;
+            if (!validateOrganizeDescriptors(fds, req.secondaryCount, writeFd, secondaryFds, fdFailStatus, fdError)) {
+                pdf::OrganizeResult fail;
+                fail.status = fdFailStatus;
+                onPagesOrganized(req.documentId, fail, fdError);
+                break;
+            }
+            pdf::OrganizeOptions opts;
+            opts.allowInvalidateSignatures = req.allowInvalidateSignatures;
+            opts.allowDecrypt = req.allowDecrypt;
+            m_engineWorker.requestOrganizePages(
+                req.documentId, writeFd, std::move(secondaryFds), req.pages, opts);
             break;
         }
 
@@ -768,6 +877,10 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
             }
             if (request.hangEngine) {
                 m_engineWorker.setHangEngineForTesting(true);
+            }
+            if (request.organizePreReadDelayMs >= 0 || request.organizeChunkDelayMs >= 0) {
+                m_engineWorker.setOrganizeDelaysForTesting(
+                    request.organizePreReadDelayMs, request.organizeChunkDelayMs);
             }
 #endif
             if (request.waitForIdle) {
@@ -1199,6 +1312,8 @@ void WorkerServer::onPagesOrganized(int64_t documentId, const pdf::OrganizeResul
     res.danglingOutlineCount = result.danglingOutlineCount;
     res.danglingLinkCount = result.danglingLinkCount;
     res.catalogEntriesDropped = result.catalogEntriesDropped;
+    res.secondaryCatalogDropped = result.secondaryCatalogDropped;
+    res.outputPath = result.outputPath;
     res.errorMessage = errorMessage;
     sendPacket(ipc::MessageType::OrganizePagesResponse, ipc::serialize(res));
 }
