@@ -5382,6 +5382,50 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[FAIL] 45c: stopped WorkerClient leaked caller fds on early-fail" << std::endl;
                 return 1;
             }
+
+            // Deterministic idempotent-close regression test for pdf::ipc::OwnedFdList:
+            // closing fd N via closeAll() and immediately opening another file reuses fd N;
+            // the subsequent destructor must not double-close the stranger's descriptor.
+            {
+                const QString fileA = rootTemp.filePath(QStringLiteral("sec_work/idempotent_a.tmp"));
+                const QString fileB = rootTemp.filePath(QStringLiteral("sec_work/idempotent_b.tmp"));
+                int reusedFd = -1;
+                {
+                    const int fdA = ::open(fileA.toUtf8().constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+                    if (fdA < 0) {
+                        std::cerr << "[FAIL] 45c: failed to open idempotent_a.tmp" << std::endl;
+                        return 1;
+                    }
+                    const int fdN = fdA;
+                    pdf::ipc::OwnedFdList owner({fdA});
+                    owner.closeAll();
+                    if (owner.fds.size() != 1 || owner.fds[0] != -1) {
+                        std::cerr << "[FAIL] 45c: OwnedFdList::closeAll() did not reset slot to -1" << std::endl;
+                        return 1;
+                    }
+                    const int fdB = ::open(fileB.toUtf8().constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+                    if (fdB < 0) {
+                        std::cerr << "[FAIL] 45c: failed to open idempotent_b.tmp" << std::endl;
+                        return 1;
+                    }
+                    if (fdB != fdN) {
+                        ::close(fdB);
+                        std::cerr << "[FAIL] 45c: expected reused fd " << fdN << ", got " << fdB << std::endl;
+                        return 1;
+                    }
+                    reusedFd = fdB;
+                }
+                if (::fcntl(reusedFd, F_GETFD) == -1) {
+                    std::cerr << "[FAIL] 45c: OwnedFdList destructor double-closed reused fd " << reusedFd << std::endl;
+                    return 1;
+                }
+                if (::write(reusedFd, "ok", 2) != 2) {
+                    ::close(reusedFd);
+                    std::cerr << "[FAIL] 45c: reused fd write failed after OwnedFdList destructor" << std::endl;
+                    return 1;
+                }
+                ::close(reusedFd);
+            }
 #endif
         }
 

@@ -12,6 +12,33 @@
 
 namespace pdf::ipc {
 
+/// Owns a list of raw file descriptors and closes each valid entry at most once.
+struct OwnedFdList {
+    std::vector<int> fds;
+
+    explicit OwnedFdList(std::vector<int> descriptors = {})
+        : fds(std::move(descriptors)) {}
+
+    OwnedFdList(const OwnedFdList&) = delete;
+    OwnedFdList& operator=(const OwnedFdList&) = delete;
+    OwnedFdList(OwnedFdList&& other) noexcept : fds(std::move(other.fds)) {
+        other.fds.clear();
+    }
+    OwnedFdList& operator=(OwnedFdList&& other) noexcept {
+        if (this != &other) {
+            closeAll();
+            fds = std::move(other.fds);
+            other.fds.clear();
+        }
+        return *this;
+    }
+
+    ~OwnedFdList() { closeAll(); }
+
+    /// Closes every non-negative descriptor once and resets its slot to -1.
+    void closeAll() noexcept;
+};
+
 class WorkerClient final : public QObject {
     Q_OBJECT
 

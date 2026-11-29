@@ -233,6 +233,19 @@ bool WorkerClient::sendPacket(MessageType type, const QByteArray& payload) {
     return true;
 }
 
+void OwnedFdList::closeAll() noexcept {
+    for (int& fd : fds) {
+        if (fd >= 0) {
+#if defined(_WIN32)
+            ::_close(fd);
+#else
+            ::close(fd);
+#endif
+            fd = -1;
+        }
+    }
+}
+
 bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload, int fd) {
     if (fd < 0) {
         return sendPacket(type, payload);
@@ -241,21 +254,7 @@ bool WorkerClient::sendPacketWithFd(MessageType type, const QByteArray& payload,
 }
 
 bool WorkerClient::sendPacketWithFds(MessageType type, const QByteArray& payload, const std::vector<int>& fds) {
-    auto closeAllFds = [&fds]() noexcept {
-        for (int fd : fds) {
-            if (fd >= 0) {
-#if defined(_WIN32)
-                ::_close(fd);
-#else
-                ::close(fd);
-#endif
-            }
-        }
-    };
-    struct FdScopeGuard {
-        decltype(closeAllFds)& closer;
-        ~FdScopeGuard() { closer(); }
-    } fdGuard{closeAllFds};
+    OwnedFdList fdOwner(fds);
 
 #ifdef Q_OS_LINUX
     if (fds.empty()) {
@@ -327,8 +326,9 @@ bool WorkerClient::sendPacketWithFds(MessageType type, const QByteArray& payload
         break;
     }
 
-    // Close caller descriptors before continuing/returning; fdGuard ensures the same on early errors.
-    closeAllFds();
+    // Close caller descriptors once before finishing remaining payload bytes; fdOwner's destructor
+    // shares the same idempotent closeAll() on early errors and skips already-closed (-1) slots.
+    fdOwner.closeAll();
 
     if (sent < packet.size()) {
         const char* remainingData = packet.constData() + sent;
