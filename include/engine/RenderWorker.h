@@ -204,9 +204,18 @@ public:
 
     /**
      * @brief Reorders, deletes, and/or rotates pages into a writable file descriptor asynchronously.
-     * Delivered via pagesOrganized().
+     * Takes ownership of writeFd and closes it on completion or failure.
      */
     void requestOrganizePages(int64_t documentId, int writeFd,
+                              const std::vector<PageSpec>& pages,
+                              const OrganizeOptions& options = {});
+
+    /**
+     * @brief Cross-document organize/merge variant receiving secondary read-only descriptors.
+     * Takes ownership of writeFd and every descriptor in secondaryFds, closing all on every path.
+     */
+    void requestOrganizePages(int64_t documentId, int writeFd,
+                              std::vector<int> secondaryFds,
                               const std::vector<PageSpec>& pages,
                               const OrganizeOptions& options = {});
 
@@ -296,6 +305,19 @@ public:
         while (!m_testHangParked.load(std::memory_order_acquire) &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    /**
+     * @brief Test hook: inject delays before reading secondary fds (between fstat and pread)
+     * and after each pread chunk. Negative values leave the delay unchanged.
+     */
+    void setOrganizeDelaysForTesting(int preReadDelayMs, int chunkDelayMs) noexcept {
+        if (preReadDelayMs >= 0) {
+            m_testOrganizePreReadDelayMs.store(preReadDelayMs, std::memory_order_relaxed);
+        }
+        if (chunkDelayMs >= 0) {
+            m_testOrganizeChunkDelayMs.store(chunkDelayMs, std::memory_order_relaxed);
         }
     }
 #endif
@@ -419,6 +441,8 @@ private:
 #ifdef PDF_WORKER_TEST_HOOKS
     std::atomic<bool> m_testHangEngine{false};
     std::atomic<bool> m_testHangParked{false};
+    std::atomic<int> m_testOrganizePreReadDelayMs{0};
+    std::atomic<int> m_testOrganizeChunkDelayMs{0};
 #endif
     std::atomic<int> m_testOpenDelayMs{0};
     std::atomic<int64_t> m_currentSearchId{0};

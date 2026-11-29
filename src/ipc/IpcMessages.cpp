@@ -1008,7 +1008,9 @@ QDataStream& operator<<(QDataStream& out, const WorkerControlRequest& request) {
         << request.waitForIdle
         << request.queryStatus;
 #ifdef PDF_WORKER_TEST_HOOKS
-    out << request.hangEngine;
+    out << request.hangEngine
+        << static_cast<qint32>(request.organizePreReadDelayMs)
+        << static_cast<qint32>(request.organizeChunkDelayMs);
 #endif
     return out;
 }
@@ -1022,7 +1024,11 @@ QDataStream& operator>>(QDataStream& in, WorkerControlRequest& request) {
     request.openDelayMs = openDelay;
 #ifdef PDF_WORKER_TEST_HOOKS
     if (!in.atEnd()) {
-        in >> request.hangEngine;
+        qint32 preReadDelay = -1;
+        qint32 chunkDelay = -1;
+        in >> request.hangEngine >> preReadDelay >> chunkDelay;
+        request.organizePreReadDelayMs = preReadDelay;
+        request.organizeChunkDelayMs = chunkDelay;
     }
 #endif
     return in;
@@ -1593,9 +1599,12 @@ QDataStream& operator<<(QDataStream& out, const OrganizePagesRequest& req) {
         << static_cast<quint32>(req.pages.size());
     for (const auto& spec : req.pages) {
         out << static_cast<qint32>(spec.sourceIndex)
-            << static_cast<qint32>(spec.rotationDegrees);
+            << static_cast<qint32>(spec.rotationDegrees)
+            << static_cast<qint32>(spec.sourceId);
     }
-    out << req.allowInvalidateSignatures << req.allowDecrypt;
+    out << req.allowInvalidateSignatures
+        << req.allowDecrypt
+        << static_cast<quint32>(req.secondaryCount);
     return out;
 }
 
@@ -1613,14 +1622,22 @@ QDataStream& operator>>(QDataStream& in, OrganizePagesRequest& req) {
     for (quint32 i = 0; i < count; ++i) {
         qint32 srcIdx = 0;
         qint32 rot = 0;
-        in >> srcIdx >> rot;
+        qint32 srcId = 0;
+        in >> srcIdx >> rot >> srcId;
         if (in.status() != QDataStream::Ok) {
             req.pages.clear();
             return in;
         }
-        req.pages.push_back({srcIdx, rot});
+        req.pages.push_back({srcIdx, rot, srcId});
     }
-    in >> req.allowInvalidateSignatures >> req.allowDecrypt;
+    quint32 secCount = 0;
+    in >> req.allowInvalidateSignatures >> req.allowDecrypt >> secCount;
+    if (in.status() != QDataStream::Ok || secCount > pdf::kMaxSecondarySources) {
+        req.pages.clear();
+        in.setStatus(QDataStream::ReadCorruptData);
+        return in;
+    }
+    req.secondaryCount = secCount;
     return in;
 }
 
@@ -1633,7 +1650,9 @@ QDataStream& operator<<(QDataStream& out, const OrganizePagesResponse& res) {
         << static_cast<qint32>(res.danglingOutlineCount)
         << static_cast<qint32>(res.danglingLinkCount)
         << res.catalogEntriesDropped
-        << res.errorMessage;
+        << res.errorMessage
+        << res.secondaryCatalogDropped
+        << static_cast<quint32>(res.outputPath);
     return out;
 }
 
@@ -1643,10 +1662,13 @@ QDataStream& operator>>(QDataStream& in, OrganizePagesResponse& res) {
     quint64 bytes = 0;
     qint32 danglingOutlines = 0;
     qint32 danglingLinks = 0;
+    quint32 outputPathVal = 0;
     in >> docId >> res.success >> statusVal >> bytes
-       >> danglingOutlines >> danglingLinks >> res.catalogEntriesDropped >> res.errorMessage;
+       >> danglingOutlines >> danglingLinks >> res.catalogEntriesDropped >> res.errorMessage
+       >> res.secondaryCatalogDropped >> outputPathVal;
     if (in.status() != QDataStream::Ok ||
         statusVal > static_cast<quint32>(pdf::OrganizeStatus::InternalError) ||
+        outputPathVal > static_cast<quint32>(pdf::OrganizeOutputPath::FreshCreate) ||
         res.errorMessage.size() > 4096) {
         in.setStatus(QDataStream::ReadCorruptData);
         return in;
@@ -1656,6 +1678,7 @@ QDataStream& operator>>(QDataStream& in, OrganizePagesResponse& res) {
     res.bytesWritten = bytes;
     res.danglingOutlineCount = danglingOutlines;
     res.danglingLinkCount = danglingLinks;
+    res.outputPath = static_cast<pdf::OrganizeOutputPath>(outputPathVal);
     return in;
 }
 

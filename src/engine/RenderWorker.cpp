@@ -1126,34 +1126,177 @@ void RenderWorker::requestSaveDocument(int64_t documentId, int writeFd, bool inc
     m_cv.notify_one();
 }
 
+namespace {
+
+void closeFdRaw(int fd) noexcept {
+    if (fd >= 0) {
+#ifdef _WIN32
+        ::_close(fd);
+#else
+        ::close(fd);
+#endif
+    }
+}
+
+struct OwnedOrganizeFds {
+    int writeFd{-1};
+    std::vector<int> secondaryFds;
+
+    ~OwnedOrganizeFds() {
+        closeAll();
+    }
+
+    void closeSecondaries() noexcept {
+        for (int fd : secondaryFds) {
+            closeFdRaw(fd);
+        }
+        secondaryFds.clear();
+    }
+
+    void closeAll() noexcept {
+        closeFdRaw(writeFd);
+        writeFd = -1;
+        closeSecondaries();
+    }
+};
+
+bool readSecondaryFds(const std::vector<int>& secondaryFds,
+                      const std::function<void()>& pingProgress,
+                      int preReadDelayMs,
+                      int chunkDelayMs,
+                      std::vector<std::shared_ptr<const std::vector<uint8_t>>>& outBuffers,
+                      OrganizeStatus& outFailStatus,
+                      QString& outError) {
+    outBuffers.clear();
+    outBuffers.reserve(secondaryFds.size());
+#ifdef Q_OS_LINUX
+    constexpr size_t kSecondaryReadChunkBytes = 256 * 1024;
+    uint64_t aggregateBytes = 0;
+    std::vector<uint8_t> chunk(kSecondaryReadChunkBytes);
+
+    for (size_t i = 0; i < secondaryFds.size(); ++i) {
+        const int fd = secondaryFds[i];
+        if (fd < 0) {
+            outFailStatus = OrganizeStatus::InvalidSpec;
+            outError = QStringLiteral("Invalid secondary descriptor");
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            outFailStatus = OrganizeStatus::SecondaryInvalid;
+            outError = QStringLiteral("Failed to stat secondary descriptor");
+            return false;
+        }
+        const uint64_t expectedSize = static_cast<uint64_t>(st.st_size);
+
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (i == 0 && preReadDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(preReadDelayMs));
+        }
+#else
+        (void)preReadDelayMs;
+#endif
+
+        const uint64_t remainingAgg =
+            (aggregateBytes < pdf::kMaxTotalSecondaryBytes) ? (pdf::kMaxTotalSecondaryBytes - aggregateBytes) : 0;
+        const uint64_t readCap = std::min(pdf::kMaxSecondaryFileBytes, remainingAgg);
+        const uint64_t maxWithSentinel = readCap + 1;
+
+        std::vector<uint8_t> buf;
+        buf.reserve(static_cast<size_t>(std::min(expectedSize, readCap)));
+        while (buf.size() < maxWithSentinel) {
+            const size_t step = static_cast<size_t>(
+                std::min<uint64_t>(kSecondaryReadChunkBytes, maxWithSentinel - buf.size()));
+            const ssize_t n = ::pread(fd, chunk.data(), step, static_cast<off_t>(buf.size()));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                outFailStatus = OrganizeStatus::SecondaryInvalid;
+                outError = QStringLiteral("Failed to read secondary descriptor");
+                return false;
+            }
+            if (n == 0) {
+                break;
+            }
+            buf.insert(buf.end(), chunk.data(), chunk.data() + n);
+            pingProgress();
+#ifdef PDF_WORKER_TEST_HOOKS
+            if (chunkDelayMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(chunkDelayMs));
+            }
+#else
+            (void)chunkDelayMs;
+#endif
+        }
+
+        if (buf.size() > readCap) {
+            outFailStatus = OrganizeStatus::SecondaryTooLarge;
+            outError = QStringLiteral("Secondary file exceeded allowed cap while reading");
+            return false;
+        }
+        if (buf.size() > expectedSize) {
+            outFailStatus = OrganizeStatus::SecondaryTooLarge;
+            outError = QStringLiteral("Secondary file changed size (grew) between fstat and read");
+            return false;
+        }
+        if (buf.size() < expectedSize) {
+            outFailStatus = OrganizeStatus::SecondaryInvalid;
+            outError = QStringLiteral("Secondary file changed size (shrank) between fstat and read");
+            return false;
+        }
+
+        aggregateBytes += buf.size();
+        outBuffers.push_back(std::make_shared<const std::vector<uint8_t>>(std::move(buf)));
+    }
+    return true;
+#else
+    (void)pingProgress;
+    (void)preReadDelayMs;
+    (void)chunkDelayMs;
+    if (!secondaryFds.empty()) {
+        outFailStatus = OrganizeStatus::InvalidSpec;
+        outError = QStringLiteral("Secondary descriptors are unsupported on this platform");
+        return false;
+    }
+    return true;
+#endif
+}
+
+} // namespace
+
 void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
                                         const std::vector<PageSpec>& pages,
                                         const OrganizeOptions& options) {
-    auto closeFd = [](int fd) {
-        if (fd >= 0) {
-#ifdef _WIN32
-            ::_close(fd);
-#else
-            ::close(fd);
-#endif
-        }
-    };
+    requestOrganizePages(documentId, writeFd, {}, pages, options);
+}
+
+void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
+                                        std::vector<int> secondaryFds,
+                                        const std::vector<PageSpec>& pages,
+                                        const OrganizeOptions& options) {
+    auto ownedFds = std::make_shared<OwnedOrganizeFds>();
+    ownedFds->writeFd = writeFd;
+    ownedFds->secondaryFds = std::move(secondaryFds);
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_running.load() || documentId != m_activeDocumentId.load()) {
-        closeFd(writeFd);
+        ownedFds->closeAll();
         OrganizeResult fail;
         fail.status = OrganizeStatus::InternalError;
         Q_EMIT pagesOrganized(documentId, fail, QStringLiteral("Worker not running or document mismatch"));
         return;
     }
 
-    m_controlQueue.push_back({[this, documentId, writeFd, pages, options, closeFd]() {
-        struct FdCleanup {
-            int fd;
-            decltype(closeFd) closer;
-            ~FdCleanup() { closer(fd); }
-        } fdCleaner{writeFd, closeFd};
+    m_controlQueue.push_back({[this, documentId, ownedFds, pages, options]() {
+        struct ScopeCloser {
+            std::shared_ptr<OwnedOrganizeFds> fds;
+            ~ScopeCloser() {
+                if (fds) {
+                    fds->closeAll();
+                }
+            }
+        } scopeCloser{ownedFds};
 
         if (!m_running.load() || documentId != m_activeDocumentId.load() || !m_workerDocument) {
             OrganizeResult fail;
@@ -1168,7 +1311,7 @@ void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
             ~OrganizeGuard() { w->noteProgress(ipc::WorkerOp::Idle); }
         } guard{this};
 
-        if (writeFd < 0) {
+        if (ownedFds->writeFd < 0) {
             OrganizeResult fail;
             fail.status = OrganizeStatus::InvalidSpec;
             Q_EMIT pagesOrganized(documentId, fail, QStringLiteral("Invalid destination file descriptor"));
@@ -1178,8 +1321,32 @@ void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
         auto heartbeat = [this](uint64_t) {
             noteProgress(ipc::WorkerOp::Organize);
         };
+        auto pingProgress = [this]() {
+            noteProgress(ipc::WorkerOp::Organize);
+        };
 
-        OrganizeResult res = m_workerDocument->organizePages(pages, writeFd, options, heartbeat);
+#ifdef PDF_WORKER_TEST_HOOKS
+        const int preReadDelay = m_testOrganizePreReadDelayMs.load(std::memory_order_relaxed);
+        const int chunkDelay = m_testOrganizeChunkDelayMs.load(std::memory_order_relaxed);
+#else
+        const int preReadDelay = 0;
+        const int chunkDelay = 0;
+#endif
+
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> secondaryBuffers;
+        OrganizeStatus readFailStatus = OrganizeStatus::SecondaryInvalid;
+        QString readErr;
+        if (!readSecondaryFds(ownedFds->secondaryFds, pingProgress, preReadDelay, chunkDelay,
+                              secondaryBuffers, readFailStatus, readErr)) {
+            OrganizeResult fail;
+            fail.status = readFailStatus;
+            Q_EMIT pagesOrganized(documentId, fail, readErr);
+            return;
+        }
+        ownedFds->closeSecondaries();
+
+        OrganizeResult res =
+            m_workerDocument->organizePages(pages, ownedFds->writeFd, options, heartbeat, secondaryBuffers);
         QString errMsg;
         if (res.status != OrganizeStatus::Ok) {
             switch (res.status) {
@@ -1200,6 +1367,24 @@ void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
                     break;
                 case OrganizeStatus::SaveFailed:
                     errMsg = QStringLiteral("Failed to write organized document");
+                    break;
+                case OrganizeStatus::TooManySources:
+                    errMsg = QStringLiteral("Too many secondary documents supplied");
+                    break;
+                case OrganizeStatus::SecondaryInvalid:
+                    errMsg = QStringLiteral("Secondary PDF document is invalid or unreadable");
+                    break;
+                case OrganizeStatus::SecondaryEncrypted:
+                    errMsg = QStringLiteral("Encrypted secondary PDF documents are not supported");
+                    break;
+                case OrganizeStatus::WidgetPagesUnsupported:
+                    errMsg = QStringLiteral("Importing secondary pages containing form widgets is unsupported");
+                    break;
+                case OrganizeStatus::SourceOutOfRange:
+                    errMsg = QStringLiteral("Page specification references an out-of-range source document");
+                    break;
+                case OrganizeStatus::SecondaryTooLarge:
+                    errMsg = QStringLiteral("Secondary document exceeds allowed size limit");
                     break;
                 default:
                     errMsg = QStringLiteral("Internal error during page organization");

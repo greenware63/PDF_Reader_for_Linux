@@ -442,12 +442,29 @@ int main(int argc, char* argv[]) {
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
     {
-        OrganizePagesRequest req{42, {{1, 90}, {0, 180}}, true, false};
+        OrganizePagesRequest req{
+            42,
+            {{1, 90, 0}, {0, 180, 1}, {2, 270, 2}},
+            true,
+            false,
+            2,
+        };
         QByteArray b = serialize(req);
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
     {
-        OrganizePagesResponse res{42, true, pdf::OrganizeStatus::Ok, 12345, 1, 2, false, {}};
+        OrganizePagesResponse res{
+            42,
+            true,
+            pdf::OrganizeStatus::SecondaryTooLarge,
+            12345,
+            1,
+            2,
+            false,
+            QStringLiteral("err"),
+            true,
+            pdf::OrganizeOutputPath::PrimaryScratch,
+        };
         QByteArray b = serialize(res);
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
