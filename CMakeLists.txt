@@ -273,6 +273,8 @@ add_executable(pdf-reader
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
 )
@@ -337,6 +339,8 @@ add_executable(test_widget
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -387,6 +391,8 @@ add_executable(test_redaction_rotation
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -442,6 +448,8 @@ add_executable(test_organize_pages
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -492,6 +500,8 @@ add_executable(test_viewer_characterization
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -540,6 +550,8 @@ add_executable(test_password_prompt
     src/ui/PageOrganizePlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h

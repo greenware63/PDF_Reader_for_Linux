@@ -54,11 +54,13 @@ private Q_SLOTS:
     void onRotateCounterClockwise();
     void onDeleteSelected();
     void onResetPlan();
+    void onInsertPagesFromFile();
     void onRowsMoved();
     void updateControls();
 
 private:
     void rebuildListFromPlan();
+    void updateSourcesList();
     void updateItemVisual(QListWidgetItem* item, const pdf::PageSpec& spec);
     void cacheThumbnail(int pageIndex, const QImage& image);
     std::vector<int> selectedRowsDescending() const;
@@ -68,7 +70,10 @@ private:
     uint64_t m_organizeTag{0};
     PageOrganizePlan m_plan;
     QIcon m_placeholderIcon;
+    QIcon m_importedPlaceholderIcon;
     QListWidget* m_listWidget{nullptr};
+    QListWidget* m_sourcesList{nullptr};
+    QPushButton* m_insertBtn{nullptr};
     QPushButton* m_rotateCcwBtn{nullptr};
     QPushButton* m_rotateCwBtn{nullptr};
     QPushButton* m_deleteBtn{nullptr};

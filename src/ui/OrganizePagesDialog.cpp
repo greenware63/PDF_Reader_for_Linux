@@ -1,15 +1,26 @@
 #include "OrganizePagesDialog.h"
 #include "PdfViewerWidget.h"
+#include "SecondaryDocumentProbe.h"
 
 #include <QAbstractItemView>
+#include <QComboBox>
+#include <QDialog>
 #include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScrollBar>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QSpinBox>
 #include <QTimer>
 #include <QTransform>
 #include <QVBoxLayout>
@@ -31,19 +42,34 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     painter.drawRect(0, 0, placeholder.width() - 1, placeholder.height() - 1);
     m_placeholderIcon = QIcon(placeholder);
 
+    QPixmap importedPlaceholder(100, 130);
+    importedPlaceholder.fill(QColor(235, 242, 250));
+    QPainter importedPainter(&importedPlaceholder);
+    importedPainter.setPen(QColor(105, 145, 190));
+    importedPainter.drawRect(0, 0, importedPlaceholder.width() - 1, importedPlaceholder.height() - 1);
+    m_importedPlaceholderIcon = QIcon(importedPlaceholder);
+
     auto* root = new QVBoxLayout(this);
 
     auto* toolbar = new QHBoxLayout();
+    m_insertBtn = new QPushButton(tr("Insert Pages from File…"), this);
     m_rotateCcwBtn = new QPushButton(tr("Rotate &Left (CCW)"), this);
     m_rotateCwBtn = new QPushButton(tr("Rotate &Right (CW)"), this);
     m_deleteBtn = new QPushButton(tr("&Delete"), this);
     m_resetBtn = new QPushButton(tr("Re&set"), this);
+    toolbar->addWidget(m_insertBtn);
     toolbar->addWidget(m_rotateCcwBtn);
     toolbar->addWidget(m_rotateCwBtn);
     toolbar->addWidget(m_deleteBtn);
     toolbar->addStretch();
     toolbar->addWidget(m_resetBtn);
     root->addLayout(toolbar);
+
+    root->addWidget(new QLabel(tr("Imported sources:"), this));
+    m_sourcesList = new QListWidget(this);
+    m_sourcesList->setSelectionMode(QAbstractItemView::NoSelection);
+    m_sourcesList->setMaximumHeight(78);
+    root->addWidget(m_sourcesList);
 
     m_listWidget = new QListWidget(this);
     m_listWidget->setViewMode(QListView::IconMode);
@@ -74,6 +100,7 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     connect(m_rotateCwBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onRotateClockwise);
     connect(m_deleteBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onDeleteSelected);
     connect(m_resetBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onResetPlan);
+    connect(m_insertBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onInsertPagesFromFile);
     connect(m_buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(m_listWidget, &QListWidget::itemSelectionChanged, this, &OrganizePagesDialog::updateControls);
@@ -94,6 +121,7 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     }
 
     rebuildListFromPlan();
+    updateSourcesList();
     updateControls();
 }
 
@@ -119,9 +147,19 @@ void OrganizePagesDialog::rebuildListFromPlan() {
     for (const auto& spec : specs) {
         auto* item = new QListWidgetItem(m_listWidget);
         item->setData(Qt::UserRole, spec.sourceIndex);
+        item->setData(Qt::UserRole + 1, spec.sourceId);
         item->setFlags((item->flags() | Qt::ItemIsDragEnabled | Qt::ItemIsSelectable | Qt::ItemIsEnabled) &
                        ~Qt::ItemIsDropEnabled);
         updateItemVisual(item, spec);
+    }
+}
+
+void OrganizePagesDialog::updateSourcesList() {
+    m_sourcesList->clear();
+    for (const auto& source : m_plan.secondarySources()) {
+        m_sourcesList->addItem(tr("%1 (%2 pages available)")
+                                   .arg(QString::fromStdString(source.displayName))
+                                   .arg(source.pageCount));
     }
 }
 
@@ -129,11 +167,29 @@ void OrganizePagesDialog::updateItemVisual(QListWidgetItem* item, const pdf::Pag
     if (!item) {
         return;
     }
-    QString text = tr("Page %1").arg(spec.sourceIndex + 1);
+    QString text;
+    if (spec.sourceId > 0 && spec.sourceId <= static_cast<int>(m_plan.secondarySources().size())) {
+        const auto& source = m_plan.secondarySources()[static_cast<size_t>(spec.sourceId - 1)];
+        text = tr("%1\nPage %2\nImported")
+                   .arg(QString::fromStdString(source.displayName))
+                   .arg(spec.sourceIndex + 1);
+        if (spec.rotationDegrees != 0) {
+            text += tr(" (%1°)").arg(spec.rotationDegrees);
+        }
+        item->setText(text);
+        item->setIcon(m_importedPlaceholderIcon);
+        item->setToolTip(tr("Imported from %1, page %2")
+                             .arg(QString::fromStdString(source.displayName))
+                             .arg(spec.sourceIndex + 1));
+        return;
+    }
+
+    text = tr("Page %1").arg(spec.sourceIndex + 1);
     if (spec.rotationDegrees != 0) {
         text += tr(" (%1°)").arg(spec.rotationDegrees);
     }
     item->setText(text);
+    item->setToolTip(text);
 
     auto it = m_rawThumbnails.find(spec.sourceIndex);
     if (it != m_rawThumbnails.end() && !it->second.first.isNull()) {
@@ -220,9 +276,8 @@ void OrganizePagesDialog::onDeleteSelected() {
     if (!m_plan.deletePositions(rows)) {
         return;
     }
-    for (int row : selectedRowsDescending()) {
-        delete m_listWidget->takeItem(row);
-    }
+    rebuildListFromPlan();
+    updateSourcesList();
     updateControls();
     requestVisibleThumbnails();
 }
@@ -230,19 +285,157 @@ void OrganizePagesDialog::onDeleteSelected() {
 void OrganizePagesDialog::onResetPlan() {
     m_plan.reset();
     rebuildListFromPlan();
+    updateSourcesList();
+    updateControls();
+    requestVisibleThumbnails();
+}
+
+void OrganizePagesDialog::onInsertPagesFromFile() {
+    if (m_plan.secondarySources().size() >= pdf::kMaxSecondarySources) {
+        QMessageBox::warning(this, tr("Secondary Source Limit"),
+                             tr("A maximum of 8 secondary PDFs can be used in one organization plan."));
+        return;
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Insert Pages from File"), QString(), tr("PDF Files (*.pdf);;All Files (*)"));
+    if (path.isEmpty()) {
+        return;
+    }
+
+    QFileInfo fileInfo(path);
+    QString canonicalPath = fileInfo.canonicalFilePath();
+    if (canonicalPath.isEmpty()) {
+        canonicalPath = fileInfo.absoluteFilePath();
+    }
+    const std::string canonicalPathBytes = canonicalPath.toStdString();
+    for (const auto& source : m_plan.secondarySources()) {
+        if (source.canonicalPath == canonicalPathBytes) {
+            QMessageBox::warning(this, tr("File Already Added"),
+                                 tr("This PDF is already used as a secondary source."));
+            return;
+        }
+    }
+
+    const auto probe = SecondaryDocumentProbe::probe(path);
+    if (probe.status != SecondaryDocumentProbe::Status::Ok) {
+        QMessageBox::warning(this, tr("Could Not Read PDF"), probe.errorMessage);
+        return;
+    }
+
+    QDialog rangeDialog(this);
+    rangeDialog.setWindowTitle(tr("Insert Pages"));
+    auto* form = new QFormLayout(&rangeDialog);
+    auto* allPages = new QRadioButton(tr("All pages (%1)").arg(probe.pageCount), &rangeDialog);
+    auto* pageRange = new QRadioButton(tr("Page range"), &rangeDialog);
+    allPages->setChecked(true);
+    auto* fromPage = new QSpinBox(&rangeDialog);
+    auto* toPage = new QSpinBox(&rangeDialog);
+    fromPage->setRange(1, probe.pageCount);
+    toPage->setRange(1, probe.pageCount);
+    toPage->setValue(probe.pageCount);
+    fromPage->setEnabled(false);
+    toPage->setEnabled(false);
+    connect(pageRange, &QRadioButton::toggled, fromPage, &QWidget::setEnabled);
+    connect(pageRange, &QRadioButton::toggled, toPage, &QWidget::setEnabled);
+
+    auto* rangeRow = new QWidget(&rangeDialog);
+    auto* rangeLayout = new QHBoxLayout(rangeRow);
+    rangeLayout->setContentsMargins(0, 0, 0, 0);
+    rangeLayout->addWidget(fromPage);
+    rangeLayout->addWidget(new QLabel(tr("through"), rangeRow));
+    rangeLayout->addWidget(toPage);
+
+    auto* position = new QComboBox(&rangeDialog);
+    const bool hasSelection = !selectedRowsAscending().empty();
+    auto* positionModel = new QStandardItemModel(position);
+    auto* afterSelectionItem = new QStandardItem(tr("After the selection"));
+    afterSelectionItem->setData(0, Qt::UserRole);
+    afterSelectionItem->setEnabled(hasSelection);
+    positionModel->appendRow(afterSelectionItem);
+    auto* endItem = new QStandardItem(tr("At the end"));
+    endItem->setData(1, Qt::UserRole);
+    positionModel->appendRow(endItem);
+    position->setModel(positionModel);
+    if (!hasSelection) {
+        position->setCurrentIndex(1);
+    }
+
+    form->addRow(allPages);
+    form->addRow(pageRange, rangeRow);
+    form->addRow(tr("Insert position:"), position);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &rangeDialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &rangeDialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &rangeDialog, &QDialog::reject);
+    if (rangeDialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const int first = allPages->isChecked() ? 0 : fromPage->value() - 1;
+    const int last = allPages->isChecked() ? probe.pageCount - 1 : toPage->value() - 1;
+    if (last < first) {
+        QMessageBox::warning(this, tr("Invalid Page Range"),
+                             tr("The ending page must not be before the starting page."));
+        return;
+    }
+    const size_t insertCount = static_cast<size_t>(last - first + 1);
+    if (insertCount > pdf::kMaxOrganizedPages -
+                          std::min(static_cast<size_t>(m_plan.count()), pdf::kMaxOrganizedPages)) {
+        QMessageBox::warning(this, tr("Page Limit"),
+                             tr("An organization plan can contain at most 10,000 pages."));
+        return;
+    }
+
+    std::vector<int> sourceIndices;
+    sourceIndices.reserve(insertCount);
+    for (int page = first; page <= last; ++page) {
+        sourceIndices.push_back(page);
+    }
+
+    const int sourceId = m_plan.addSecondarySource(
+        fileInfo.absoluteFilePath().toStdString(), canonicalPathBytes,
+        fileInfo.fileName().toStdString(), probe.pageCount);
+    if (sourceId == 0) {
+        QMessageBox::warning(this, tr("Could Not Add PDF"),
+                             tr("The secondary source limit was reached or this path is already present."));
+        return;
+    }
+
+    int insertPosition = m_plan.count();
+    if (position->currentData().toInt() == 0) {
+        const auto selectedRows = selectedRowsAscending();
+        if (selectedRows.empty()) {
+            insertPosition = m_plan.count();
+        } else {
+            insertPosition = selectedRows.back() + 1;
+        }
+    }
+    if (!m_plan.insertPages(insertPosition, sourceId, sourceIndices)) {
+        m_plan.discardUnusedSecondarySources();
+        updateSourcesList();
+        QMessageBox::warning(this, tr("Could Not Insert Pages"),
+                             tr("The selected pages could not be inserted into the current plan."));
+        return;
+    }
+
+    rebuildListFromPlan();
+    updateSourcesList();
     updateControls();
     requestVisibleThumbnails();
 }
 
 void OrganizePagesDialog::onRowsMoved() {
-    std::vector<int> newOrder;
+    std::vector<std::pair<int, int>> newOrder;
     newOrder.reserve(static_cast<size_t>(m_listWidget->count()));
     for (int i = 0; i < m_listWidget->count(); ++i) {
         if (auto* it = m_listWidget->item(i)) {
-            newOrder.push_back(it->data(Qt::UserRole).toInt());
+            newOrder.emplace_back(it->data(Qt::UserRole + 1).toInt(), it->data(Qt::UserRole).toInt());
         }
     }
-    m_plan.reorderBySourceIndices(newOrder);
+    if (!m_plan.reorderBySourcePairs(newOrder)) {
+        rebuildListFromPlan();
+    }
     updateControls();
 }
 
@@ -254,6 +447,7 @@ void OrganizePagesDialog::updateControls() {
     m_rotateCwBtn->setEnabled(hasSelection);
     m_deleteBtn->setEnabled(canDelete);
     m_resetBtn->setEnabled(!m_plan.isUnchanged());
+    m_insertBtn->setEnabled(m_plan.secondarySources().size() < pdf::kMaxSecondarySources);
     if (auto* okBtn = m_buttonBox->button(QDialogButtonBox::Ok)) {
         okBtn->setEnabled(!m_plan.isUnchanged() && !m_plan.empty());
     }
@@ -289,6 +483,9 @@ void OrganizePagesDialog::requestVisibleThumbnails() {
         if (!it) {
             continue;
         }
+        if (it->data(Qt::UserRole + 1).toInt() != 0) {
+            continue;
+        }
         const QRect rect = m_listWidget->visualItemRect(it);
         if (!hasLayout || rect.intersects(prefetchRect)) {
             const int srcIdx = it->data(Qt::UserRole).toInt();
@@ -309,7 +506,8 @@ void OrganizePagesDialog::onThumbnailReady(int pageIndex, const QImage& image) {
 
     const auto& specs = m_plan.pageSpecs();
     for (int i = 0; i < m_listWidget->count() && i < static_cast<int>(specs.size()); ++i) {
-        if (specs[static_cast<size_t>(i)].sourceIndex == pageIndex) {
+        if (specs[static_cast<size_t>(i)].sourceId == 0 &&
+            specs[static_cast<size_t>(i)].sourceIndex == pageIndex) {
             updateItemVisual(m_listWidget->item(i), specs[static_cast<size_t>(i)]);
         }
     }

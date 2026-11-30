@@ -82,6 +82,7 @@ public:
         int danglingOutlineCount{0};
         int danglingLinkCount{0};
         bool catalogEntriesDropped{false};
+        bool secondaryCatalogDropped{false};
         bool dirtyEditLogRefused{false};
         bool validationFailed{false};
         QString errorMessage;
@@ -93,10 +94,21 @@ public:
                                 const pdf::OrganizeOptions& options = {},
                                 OrganizeOutcome* outcome = nullptr);
 
+    /// Organizes pages while importing secondary PDFs in source-ID order.
+    bool organizeDocumentToFile(const QString& outputPath,
+                                const std::vector<pdf::PageSpec>& specs,
+                                const std::vector<QString>& secondaryPaths,
+                                const pdf::OrganizeOptions& options,
+                                OrganizeOutcome* outcome);
+
     /// Attempts organizeDocumentToFile() and runs signature/encryption consent prompts on refusal, retrying once per flag.
     bool runOrganizeWithConsent(const QString& outputPath,
                                 const std::vector<pdf::PageSpec>& specs,
                                 OrganizeOutcome* outcome = nullptr);
+    bool runOrganizeWithConsent(const QString& outputPath,
+                                const std::vector<pdf::PageSpec>& specs,
+                                const std::vector<QString>& secondaryPaths,
+                                OrganizeOutcome* outcome);
 
 #ifdef PDF_WORKER_TEST_HOOKS
     using OrganizeConsentPrompt = std::function<bool(pdf::OrganizeStatus)>;

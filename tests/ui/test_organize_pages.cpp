@@ -2,6 +2,7 @@
 #include "ui/MainWindow.h"
 #include "ui/PageOrganizePlan.h"
 #include "ui/OrganizePagesDialog.h"
+#include "ui/SecondaryDocumentProbe.h"
 #include "ipc/WorkerClient.h"
 
 #include <QApplication>
@@ -17,6 +18,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <string>
 #include <sys/stat.h>
 
 template <typename W>
@@ -135,6 +137,161 @@ int testPlanModel() {
         std::cerr << "[FAIL] reorderBySourceIndices accepted invalid permutation" << std::endl;
         return 1;
     }
+
+    ui::PageOrganizePlan importedPlan(3);
+    const int firstSource = importedPlan.addSecondarySource("/first.pdf", "/canonical/first.pdf", "first.pdf", 3);
+    const int secondSource = importedPlan.addSecondarySource("/second.pdf", "/canonical/second.pdf", "second.pdf", 2);
+    if (firstSource != 1 || secondSource != 2 || importedPlan.isUnchanged()) {
+        std::cerr << "[FAIL] Imported sources did not receive stable one-based source IDs" << std::endl;
+        return 1;
+    }
+    if (importedPlan.addSecondarySource("/alias.pdf", "/canonical/first.pdf", "alias.pdf", 1) != 0 ||
+        importedPlan.secondarySources().size() != 2) {
+        std::cerr << "[FAIL] Canonically duplicate secondary path was accepted" << std::endl;
+        return 1;
+    }
+    if (!importedPlan.insertPages(1, firstSource, {0, 2}) ||
+        !importedPlan.insertPages(importedPlan.count(), secondSource, {0}) ||
+        importedPlan.count() != 6 || importedPlan.isUnchanged()) {
+        std::cerr << "[FAIL] Valid insertPages failed or imports were ignored by isUnchanged" << std::endl;
+        return 1;
+    }
+    if (importedPlan.pageSpecs()[1].sourceId != firstSource ||
+        importedPlan.pageSpecs()[2].sourceId != firstSource ||
+        importedPlan.pageSpecs()[5].sourceId != secondSource) {
+        std::cerr << "[FAIL] insertPages mapped sourceId to the wrong descriptor slot" << std::endl;
+        return 1;
+    }
+    if (importedPlan.insertPages(0, firstSource, {0}) || importedPlan.count() != 6) {
+        std::cerr << "[FAIL] insertPages accepted a duplicate (sourceId, sourceIndex) pair" << std::endl;
+        return 1;
+    }
+    if (importedPlan.reorderBySourcePairs({{firstSource, 2}, {0, 0}, {firstSource, 2},
+                                           {0, 1}, {0, 2}, {secondSource, 0}}) ||
+        importedPlan.pageSpecs()[0].sourceId != 0 || importedPlan.pageSpecs()[0].sourceIndex != 0) {
+        std::cerr << "[FAIL] reorderBySourcePairs accepted a non-permutation or corrupted the plan" << std::endl;
+        return 1;
+    }
+    if (!importedPlan.reorderBySourcePairs({{0, 0}, {firstSource, 2}, {firstSource, 0},
+                                            {0, 1}, {0, 2}, {secondSource, 0}})) {
+        std::cerr << "[FAIL] reorderBySourcePairs rejected a valid mixed-source permutation" << std::endl;
+        return 1;
+    }
+    if (!importedPlan.move(1, 0) || !importedPlan.rotateClockwise(0) ||
+        importedPlan.pageSpecs()[0].sourceId != firstSource ||
+        importedPlan.pageSpecs()[0].rotationDegrees != 90) {
+        std::cerr << "[FAIL] Move or rotation did not operate on an imported entry" << std::endl;
+        return 1;
+    }
+    if (!importedPlan.deleteAt(0) || importedPlan.pageSpecs()[0].sourceId != 0 ||
+        importedPlan.secondarySources().size() != 2) {
+        std::cerr << "[FAIL] Deleting an imported entry corrupted primary pages or live sources" << std::endl;
+        return 1;
+    }
+
+    ui::PageOrganizePlan importedOnlyPlan(1);
+    const int onlySource = importedOnlyPlan.addSecondarySource("/only.pdf", "/only.pdf", "only.pdf", 1);
+    if (!importedOnlyPlan.insertPages(1, onlySource, {0}) || !importedOnlyPlan.deleteAt(0) ||
+        importedOnlyPlan.count() != 1 || importedOnlyPlan.pageSpecs()[0].sourceId != onlySource ||
+        !importedOnlyPlan.restore(0) || importedOnlyPlan.pageSpecs()[0].sourceId != 0) {
+        std::cerr << "[FAIL] Deleting every primary page after insertion or restoring a primary page failed" << std::endl;
+        return 1;
+    }
+
+    importedPlan.reset();
+    if (!importedPlan.isUnchanged() || importedPlan.count() != 3 ||
+        !importedPlan.secondarySources().empty()) {
+        std::cerr << "[FAIL] reset did not drop imports and restore primary pages" << std::endl;
+        return 1;
+    }
+
+    ui::PageOrganizePlan sourceLimitPlan(1);
+    for (int i = 0; i < static_cast<int>(pdf::kMaxSecondarySources); ++i) {
+        const auto path = std::string("/source-") + std::to_string(i) + ".pdf";
+        if (sourceLimitPlan.addSecondarySource(path, path, path, 1) != i + 1) {
+            std::cerr << "[FAIL] Secondary source was rejected before the 8-source cap" << std::endl;
+            return 1;
+        }
+    }
+    if (sourceLimitPlan.addSecondarySource("/ninth.pdf", "/ninth.pdf", "ninth.pdf", 1) != 0) {
+        std::cerr << "[FAIL] PageOrganizePlan accepted a ninth secondary source" << std::endl;
+        return 1;
+    }
+
+    ui::PageOrganizePlan pageLimitPlan(static_cast<int>(pdf::kMaxOrganizedPages));
+    if (!pageLimitPlan.deleteAt(0)) {
+        std::cerr << "[FAIL] Could not free an output slot for the page limit test" << std::endl;
+        return 1;
+    }
+    const int pageLimitSource = pageLimitPlan.addSecondarySource("/limit.pdf", "/limit.pdf", "limit.pdf", 2);
+    if (pageLimitPlan.insertPages(pageLimitPlan.count(), pageLimitSource, {0, 1}) ||
+        pageLimitPlan.count() != static_cast<int>(pdf::kMaxOrganizedPages) - 1 ||
+        !pageLimitPlan.insertPages(pageLimitPlan.count(), pageLimitSource, {0}) ||
+        pageLimitPlan.count() != static_cast<int>(pdf::kMaxOrganizedPages)) {
+        std::cerr << "[FAIL] insertPages exceeded kMaxOrganizedPages or rejected available capacity" << std::endl;
+        return 1;
+    }
+    return 0;
+}
+
+int testSecondaryProbe(const QString& validPdf, const QString& encryptedPdf) {
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+        std::cerr << "[FAIL] Could not create secondary probe test directory" << std::endl;
+        return 1;
+    }
+
+    const QString corruptPath = tempDir.filePath(QStringLiteral("corrupt.pdf"));
+    QFile corruptFile(corruptPath);
+    if (!corruptFile.open(QIODevice::WriteOnly) || corruptFile.write("not a PDF") != 9) {
+        std::cerr << "[FAIL] Could not create corrupt probe fixture" << std::endl;
+        return 1;
+    }
+    corruptFile.close();
+
+    const QString oversizedPath = tempDir.filePath(QStringLiteral("oversized.pdf"));
+    QFile oversizedFile(oversizedPath);
+    if (!oversizedFile.open(QIODevice::WriteOnly) ||
+        !oversizedFile.resize(static_cast<qint64>(pdf::kMaxSecondaryFileBytes) + 1)) {
+        std::cerr << "[FAIL] Could not create sparse oversized probe fixture" << std::endl;
+        return 1;
+    }
+    oversizedFile.close();
+
+    const QString missingPath = tempDir.filePath(QStringLiteral("missing.pdf"));
+    const QString directoryPath = tempDir.path();
+    const std::vector<std::pair<QString, ui::SecondaryDocumentProbe::Status>> cases = {
+        {missingPath, ui::SecondaryDocumentProbe::Status::NotFound},
+        {directoryPath, ui::SecondaryDocumentProbe::Status::NotRegularFile},
+        {oversizedPath, ui::SecondaryDocumentProbe::Status::TooLarge},
+        {corruptPath, ui::SecondaryDocumentProbe::Status::Invalid},
+        {encryptedPdf, ui::SecondaryDocumentProbe::Status::Encrypted}
+    };
+
+    for (const auto& [path, expectedStatus] : cases) {
+        const qsizetype beforeFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                     .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        const auto result = ui::SecondaryDocumentProbe::probe(path);
+        const qsizetype afterFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                    .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        if (result.status != expectedStatus || !result.workerStopped ||
+            (beforeFdCount > 0 && afterFdCount != beforeFdCount)) {
+            std::cerr << "[FAIL] Secondary probe returned the wrong status or leaked a descriptor for "
+                      << path.toStdString() << std::endl;
+            return 1;
+        }
+    }
+
+    const qsizetype beforeFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                 .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+    const auto validResult = ui::SecondaryDocumentProbe::probe(validPdf);
+    const qsizetype afterFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+    if (validResult.status != ui::SecondaryDocumentProbe::Status::Ok || validResult.pageCount != 3 ||
+        !validResult.workerStopped || (beforeFdCount > 0 && afterFdCount != beforeFdCount)) {
+        std::cerr << "[FAIL] Valid secondary probe did not return 3 pages with clean worker/fd teardown" << std::endl;
+        return 1;
+    }
     return 0;
 }
 
@@ -163,6 +320,11 @@ int main(int argc, char** argv) {
     const QString r4AllowedPdf = resolveFixture(QStringLiteral("page_org_perm_r4_allowed.pdf"));
     const QString signedPdf = resolveFixture(QStringLiteral("redaction/signed.pdf"));
 
+    if (testSecondaryProbe(resolveFixture(QStringLiteral("page_org_merge_a.pdf")),
+                           resolveFixture(QStringLiteral("page_org_merge_enc.pdf"))) != 0) {
+        return 1;
+    }
+
     QTemporaryDir tempDir;
     if (!tempDir.isValid()) {
         std::cerr << "[FAIL] Could not create tempDir" << std::endl;
@@ -180,6 +342,7 @@ int main(int argc, char** argv) {
         }
         const QByteArray srcHash = fileSha256(richPdf);
         const auto srcSize0 = viewer->layout().getPageLayout(0);
+        const auto srcSize1 = viewer->layout().getPageLayout(1);
         const auto srcSize2 = viewer->layout().getPageLayout(2);
 
         const QString outPath = tempDir.filePath(QStringLiteral("organized.pdf"));
@@ -225,6 +388,88 @@ int main(int argc, char** argv) {
         if (std::abs(vOpen.pageSizes[1].first - srcSize0.widthPoints) >= 0.5 ||
             std::abs(vOpen.pageSizes[1].second - srcSize0.heightPoints) >= 0.5) {
             std::cerr << "[FAIL] Page 1 rotated 180 deg dimensions mismatch" << std::endl;
+            return 1;
+        }
+
+        const QString secondaryPdf = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+        const QString secondSecondaryPdf = resolveFixture(QStringLiteral("page_org_merge_b.pdf"));
+        const QByteArray secondaryHash = fileSha256(secondaryPdf);
+        const QByteArray secondSecondaryHash = fileSha256(secondSecondaryPdf);
+        pdf::ipc::WorkerClient secondaryInfoClient;
+        const auto secondaryInfo = secondaryInfoClient.openDocumentSync(7, secondaryPdf.toStdString());
+        secondaryInfoClient.closeDocumentSync();
+        const auto secondSecondaryInfo = secondaryInfoClient.openDocumentSync(8, secondSecondaryPdf.toStdString());
+        secondaryInfoClient.closeDocumentSync();
+        secondaryInfoClient.stop();
+        if (secondaryInfo.error != pdf::DocumentError::None || secondaryInfo.pageCount < 2 ||
+            secondaryInfo.pageSizes.size() < 2 ||
+            secondSecondaryInfo.error != pdf::DocumentError::None || secondSecondaryInfo.pageCount < 1 ||
+            secondSecondaryInfo.pageSizes.empty()) {
+            std::cerr << "[FAIL] Could not inspect secondary fixture for UI merge verification" << std::endl;
+            return 1;
+        }
+
+        const QString mergedPath = tempDir.filePath(QStringLiteral("inserted_and_merged.pdf"));
+        const std::vector<pdf::PageSpec> importedSpecs = {
+            {secondSecondaryInfo.pageCount - 1, 0, 2}, {secondaryInfo.pageCount - 1, 0, 1},
+            {0, 0, 0}, {0, 0, 1}, {1, 0, 0}
+        };
+        ui::MainWindow::OrganizeOutcome importedOutcome;
+        const qsizetype beforeImportFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                            .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        if (!win.organizeDocumentToFile(mergedPath, importedSpecs,
+                                        {secondaryPdf, secondSecondaryPdf}, {}, &importedOutcome) ||
+            importedOutcome.status != pdf::OrganizeStatus::Ok || fileSha256(secondaryPdf) != secondaryHash ||
+            fileSha256(secondSecondaryPdf) != secondSecondaryHash) {
+            std::cerr << "[FAIL] Cross-document insert/merge failed or modified the secondary: "
+                      << importedOutcome.errorMessage.toStdString() << std::endl;
+            return 1;
+        }
+        const qsizetype afterImportFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                           .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        if (beforeImportFdCount > 0 && afterImportFdCount != beforeImportFdCount) {
+            std::cerr << "[FAIL] Successful cross-document organize leaked a descriptor" << std::endl;
+            return 1;
+        }
+
+        pdf::ipc::WorkerClient mergedVerifyClient;
+        const auto mergedInfo = mergedVerifyClient.openDocumentSync(8, mergedPath.toStdString());
+        mergedVerifyClient.closeDocumentSync();
+        mergedVerifyClient.stop();
+        if (mergedInfo.error != pdf::DocumentError::None || mergedInfo.pageCount != 5 ||
+            mergedInfo.pageSizes.size() != 5 ||
+            std::abs(mergedInfo.pageSizes[0].first - secondSecondaryInfo.pageSizes.back().first) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[0].second - secondSecondaryInfo.pageSizes.back().second) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[1].first - secondaryInfo.pageSizes.back().first) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[1].second - secondaryInfo.pageSizes.back().second) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[2].first - srcSize0.widthPoints) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[3].first - secondaryInfo.pageSizes[0].first) >= 0.5 ||
+            std::abs(mergedInfo.pageSizes[4].first - srcSize1.widthPoints) >= 0.5) {
+            std::cerr << "[FAIL] Reloaded cross-document output had the wrong page order or dimensions" << std::endl;
+            return 1;
+        }
+
+        const QString tooLargeSecondary = tempDir.filePath(QStringLiteral("too_large_secondary.pdf"));
+        QFile tooLargeFile(tooLargeSecondary);
+        if (!tooLargeFile.open(QIODevice::WriteOnly) ||
+            !tooLargeFile.resize(static_cast<qint64>(pdf::kMaxSecondaryFileBytes) + 1)) {
+            std::cerr << "[FAIL] Could not create oversized secondary fixture" << std::endl;
+            return 1;
+        }
+        tooLargeFile.close();
+        const qsizetype beforeFailureFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                             .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        ui::MainWindow::OrganizeOutcome tooLargeOutcome;
+        if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("too_large_output.pdf")),
+                                       {{0, 0, 1}}, {tooLargeSecondary}, {}, &tooLargeOutcome) ||
+            tooLargeOutcome.status != pdf::OrganizeStatus::SecondaryTooLarge) {
+            std::cerr << "[FAIL] Client-side secondary size cap was not enforced" << std::endl;
+            return 1;
+        }
+        const qsizetype afterFailureFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                            .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+        if (beforeFailureFdCount > 0 && afterFailureFdCount != beforeFailureFdCount) {
+            std::cerr << "[FAIL] Failed cross-document organize leaked a descriptor" << std::endl;
             return 1;
         }
 
