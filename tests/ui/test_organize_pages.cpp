@@ -196,7 +196,11 @@ int testPlanModel() {
     const int onlySource = importedOnlyPlan.addSecondarySource("/only.pdf", "/only.pdf", "only.pdf", 1);
     if (!importedOnlyPlan.insertPages(1, onlySource, {0}) || !importedOnlyPlan.deleteAt(0) ||
         importedOnlyPlan.count() != 1 || importedOnlyPlan.pageSpecs()[0].sourceId != onlySource ||
-        !importedOnlyPlan.restore(0) || importedOnlyPlan.pageSpecs()[0].sourceId != 0) {
+        importedOnlyPlan.isUnchanged()) {
+        std::cerr << "[FAIL] Imported-only plan was reported unchanged" << std::endl;
+        return 1;
+    }
+    if (!importedOnlyPlan.restore(0) || importedOnlyPlan.pageSpecs()[0].sourceId != 0) {
         std::cerr << "[FAIL] Deleting every primary page after insertion or restoring a primary page failed" << std::endl;
         return 1;
     }
@@ -480,7 +484,8 @@ int main(int argc, char** argv) {
         ui::MainWindow::OrganizeOutcome tooLargeOutcome;
         if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("too_large_output.pdf")),
                                        {{0, 0, 1}}, {tooLargeSecondary}, {}, &tooLargeOutcome) ||
-            tooLargeOutcome.status != pdf::OrganizeStatus::SecondaryTooLarge) {
+            tooLargeOutcome.status != pdf::OrganizeStatus::SecondaryTooLarge ||
+            !tooLargeOutcome.errorMessage.contains(QStringLiteral("Each secondary PDF"))) {
             std::cerr << "[FAIL] Client-side secondary size cap was not enforced" << std::endl;
             return 1;
         }
@@ -488,6 +493,26 @@ int main(int argc, char** argv) {
                                             .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
         if (beforeFailureFdCount > 0 && afterFailureFdCount != beforeFailureFdCount) {
             std::cerr << "[FAIL] Failed cross-document organize leaked a descriptor" << std::endl;
+            return 1;
+        }
+
+        std::vector<QString> aggregateLimitSecondaries;
+        for (int i = 0; i < 3; ++i) {
+            const QString path = tempDir.filePath(QStringLiteral("aggregate_secondary_%1.pdf").arg(i));
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly) || !file.resize(90LL * 1024LL * 1024LL)) {
+                std::cerr << "[FAIL] Could not create sparse aggregate-cap secondary fixture" << std::endl;
+                return 1;
+            }
+            file.close();
+            aggregateLimitSecondaries.push_back(path);
+        }
+        ui::MainWindow::OrganizeOutcome aggregateTooLargeOutcome;
+        if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("aggregate_too_large_output.pdf")),
+                                       {{0, 0, 1}}, aggregateLimitSecondaries, {}, &aggregateTooLargeOutcome) ||
+            aggregateTooLargeOutcome.status != pdf::OrganizeStatus::SecondaryTooLarge ||
+            !aggregateTooLargeOutcome.errorMessage.contains(QStringLiteral("at most 256 MiB in total"))) {
+            std::cerr << "[FAIL] Client-side aggregate secondary size cap was not enforced" << std::endl;
             return 1;
         }
 
@@ -591,7 +616,7 @@ int main(int argc, char** argv) {
                                                .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
             ui::MainWindow::OrganizeOutcome fifoOut;
             if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("fifo_out.pdf")),
-                                           {{0, 0, 1}}, {fifoPath}, {}, &fifoOut) ||
+                                           {{0, 0, 1}}, {secondaryPdf, fifoPath}, {}, &fifoOut) ||
                 fifoOut.status != pdf::OrganizeStatus::SecondaryInvalid) {
                 std::cerr << "[FAIL] FIFO secondary was not refused as SecondaryInvalid" << std::endl;
                 return 1;
