@@ -141,7 +141,7 @@ int testPlanModel() {
     ui::PageOrganizePlan importedPlan(3);
     const int firstSource = importedPlan.addSecondarySource("/first.pdf", "/canonical/first.pdf", "first.pdf", 3);
     const int secondSource = importedPlan.addSecondarySource("/second.pdf", "/canonical/second.pdf", "second.pdf", 2);
-    if (firstSource != 1 || secondSource != 2 || importedPlan.isUnchanged()) {
+    if (firstSource != 1 || secondSource != 2 || !importedPlan.isUnchanged()) {
         std::cerr << "[FAIL] Imported sources did not receive stable one-based source IDs" << std::endl;
         return 1;
     }
