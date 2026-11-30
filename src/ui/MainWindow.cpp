@@ -40,10 +40,12 @@
 #include <QFile>
 #include <QTemporaryFile>
 #include <QCryptographicHash>
+#include <unordered_set>
 #include "OrganizePagesDialog.h"
 #include "RedactionFileSafety.h"
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #else
 #include <fcntl.h>
@@ -61,6 +63,61 @@ bool sameDestinationFile(const QString& first, const QString& second) {
     if (!ac.isEmpty() && !bc.isEmpty()) return ac == bc;
     return a.absoluteFilePath() == b.absoluteFilePath();
 }
+
+void closeFileDescriptor(int fd) noexcept {
+    if (fd < 0) {
+        return;
+    }
+#ifdef _WIN32
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+class ScopedFileDescriptor {
+public:
+    explicit ScopedFileDescriptor(int fd = -1) noexcept : m_fd(fd) {}
+    ~ScopedFileDescriptor() { reset(); }
+    ScopedFileDescriptor(const ScopedFileDescriptor&) = delete;
+    ScopedFileDescriptor& operator=(const ScopedFileDescriptor&) = delete;
+
+    int get() const noexcept { return m_fd; }
+    int release() noexcept {
+        const int fd = m_fd;
+        m_fd = -1;
+        return fd;
+    }
+    void reset(int fd = -1) noexcept {
+        closeFileDescriptor(m_fd);
+        m_fd = fd;
+    }
+
+private:
+    int m_fd{-1};
+};
+
+class ScopedFileDescriptorList {
+public:
+    ~ScopedFileDescriptorList() {
+        for (int fd : m_fds) {
+            closeFileDescriptor(fd);
+        }
+    }
+    ScopedFileDescriptorList(const ScopedFileDescriptorList&) = delete;
+    ScopedFileDescriptorList& operator=(const ScopedFileDescriptorList&) = delete;
+    ScopedFileDescriptorList() = default;
+
+    void add(int fd) { m_fds.push_back(fd); }
+    std::vector<int> release() {
+        auto fds = std::move(m_fds);
+        m_fds.clear();
+        return fds;
+    }
+
+private:
+    std::vector<int> m_fds;
+};
 
 bool confirmInPlaceSave(QWidget* parent, const QString& path) {
     const QString name = QFileInfo(path).fileName();
@@ -2083,6 +2140,14 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
                                         const std::vector<pdf::PageSpec>& specs,
                                         const pdf::OrganizeOptions& options,
                                         OrganizeOutcome* outcome) {
+    return organizeDocumentToFile(outputPath, specs, {}, options, outcome);
+}
+
+bool MainWindow::organizeDocumentToFile(const QString& outputPath,
+                                        const std::vector<pdf::PageSpec>& specs,
+                                        const std::vector<QString>& secondaryPaths,
+                                        const pdf::OrganizeOptions& options,
+                                        OrganizeOutcome* outcome) {
     OrganizeOutcome localOutcome;
     auto finish = [&](bool ok) -> bool {
         if (outcome) {
@@ -2112,6 +2177,44 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         return finish(false);
     }
 
+    if (secondaryPaths.size() > pdf::kMaxSecondarySources) {
+        localOutcome.status = pdf::OrganizeStatus::TooManySources;
+        localOutcome.errorMessage = tr("A maximum of 8 secondary PDFs can be used in one organization plan.");
+        return finish(false);
+    }
+    if (specs.empty() || specs.size() > pdf::kMaxOrganizedPages) {
+        localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+        localOutcome.errorMessage = tr("An organization plan must contain between 1 and 10,000 pages.");
+        return finish(false);
+    }
+
+    std::unordered_set<std::string> canonicalSecondaryPaths;
+    for (const QString& secondaryPath : secondaryPaths) {
+        const QFileInfo secondaryInfo(secondaryPath);
+        const QString canonical = secondaryInfo.canonicalFilePath().isEmpty()
+            ? secondaryInfo.absoluteFilePath()
+            : secondaryInfo.canonicalFilePath();
+        const std::string canonicalBytes = canonical.toStdString();
+        if (secondaryPath.isEmpty() || !canonicalSecondaryPaths.insert(canonicalBytes).second) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryInvalid;
+            localOutcome.errorMessage = tr("A secondary PDF path is empty or duplicates another source.");
+            return finish(false);
+        }
+        if ((!sourcePath.isEmpty() && safety::isSameFile(sourcePath, secondaryPath)) ||
+            safety::isSameFile(secondaryPath, outputPath)) {
+            localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+            localOutcome.errorMessage = tr("The open document cannot also be a secondary source, and input PDFs cannot be overwritten.");
+            return finish(false);
+        }
+    }
+    for (const auto& spec : specs) {
+        if (spec.sourceId < 0 || spec.sourceId > static_cast<int>(secondaryPaths.size())) {
+            localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+            localOutcome.errorMessage = tr("The page plan refers to a secondary source that is not available.");
+            return finish(false);
+        }
+    }
+
     QTemporaryFile tempFile(QDir::tempPath() + QStringLiteral("/pdf_org_XXXXXX.pdf"));
     if (!tempFile.open()) {
         localOutcome.status = pdf::OrganizeStatus::SaveFailed;
@@ -2129,6 +2232,7 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         localOutcome.errorMessage = tr("Failed to duplicate temporary file descriptor.");
         return finish(false);
     }
+    ScopedFileDescriptor outputDescriptor(dupFd);
 
     const int64_t documentId = viewer->currentDocumentId();
     struct BusyGuard {
@@ -2145,10 +2249,69 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
         }
     } busy(this);
 
+    ScopedFileDescriptorList secondaryDescriptors;
+    uint64_t totalSecondaryBytes = 0;
+    for (const QString& secondaryPath : secondaryPaths) {
+        const QByteArray encodedPath = QFile::encodeName(QFileInfo(secondaryPath).absoluteFilePath());
+#ifdef _WIN32
+        ScopedFileDescriptor descriptor(::_open(encodedPath.constData(), _O_RDONLY | _O_BINARY));
+#else
+        ScopedFileDescriptor descriptor(::open(encodedPath.constData(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+#endif
+        if (descriptor.get() < 0) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryInvalid;
+            localOutcome.errorMessage = tr("Could not open secondary PDF: %1").arg(secondaryPath);
+            return finish(false);
+        }
+
+#ifdef _WIN32
+        struct _stat64i32 secondaryStat {};
+        const int statResult = ::_fstat(descriptor.get(), &secondaryStat);
+        const bool regularFile = statResult == 0 &&
+            (secondaryStat.st_mode & _S_IFMT) == _S_IFREG;
+#else
+        struct stat secondaryStat {};
+        const int statResult = ::fstat(descriptor.get(), &secondaryStat);
+        const bool regularFile = statResult == 0 && S_ISREG(secondaryStat.st_mode);
+#endif
+        if (!regularFile || secondaryStat.st_size < 0) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryInvalid;
+            localOutcome.errorMessage = tr("Secondary source is not a regular file: %1").arg(secondaryPath);
+            return finish(false);
+        }
+
+        const uint64_t fileBytes = static_cast<uint64_t>(secondaryStat.st_size);
+        if (fileBytes > pdf::kMaxSecondaryFileBytes) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryTooLarge;
+            localOutcome.errorMessage = tr("Each secondary PDF must be 128 MiB or smaller.");
+            return finish(false);
+        }
+        if (fileBytes > pdf::kMaxTotalSecondaryBytes - totalSecondaryBytes) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryTooLarge;
+            localOutcome.errorMessage = tr("Secondary PDFs may use at most 256 MiB in total.");
+            return finish(false);
+        }
+        totalSecondaryBytes += fileBytes;
+
+#ifndef _WIN32
+        const int descriptorFlags = ::fcntl(descriptor.get(), F_GETFL);
+        if (descriptorFlags < 0 ||
+            ::fcntl(descriptor.get(), F_SETFL, descriptorFlags & ~O_NONBLOCK) < 0) {
+            localOutcome.status = pdf::OrganizeStatus::SecondaryInvalid;
+            localOutcome.errorMessage = tr("Could not prepare secondary PDF for safe reading: %1").arg(secondaryPath);
+            return finish(false);
+        }
+#endif
+        secondaryDescriptors.add(descriptor.release());
+    }
+
     statusBar()->showMessage(tr("Organizing pages in sandboxed worker…"));
     QApplication::setOverrideCursor(Qt::WaitCursor);
+    const int workerOutputFd = outputDescriptor.release();
+    std::vector<int> workerSecondaryFds = secondaryDescriptors.release();
     const pdf::ipc::OrganizePagesResponse response =
-        viewer->renderWorker().organizePagesSync(documentId, dupFd, specs, options);
+        viewer->renderWorker().organizePagesSync(documentId, specs, options,
+                                                 workerOutputFd, workerSecondaryFds);
     QApplication::restoreOverrideCursor();
 
     localOutcome.status = response.status;
@@ -2156,7 +2319,20 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
     localOutcome.danglingOutlineCount = response.danglingOutlineCount;
     localOutcome.danglingLinkCount = response.danglingLinkCount;
     localOutcome.catalogEntriesDropped = response.catalogEntriesDropped;
+    localOutcome.secondaryCatalogDropped = response.secondaryCatalogDropped;
     localOutcome.errorMessage = response.errorMessage;
+
+    if (response.status == pdf::OrganizeStatus::WidgetPagesUnsupported) {
+        localOutcome.errorMessage = tr("Secondary PDFs containing interactive form widgets cannot be imported.");
+    } else if (response.status == pdf::OrganizeStatus::SecondaryEncrypted) {
+        localOutcome.errorMessage = tr("Encrypted secondary PDFs are not supported; remove the password first.");
+    } else if (response.status == pdf::OrganizeStatus::SecondaryInvalid) {
+        localOutcome.errorMessage = tr("A secondary PDF is corrupt or could not be read.");
+    } else if (response.status == pdf::OrganizeStatus::SecondaryTooLarge) {
+        localOutcome.errorMessage = tr("Secondary PDFs must be at most 128 MiB each and 256 MiB combined.");
+    } else if (response.status == pdf::OrganizeStatus::TooManySources) {
+        localOutcome.errorMessage = tr("A maximum of 8 secondary PDFs can be used in one organization plan.");
+    }
 
     if (!response.success) {
         statusBar()->showMessage(tr("Page organization failed."), 5000);
@@ -2215,9 +2391,16 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
 bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
                                         const std::vector<pdf::PageSpec>& specs,
                                         OrganizeOutcome* outcome) {
+    return runOrganizeWithConsent(outputPath, specs, {}, outcome);
+}
+
+bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
+                                        const std::vector<pdf::PageSpec>& specs,
+                                        const std::vector<QString>& secondaryPaths,
+                                        OrganizeOutcome* outcome) {
     pdf::OrganizeOptions opts;
     OrganizeOutcome localOutcome;
-    bool ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+    bool ok = organizeDocumentToFile(outputPath, specs, secondaryPaths, opts, &localOutcome);
 
     auto askConsent = [this](pdf::OrganizeStatus status) -> bool {
 #ifdef PDF_WORKER_TEST_HOOKS
@@ -2252,13 +2435,13 @@ bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
                 break;
             }
             opts.allowInvalidateSignatures = true;
-            ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+            ok = organizeDocumentToFile(outputPath, specs, secondaryPaths, opts, &localOutcome);
         } else if (localOutcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged && !opts.allowDecrypt) {
             if (!askConsent(localOutcome.status)) {
                 break;
             }
             opts.allowDecrypt = true;
-            ok = organizeDocumentToFile(outputPath, specs, opts, &localOutcome);
+            ok = organizeDocumentToFile(outputPath, specs, secondaryPaths, opts, &localOutcome);
         } else {
             break;
         }
@@ -2297,6 +2480,11 @@ void MainWindow::organizePages() {
         return;
     }
     const std::vector<pdf::PageSpec> specs = dialog.pageSpecs();
+    std::vector<QString> secondaryPaths;
+    secondaryPaths.reserve(dialog.plan().secondarySources().size());
+    for (const auto& source : dialog.plan().secondarySources()) {
+        secondaryPaths.push_back(QString::fromStdString(source.path));
+    }
 
     const QString sourcePath = viewer->currentFilePath();
     const QFileInfo sourceInfo(sourcePath);
@@ -2313,15 +2501,19 @@ void MainWindow::organizePages() {
         if (!savePath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
             savePath += QStringLiteral(".pdf");
         }
-        if (sourcePath.isEmpty() || !safety::isSameFile(sourcePath, savePath)) {
+        bool overwritesInput = !sourcePath.isEmpty() && safety::isSameFile(sourcePath, savePath);
+        for (const QString& secondaryPath : secondaryPaths) {
+            overwritesInput = overwritesInput || safety::isSameFile(secondaryPath, savePath);
+        }
+        if (!overwritesInput) {
             break;
         }
         QMessageBox::warning(this, tr("Choose a Different File"),
-                             tr("Organizing pages always writes a new PDF copy and cannot replace the open source document."));
+                             tr("Organizing pages writes a new PDF copy and cannot replace any input PDF."));
     }
 
     OrganizeOutcome outcome;
-    if (!runOrganizeWithConsent(savePath, specs, &outcome)) {
+    if (!runOrganizeWithConsent(savePath, specs, secondaryPaths, &outcome)) {
         if ((outcome.status == pdf::OrganizeStatus::SignedNotAcknowledged ||
              outcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged)) {
             return;
@@ -2342,6 +2534,9 @@ void MainWindow::organizePages() {
                           .arg(outcome.danglingLinkCount);
     if (outcome.catalogEntriesDropped) {
         summary += tr("<p><b>Warning:</b> Encryption was removed; bookmarks, page labels, and forms were not carried over.</p>");
+    }
+    if (outcome.secondaryCatalogDropped) {
+        summary += tr("<p><b>Warning:</b> Imported bookmarks, page labels, and forms were not carried over.</p>");
     }
     summary += tr("<p><i>Note: PDF page labels are not remapped when pages are reordered or deleted.</i></p>");
 

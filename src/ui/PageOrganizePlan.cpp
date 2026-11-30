@@ -4,6 +4,15 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace {
+
+uint64_t sourcePairKey(int sourceId, int sourceIndex) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(sourceId)) << 32) |
+           static_cast<uint32_t>(sourceIndex);
+}
+
+} // namespace
+
 namespace ui {
 
 PageOrganizePlan::PageOrganizePlan(int sourcePageCount)
@@ -12,10 +21,11 @@ PageOrganizePlan::PageOrganizePlan(int sourcePageCount)
 }
 
 void PageOrganizePlan::reset() {
+    m_secondarySources.clear();
     m_entries.clear();
     m_entries.reserve(static_cast<size_t>(m_sourcePageCount));
     for (int i = 0; i < m_sourcePageCount; ++i) {
-        m_entries.push_back(pdf::PageSpec{i, 0});
+        m_entries.push_back(pdf::PageSpec{i, 0, 0});
     }
 }
 
@@ -25,7 +35,7 @@ bool PageOrganizePlan::isUnchanged() const noexcept {
     }
     for (int i = 0; i < m_sourcePageCount; ++i) {
         const auto& e = m_entries[static_cast<size_t>(i)];
-        if (e.sourceIndex != i || e.rotationDegrees != 0) {
+        if (e.sourceId != 0 || e.sourceIndex != i || e.rotationDegrees != 0) {
             return false;
         }
     }
@@ -34,11 +44,62 @@ bool PageOrganizePlan::isUnchanged() const noexcept {
 
 bool PageOrganizePlan::containsSourcePage(int sourceIndex) const noexcept {
     for (const auto& e : m_entries) {
-        if (e.sourceIndex == sourceIndex) {
+        if (e.sourceId == 0 && e.sourceIndex == sourceIndex) {
             return true;
         }
     }
     return false;
+}
+
+int PageOrganizePlan::addSecondarySource(std::string path, std::string canonicalPath,
+                                         std::string displayName, int pageCount) {
+    if (path.empty() || canonicalPath.empty() || displayName.empty() || pageCount <= 0 ||
+        m_secondarySources.size() >= pdf::kMaxSecondarySources) {
+        return 0;
+    }
+    const auto duplicate = std::find_if(m_secondarySources.begin(), m_secondarySources.end(),
+                                        [&canonicalPath](const SecondarySource& source) {
+                                            return source.canonicalPath == canonicalPath;
+                                        });
+    if (duplicate != m_secondarySources.end()) {
+        return 0;
+    }
+    m_secondarySources.push_back({std::move(path), std::move(canonicalPath),
+                                  std::move(displayName), pageCount});
+    return static_cast<int>(m_secondarySources.size());
+}
+
+bool PageOrganizePlan::insertPages(int position, int sourceId, const std::vector<int>& sourceIndices) {
+    if (position < 0 || position > count() || sourceIndices.empty() ||
+        sourceIndices.size() > pdf::kMaxOrganizedPages - std::min(m_entries.size(), pdf::kMaxOrganizedPages)) {
+        return false;
+    }
+
+    int sourcePageCount = m_sourcePageCount;
+    if (sourceId > 0 && sourceId <= static_cast<int>(m_secondarySources.size())) {
+        sourcePageCount = m_secondarySources[static_cast<size_t>(sourceId - 1)].pageCount;
+    } else if (sourceId != 0) {
+        return false;
+    }
+
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(m_entries.size() + sourceIndices.size());
+    for (const auto& entry : m_entries) {
+        seen.insert(sourcePairKey(entry.sourceId, entry.sourceIndex));
+    }
+
+    std::vector<pdf::PageSpec> inserted;
+    inserted.reserve(sourceIndices.size());
+    for (int sourceIndex : sourceIndices) {
+        if (sourceIndex < 0 || sourceIndex >= sourcePageCount ||
+            !seen.insert(sourcePairKey(sourceId, sourceIndex)).second) {
+            return false;
+        }
+        inserted.push_back(pdf::PageSpec{sourceIndex, 0, sourceId});
+    }
+
+    m_entries.insert(m_entries.begin() + position, inserted.begin(), inserted.end());
+    return true;
 }
 
 bool PageOrganizePlan::deleteAt(int pos) {
@@ -46,6 +107,7 @@ bool PageOrganizePlan::deleteAt(int pos) {
         return false;
     }
     m_entries.erase(m_entries.begin() + pos);
+    removeUnusedSources();
     return true;
 }
 
@@ -72,17 +134,27 @@ bool PageOrganizePlan::deletePositions(const std::vector<int>& positions) {
         }
     }
     m_entries = std::move(kept);
+    removeUnusedSources();
     return true;
 }
 
 bool PageOrganizePlan::restore(int sourceIndex) {
-    if (sourceIndex < 0 || sourceIndex >= m_sourcePageCount || containsSourcePage(sourceIndex)) {
+    if (sourceIndex < 0 || sourceIndex >= m_sourcePageCount || containsSourcePage(sourceIndex) ||
+        m_entries.size() >= pdf::kMaxOrganizedPages) {
         return false;
     }
     auto it = std::find_if(m_entries.begin(), m_entries.end(), [sourceIndex](const pdf::PageSpec& e) {
-        return e.sourceIndex > sourceIndex;
+        return e.sourceId == 0 && e.sourceIndex > sourceIndex;
     });
-    m_entries.insert(it, pdf::PageSpec{sourceIndex, 0});
+    if (it == m_entries.end()) {
+        const auto lastPrimary = std::find_if(m_entries.rbegin(), m_entries.rend(), [](const pdf::PageSpec& e) {
+            return e.sourceId == 0;
+        });
+        it = lastPrimary == m_entries.rend()
+            ? m_entries.begin()
+            : std::next(lastPrimary).base();
+    }
+    m_entries.insert(it, pdf::PageSpec{sourceIndex, 0, 0});
     return true;
 }
 
@@ -102,6 +174,11 @@ bool PageOrganizePlan::move(int fromPos, int toPos) {
 
 bool PageOrganizePlan::reorderBySourceIndices(const std::vector<int>& newSourceOrder) {
     if (newSourceOrder.size() != m_entries.size()) {
+        return false;
+    }
+    if (std::any_of(m_entries.begin(), m_entries.end(), [](const pdf::PageSpec& entry) {
+            return entry.sourceId != 0;
+        })) {
         return false;
     }
     std::unordered_map<int, pdf::PageSpec> bySource;
@@ -126,6 +203,36 @@ bool PageOrganizePlan::reorderBySourceIndices(const std::vector<int>& newSourceO
     return true;
 }
 
+bool PageOrganizePlan::reorderBySourcePairs(const std::vector<std::pair<int, int>>& newSourceOrder) {
+    if (newSourceOrder.size() != m_entries.size()) {
+        return false;
+    }
+    std::unordered_map<uint64_t, pdf::PageSpec> bySourcePair;
+    bySourcePair.reserve(m_entries.size());
+    for (const auto& entry : m_entries) {
+        bySourcePair.emplace(sourcePairKey(entry.sourceId, entry.sourceIndex), entry);
+    }
+
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(newSourceOrder.size());
+    std::vector<pdf::PageSpec> reordered;
+    reordered.reserve(newSourceOrder.size());
+    for (const auto& [sourceId, sourceIndex] : newSourceOrder) {
+        const uint64_t key = sourcePairKey(sourceId, sourceIndex);
+        auto it = bySourcePair.find(key);
+        if (sourceId < 0 || sourceIndex < 0 || it == bySourcePair.end() || !seen.insert(key).second) {
+            return false;
+        }
+        reordered.push_back(it->second);
+    }
+    m_entries = std::move(reordered);
+    return true;
+}
+
+void PageOrganizePlan::discardUnusedSecondarySources() {
+    removeUnusedSources();
+}
+
 bool PageOrganizePlan::rotateBy(int pos, int deltaDegrees) {
     if (pos < 0 || pos >= count()) {
         return false;
@@ -141,6 +248,34 @@ bool PageOrganizePlan::rotateClockwise(int pos) {
 
 bool PageOrganizePlan::rotateCounterClockwise(int pos) {
     return rotateBy(pos, -90);
+}
+
+void PageOrganizePlan::removeUnusedSources() {
+    if (m_secondarySources.empty()) {
+        return;
+    }
+    std::vector<bool> used(m_secondarySources.size() + 1, false);
+    for (const auto& entry : m_entries) {
+        if (entry.sourceId > 0 && entry.sourceId < static_cast<int>(used.size())) {
+            used[static_cast<size_t>(entry.sourceId)] = true;
+        }
+    }
+
+    std::vector<int> remap(m_secondarySources.size() + 1, 0);
+    std::vector<SecondarySource> retained;
+    retained.reserve(m_secondarySources.size());
+    for (size_t i = 0; i < m_secondarySources.size(); ++i) {
+        if (used[i + 1]) {
+            retained.push_back(std::move(m_secondarySources[i]));
+            remap[i + 1] = static_cast<int>(retained.size());
+        }
+    }
+    for (auto& entry : m_entries) {
+        if (entry.sourceId > 0 && entry.sourceId < static_cast<int>(remap.size())) {
+            entry.sourceId = remap[static_cast<size_t>(entry.sourceId)];
+        }
+    }
+    m_secondarySources = std::move(retained);
 }
 
 } // namespace ui
