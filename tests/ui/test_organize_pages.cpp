@@ -12,6 +12,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QListWidget>
+#include <QProcess>
+#include <QPushButton>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -260,12 +263,27 @@ int testSecondaryProbe(const QString& validPdf, const QString& encryptedPdf) {
 
     const QString missingPath = tempDir.filePath(QStringLiteral("missing.pdf"));
     const QString directoryPath = tempDir.path();
+
+    const QString emptyPassEncPath = tempDir.filePath(QStringLiteral("empty_pass_enc.pdf"));
+    {
+        QProcess qpdf;
+        qpdf.start(QStringLiteral("qpdf"),
+                   {QStringLiteral("--encrypt"), QString(), QStringLiteral("owner"), QStringLiteral("256"),
+                    QStringLiteral("--"), validPdf, emptyPassEncPath});
+        if (!qpdf.waitForFinished(10000) || qpdf.exitStatus() != QProcess::NormalExit ||
+            qpdf.exitCode() != 0 || !QFileInfo::exists(emptyPassEncPath)) {
+            std::cerr << "[FAIL] Could not generate empty-password encrypted PDF via qpdf" << std::endl;
+            return 1;
+        }
+    }
+
     const std::vector<std::pair<QString, ui::SecondaryDocumentProbe::Status>> cases = {
         {missingPath, ui::SecondaryDocumentProbe::Status::NotFound},
         {directoryPath, ui::SecondaryDocumentProbe::Status::NotRegularFile},
         {oversizedPath, ui::SecondaryDocumentProbe::Status::TooLarge},
         {corruptPath, ui::SecondaryDocumentProbe::Status::Invalid},
-        {encryptedPdf, ui::SecondaryDocumentProbe::Status::Encrypted}
+        {encryptedPdf, ui::SecondaryDocumentProbe::Status::Encrypted},
+        {emptyPassEncPath, ui::SecondaryDocumentProbe::Status::Encrypted}
     };
 
     for (const auto& [path, expectedStatus] : cases) {
@@ -484,6 +502,109 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        // Empty-password encrypted secondary at submit time
+        const QString emptyPassSubPath = tempDir.filePath(QStringLiteral("empty_pass_sub.pdf"));
+        {
+            QProcess qpdf;
+            qpdf.start(QStringLiteral("qpdf"),
+                       {QStringLiteral("--encrypt"), QString(), QStringLiteral("owner"), QStringLiteral("256"),
+                        QStringLiteral("--"), secondaryPdf, emptyPassSubPath});
+            if (!qpdf.waitForFinished(10000) || qpdf.exitStatus() != QProcess::NormalExit || qpdf.exitCode() != 0) {
+                std::cerr << "[FAIL] Could not generate empty-password encrypted PDF for submit test" << std::endl;
+                return 1;
+            }
+        }
+        ui::MainWindow::OrganizeOutcome emptyPassOutcome;
+        if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("empty_pass_out.pdf")),
+                                       {{0, 0, 1}}, {emptyPassSubPath}, {}, &emptyPassOutcome) ||
+            emptyPassOutcome.status != pdf::OrganizeStatus::SecondaryEncrypted) {
+            std::cerr << "[FAIL] Empty-password encrypted secondary was not refused as SecondaryEncrypted" << std::endl;
+            return 1;
+        }
+
+        // 8-source cap refusal through submit path (before opening any secondary files)
+        {
+            std::vector<QString> nineNonexistent;
+            for (int i = 0; i < 9; ++i) {
+                nineNonexistent.push_back(tempDir.filePath(QStringLiteral("missing_cap_sec_%1.pdf").arg(i)));
+            }
+            ui::MainWindow::OrganizeOutcome tooManyEarlyOut;
+            if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("too_many_early_out.pdf")),
+                                           {{0, 0, 0}}, nineNonexistent, {}, &tooManyEarlyOut) ||
+                tooManyEarlyOut.status != pdf::OrganizeStatus::TooManySources) {
+                std::cerr << "[FAIL] 9 secondary paths were not rejected with TooManySources before opening files" << std::endl;
+                return 1;
+            }
+
+            std::vector<QString> nineSecondaries;
+            for (int i = 0; i < 9; ++i) {
+                nineSecondaries.push_back(tempDir.filePath(QStringLiteral("cap_sec_%1.pdf").arg(i)));
+                QFile::copy(secondaryPdf, nineSecondaries.back());
+            }
+            ui::MainWindow::OrganizeOutcome tooManyOut;
+            if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("too_many_sec_out.pdf")),
+                                           {{0, 0, 0}}, nineSecondaries, {}, &tooManyOut) ||
+                tooManyOut.status != pdf::OrganizeStatus::TooManySources) {
+                std::cerr << "[FAIL] 9 secondary paths were not rejected with TooManySources" << std::endl;
+                return 1;
+            }
+        }
+
+        // Duplicate canonical secondary path refusal through submit path
+        {
+            ui::MainWindow::OrganizeOutcome dupPathOut;
+            if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("dup_sec_out.pdf")),
+                                           {{0, 0, 1}}, {secondaryPdf, secondaryPdf}, {}, &dupPathOut) ||
+                dupPathOut.status != pdf::OrganizeStatus::SecondaryInvalid) {
+                std::cerr << "[FAIL] Duplicate canonical secondary paths were not rejected as SecondaryInvalid" << std::endl;
+                return 1;
+            }
+        }
+
+        // Output path equal to a secondary path refusal (use a temp copy so mutation runs never touch fixtures)
+        {
+            const QString secCopyPath = tempDir.filePath(QStringLiteral("sec_same_out_copy.pdf"));
+            QFile::remove(secCopyPath);
+            if (!QFile::copy(secondaryPdf, secCopyPath)) {
+                std::cerr << "[FAIL] Could not copy secondary fixture for output-collision check" << std::endl;
+                return 1;
+            }
+            const QByteArray secCopyHash = fileSha256(secCopyPath);
+            ui::MainWindow::OrganizeOutcome sameOutSec;
+            if (win.organizeDocumentToFile(secCopyPath, {{0, 0, 1}}, {secCopyPath}, {}, &sameOutSec) ||
+                sameOutSec.status != pdf::OrganizeStatus::InvalidSpec ||
+                fileSha256(secCopyPath) != secCopyHash) {
+                std::cerr << "[FAIL] Output path matching secondary PDF was not rejected with InvalidSpec" << std::endl;
+                return 1;
+            }
+        }
+
+#ifdef Q_OS_LINUX
+        // Non-regular secondary (FIFO) refusal at submit time without hanging
+        {
+            const QString fifoPath = tempDir.filePath(QStringLiteral("sec_pipe.fifo"));
+            if (::mkfifo(QFile::encodeName(fifoPath).constData(), 0600) != 0) {
+                std::cerr << "[FAIL] Could not create FIFO fixture" << std::endl;
+                return 1;
+            }
+            const qsizetype beforeFifoFd = QDir(QStringLiteral("/proc/self/fd"))
+                                               .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+            ui::MainWindow::OrganizeOutcome fifoOut;
+            if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("fifo_out.pdf")),
+                                           {{0, 0, 1}}, {fifoPath}, {}, &fifoOut) ||
+                fifoOut.status != pdf::OrganizeStatus::SecondaryInvalid) {
+                std::cerr << "[FAIL] FIFO secondary was not refused as SecondaryInvalid" << std::endl;
+                return 1;
+            }
+            const qsizetype afterFifoFd = QDir(QStringLiteral("/proc/self/fd"))
+                                              .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+            if (beforeFifoFd > 0 && afterFifoFd != beforeFifoFd) {
+                std::cerr << "[FAIL] FIFO refusal leaked a descriptor" << std::endl;
+                return 1;
+            }
+        }
+#endif
+
         // InvalidSpec through seam
         ui::MainWindow::OrganizeOutcome badSpecOut;
         if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("badspec.pdf")), {{-1, 0}}, {}, &badSpecOut) ||
@@ -549,6 +670,19 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Signed explicit-flag retry failed" << std::endl;
             return 1;
         }
+        const QString consentSecondary = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+        const std::vector<pdf::PageSpec> signedWithSecSpecs = {{0, 0, 0}, {0, 0, 1}};
+        ui::MainWindow::OrganizeOutcome signedSecOut;
+        if (win.organizeDocumentToFile(signedOutPath, signedWithSecSpecs, {consentSecondary}, {}, &signedSecOut) ||
+            signedSecOut.status != pdf::OrganizeStatus::SignedNotAcknowledged) {
+            std::cerr << "[FAIL] Expected SignedNotAcknowledged with secondary" << std::endl;
+            return 1;
+        }
+        if (!win.organizeDocumentToFile(signedOutPath, signedWithSecSpecs, {consentSecondary}, sigOpts, &signedSecOut) ||
+            signedSecOut.status != pdf::OrganizeStatus::Ok) {
+            std::cerr << "[FAIL] Signed explicit-flag retry with secondary failed" << std::endl;
+            return 1;
+        }
 #ifdef PDF_WORKER_TEST_HOOKS
         const QString signedCancelPath = tempDir.filePath(QStringLiteral("signed_cancel.pdf"));
         int promptCount = 0;
@@ -567,9 +701,9 @@ int main(int argc, char** argv) {
             ++promptCount;
             return st == pdf::OrganizeStatus::SignedNotAcknowledged;
         });
-        if (!win.runOrganizeWithConsent(signedConsentPath, {{0, 0}}, &signedOut) ||
+        if (!win.runOrganizeWithConsent(signedConsentPath, signedWithSecSpecs, {consentSecondary}, &signedOut) ||
             promptCount != 1 || signedOut.status != pdf::OrganizeStatus::Ok || !QFileInfo::exists(signedConsentPath)) {
-            std::cerr << "[FAIL] Signed consent retry failed" << std::endl;
+            std::cerr << "[FAIL] Signed consent retry with secondary failed" << std::endl;
             return 1;
         }
 #else
@@ -599,6 +733,19 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Encrypted explicit-flag retry failed or catalogEntriesDropped=false" << std::endl;
             return 1;
         }
+        const QString encConsentSecondary = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+        const std::vector<pdf::PageSpec> encWithSecSpecs = {{0, 0, 0}, {0, 0, 1}};
+        ui::MainWindow::OrganizeOutcome encSecOut;
+        if (win.organizeDocumentToFile(encOutPath, encWithSecSpecs, {encConsentSecondary}, {}, &encSecOut) ||
+            encSecOut.status != pdf::OrganizeStatus::EncryptedNotAcknowledged) {
+            std::cerr << "[FAIL] Expected EncryptedNotAcknowledged with secondary" << std::endl;
+            return 1;
+        }
+        if (!win.organizeDocumentToFile(encOutPath, encWithSecSpecs, {encConsentSecondary}, decOpts, &encSecOut) ||
+            encSecOut.status != pdf::OrganizeStatus::Ok || !encSecOut.catalogEntriesDropped) {
+            std::cerr << "[FAIL] Encrypted explicit-flag retry with secondary failed" << std::endl;
+            return 1;
+        }
 #ifdef PDF_WORKER_TEST_HOOKS
         const QString encCancelPath = tempDir.filePath(QStringLiteral("enc_cancel.pdf"));
         int promptCount = 0;
@@ -617,9 +764,9 @@ int main(int argc, char** argv) {
             ++promptCount;
             return st == pdf::OrganizeStatus::EncryptedNotAcknowledged;
         });
-        if (!win.runOrganizeWithConsent(encConsentPath, {{0, 0}}, &encOut) ||
+        if (!win.runOrganizeWithConsent(encConsentPath, encWithSecSpecs, {encConsentSecondary}, &encOut) ||
             promptCount != 1 || encOut.status != pdf::OrganizeStatus::Ok || !encOut.catalogEntriesDropped) {
-            std::cerr << "[FAIL] Encrypted consent retry failed or catalogEntriesDropped=false" << std::endl;
+            std::cerr << "[FAIL] Encrypted consent retry with secondary failed or catalogEntriesDropped=false" << std::endl;
             return 1;
         }
 #else
@@ -719,7 +866,48 @@ int main(int argc, char** argv) {
         }
 #endif
 
-        std::cout << "[5] Testing 10,000-page OrganizePagesDialog responsiveness & LRU cache bound..." << std::endl;
+        // Busy guard also holds during a cross-document flow with secondaries
+        {
+            checkedWhileBusy = false;
+            closeRefused = false;
+            tabCloseRefused = false;
+#ifdef PDF_WORKER_TEST_HOOKS
+            checkedBeforeValidation = false;
+            valCloseRefused = false;
+            valTabCloseRefused = false;
+#endif
+            const QString busySec = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+            std::vector<pdf::PageSpec> secSpecs;
+            secSpecs.reserve(10000);
+            secSpecs.push_back({0, 0, 1});
+            for (int i = 1; i < 10000; ++i) secSpecs.push_back({i, 0, 0});
+
+            QTimer::singleShot(10, &win, [&]() {
+                if (win.isWorkerBusy()) {
+                    checkedWhileBusy = true;
+                    verifyBusyRefusesClose(closeRefused, tabCloseRefused);
+                }
+            });
+            ui::MainWindow::OrganizeOutcome busySecOut;
+            if (!win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("busy_sec_out.pdf")),
+                                            secSpecs, {busySec}, {}, &busySecOut)) {
+                std::cerr << "[FAIL] busy_10k with secondary organizeDocumentToFile failed: "
+                          << busySecOut.errorMessage.toStdString() << std::endl;
+                return 1;
+            }
+            if (!checkedWhileBusy || !closeRefused || !tabCloseRefused) {
+                std::cerr << "[FAIL] Busy guard check with secondary failed" << std::endl;
+                return 1;
+            }
+#ifdef PDF_WORKER_TEST_HOOKS
+            if (!checkedBeforeValidation || !valCloseRefused || !valTabCloseRefused) {
+                std::cerr << "[FAIL] Pre-validation busy guard check with secondary failed" << std::endl;
+                return 1;
+            }
+#endif
+        }
+
+        std::cout << "[5] Testing 10,000-page OrganizePagesDialog responsiveness, incremental delete, & LRU cache bound..." << std::endl;
         {
             QElapsedTimer dlgTimer;
             dlgTimer.start();
@@ -740,8 +928,92 @@ int main(int argc, char** argv) {
                 std::cerr << "[FAIL] Dialog LRU cache exceeded bound: " << dlg.rawThumbnailCacheSize() << std::endl;
                 return 1;
             }
+
+            // Incremental delete must remove only the deleted row without rebuilding the remaining 9,999 items
+            QListWidget* list = nullptr;
+            for (auto* lw : dlg.findChildren<QListWidget*>()) {
+                if (lw->count() == 10000) {
+                    list = lw;
+                    break;
+                }
+            }
+            QPushButton* deleteBtn = nullptr;
+            for (auto* btn : dlg.findChildren<QPushButton*>()) {
+                if (btn->text().contains(QStringLiteral("Delete"))) {
+                    deleteBtn = btn;
+                    break;
+                }
+            }
+            if (!list || !deleteBtn || list->count() != 10000) {
+                std::cerr << "[FAIL] Could not locate list or Delete button in 10k dialog" << std::endl;
+                return 1;
+            }
+            QListWidgetItem* survivingItem = list->item(1);
+            list->item(0)->setSelected(true);
+            deleteBtn->click();
+            if (list->count() != 9999 || list->item(0) != survivingItem) {
+                std::cerr << "[FAIL] Delete rebuilt all dialog rows instead of updating only affected rows" << std::endl;
+                return 1;
+            }
         }
         win.currentViewer()->closeDocument();
+    }
+
+    std::cout << "[5b] Testing imported dialog items never request thumbnails..." << std::endl;
+    {
+        ui::PdfViewerWidget viewer;
+        if (viewer.openDocument(richPdf) != pdf::DocumentError::None || !waitForLoaded(&viewer)) {
+            std::cerr << "[FAIL] Failed to open richPdf for imported thumbnail test" << std::endl;
+            return 1;
+        }
+        const int primaryCount = viewer.pageCount();
+        ui::OrganizePagesDialog dlg(&viewer);
+        const QString mergeA = resolveFixture(QStringLiteral("page_org_merge_a.pdf"));
+        constexpr int kImportedPages = 20;
+        if (!dlg.insertSecondaryPagesForTesting(mergeA, mergeA, QStringLiteral("page_org_merge_a.pdf"),
+                                                kImportedPages, 0, kImportedPages - 1, 0)) {
+            std::cerr << "[FAIL] insertSecondaryPagesForTesting failed" << std::endl;
+            return 1;
+        }
+        dlg.show();
+        QCoreApplication::processEvents();
+        // Only the primary pages may trigger thumbnail requests; the 20 imported pages (0..19) must not
+        if (dlg.plan().count() != primaryCount + kImportedPages ||
+            dlg.requestedThumbnailCount() > static_cast<size_t>(primaryCount)) {
+            std::cerr << "[FAIL] Imported dialog items triggered thumbnail requests (total="
+                      << dlg.plan().count() << ", primary=" << primaryCount
+                      << ", reqs=" << dlg.requestedThumbnailCount() << ")" << std::endl;
+            return 1;
+        }
+        // Deleting all imported items removes the secondary source cleanly
+        QListWidget* list = nullptr;
+        for (auto* lw : dlg.findChildren<QListWidget*>()) {
+            if (lw->count() == primaryCount + kImportedPages) {
+                list = lw;
+                break;
+            }
+        }
+        QPushButton* deleteBtn = nullptr;
+        for (auto* btn : dlg.findChildren<QPushButton*>()) {
+            if (btn->text().contains(QStringLiteral("Delete"))) {
+                deleteBtn = btn;
+                break;
+            }
+        }
+        if (!list || !deleteBtn) {
+            std::cerr << "[FAIL] Missing controls in imported dialog test" << std::endl;
+            return 1;
+        }
+        list->clearSelection();
+        for (int i = 0; i < kImportedPages; ++i) {
+            list->item(i)->setSelected(true);
+        }
+        deleteBtn->click();
+        if (dlg.plan().count() != primaryCount || !dlg.plan().secondarySources().empty()) {
+            std::cerr << "[FAIL] Deleting imported dialog items did not compact secondary sources" << std::endl;
+            return 1;
+        }
+        viewer.closeDocument();
     }
 
     std::cout << "[6] Testing thumbnail requestTag isolation (rotated sidebar vs dialog in-flight)..." << std::endl;

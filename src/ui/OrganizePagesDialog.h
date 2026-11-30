@@ -41,6 +41,10 @@ public:
     size_t rawThumbnailCacheSize() const noexcept { return m_rawThumbnails.size(); }
     size_t requestedThumbnailCount() const noexcept { return m_requestedThumbnails.size(); }
     void injectThumbnailForTesting(int pageIndex, const QImage& image);
+    bool insertSecondaryPagesForTesting(const QString& path, const QString& canonicalPath,
+                                        const QString& displayName, int pageCount,
+                                        int firstPageZeroBased, int lastPageZeroBased,
+                                        int insertPosition);
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -59,6 +63,11 @@ private Q_SLOTS:
     void updateControls();
 
 private:
+    bool stageSecondaryPageRange(const QString& path, const QString& canonicalPath,
+                                 const QString& displayName, int pageCount,
+                                 int firstPageZeroBased, int lastPageZeroBased,
+                                 int insertPosition, QString* errorTitle = nullptr,
+                                 QString* errorMessage = nullptr);
     void rebuildListFromPlan();
     void updateSourcesList();
     void updateItemVisual(QListWidgetItem* item, const pdf::PageSpec& spec);

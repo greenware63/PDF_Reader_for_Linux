@@ -9,6 +9,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
@@ -273,11 +274,24 @@ void OrganizePagesDialog::onRotateCounterClockwise() {
 
 void OrganizePagesDialog::onDeleteSelected() {
     const auto rows = selectedRowsAscending();
+    const size_t sourceCountBefore = m_plan.secondarySources().size();
     if (!m_plan.deletePositions(rows)) {
         return;
     }
-    rebuildListFromPlan();
-    updateSourcesList();
+    for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+        delete m_listWidget->takeItem(*it);
+    }
+    if (m_plan.secondarySources().size() != sourceCountBefore) {
+        const auto& specs = m_plan.pageSpecs();
+        for (int i = 0; i < m_listWidget->count() && i < static_cast<int>(specs.size()); ++i) {
+            auto* item = m_listWidget->item(i);
+            if (item && item->data(Qt::UserRole + 1).toInt() != specs[static_cast<size_t>(i)].sourceId) {
+                item->setData(Qt::UserRole + 1, specs[static_cast<size_t>(i)].sourceId);
+                updateItemVisual(item, specs[static_cast<size_t>(i)]);
+            }
+        }
+        updateSourcesList();
+    }
     updateControls();
     requestVisibleThumbnails();
 }
@@ -317,7 +331,21 @@ void OrganizePagesDialog::onInsertPagesFromFile() {
         }
     }
 
-    const auto probe = SecondaryDocumentProbe::probe(path);
+    SecondaryDocumentProbe::Result probe;
+    {
+        struct ProbeUiGuard {
+            OrganizePagesDialog* dlg;
+            explicit ProbeUiGuard(OrganizePagesDialog* d) : dlg(d) {
+                dlg->setEnabled(false);
+                QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+            }
+            ~ProbeUiGuard() {
+                QGuiApplication::restoreOverrideCursor();
+                dlg->setEnabled(true);
+            }
+        } probeGuard(this);
+        probe = SecondaryDocumentProbe::probe(path);
+    }
     if (probe.status != SecondaryDocumentProbe::Status::Ok) {
         QMessageBox::warning(this, tr("Could Not Read PDF"), probe.errorMessage);
         return;
@@ -374,55 +402,82 @@ void OrganizePagesDialog::onInsertPagesFromFile() {
 
     const int first = allPages->isChecked() ? 0 : fromPage->value() - 1;
     const int last = allPages->isChecked() ? probe.pageCount - 1 : toPage->value() - 1;
-    if (last < first) {
-        QMessageBox::warning(this, tr("Invalid Page Range"),
-                             tr("The ending page must not be before the starting page."));
-        return;
+    int insertPosition = m_plan.count();
+    if (position->currentData().toInt() == 0) {
+        const auto selectedRows = selectedRowsAscending();
+        if (!selectedRows.empty()) {
+            insertPosition = selectedRows.back() + 1;
+        }
     }
-    const size_t insertCount = static_cast<size_t>(last - first + 1);
+
+    QString errorTitle;
+    QString errorMessage;
+    if (!stageSecondaryPageRange(fileInfo.absoluteFilePath(), canonicalPath, fileInfo.fileName(),
+                                 probe.pageCount, first, last, insertPosition,
+                                 &errorTitle, &errorMessage)) {
+        QMessageBox::warning(this, errorTitle, errorMessage);
+    }
+}
+
+bool OrganizePagesDialog::insertSecondaryPagesForTesting(const QString& path, const QString& canonicalPath,
+                                                         const QString& displayName, int pageCount,
+                                                         int firstPageZeroBased, int lastPageZeroBased,
+                                                         int insertPosition) {
+    return stageSecondaryPageRange(path, canonicalPath, displayName, pageCount,
+                                   firstPageZeroBased, lastPageZeroBased, insertPosition);
+}
+
+bool OrganizePagesDialog::stageSecondaryPageRange(const QString& path, const QString& canonicalPath,
+                                                  const QString& displayName, int pageCount,
+                                                  int firstPageZeroBased, int lastPageZeroBased,
+                                                  int insertPosition, QString* errorTitle,
+                                                  QString* errorMessage) {
+    auto setError = [&](const QString& title, const QString& msg) {
+        if (errorTitle) {
+            *errorTitle = title;
+        }
+        if (errorMessage) {
+            *errorMessage = msg;
+        }
+        return false;
+    };
+
+    if (lastPageZeroBased < firstPageZeroBased || firstPageZeroBased < 0 || lastPageZeroBased >= pageCount) {
+        return setError(tr("Invalid Page Range"),
+                        tr("The ending page must not be before the starting page."));
+    }
+    const size_t insertCount = static_cast<size_t>(lastPageZeroBased - firstPageZeroBased + 1);
     if (insertCount > pdf::kMaxOrganizedPages -
                           std::min(static_cast<size_t>(m_plan.count()), pdf::kMaxOrganizedPages)) {
-        QMessageBox::warning(this, tr("Page Limit"),
-                             tr("An organization plan can contain at most 10,000 pages."));
-        return;
+        return setError(tr("Page Limit"),
+                        tr("An organization plan can contain at most 10,000 pages."));
     }
 
     std::vector<int> sourceIndices;
     sourceIndices.reserve(insertCount);
-    for (int page = first; page <= last; ++page) {
+    for (int page = firstPageZeroBased; page <= lastPageZeroBased; ++page) {
         sourceIndices.push_back(page);
     }
 
     const int sourceId = m_plan.addSecondarySource(
-        fileInfo.absoluteFilePath().toStdString(), canonicalPathBytes,
-        fileInfo.fileName().toStdString(), probe.pageCount);
+        path.toStdString(), canonicalPath.toStdString(), displayName.toStdString(), pageCount);
     if (sourceId == 0) {
-        QMessageBox::warning(this, tr("Could Not Add PDF"),
-                             tr("The secondary source limit was reached or this path is already present."));
-        return;
+        return setError(tr("Could Not Add PDF"),
+                        tr("The secondary source limit was reached or this path is already present."));
     }
 
-    int insertPosition = m_plan.count();
-    if (position->currentData().toInt() == 0) {
-        const auto selectedRows = selectedRowsAscending();
-        if (selectedRows.empty()) {
-            insertPosition = m_plan.count();
-        } else {
-            insertPosition = selectedRows.back() + 1;
-        }
-    }
     if (!m_plan.insertPages(insertPosition, sourceId, sourceIndices)) {
         m_plan.discardUnusedSecondarySources();
         updateSourcesList();
-        QMessageBox::warning(this, tr("Could Not Insert Pages"),
-                             tr("The selected pages could not be inserted into the current plan."));
-        return;
+        return setError(tr("Could Not Insert Pages"),
+                        tr("The selected pages could not be inserted into the current plan."));
     }
 
     rebuildListFromPlan();
     updateSourcesList();
     updateControls();
     requestVisibleThumbnails();
+    return true;
 }
 
 void OrganizePagesDialog::onRowsMoved() {
