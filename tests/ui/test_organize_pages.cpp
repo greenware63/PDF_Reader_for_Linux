@@ -473,6 +473,17 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        const QString encryptedSecondary = resolveFixture(QStringLiteral("page_org_merge_enc.pdf"));
+        ui::MainWindow::OrganizeOutcome encryptedSecondaryOutcome;
+        if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("encrypted_secondary_output.pdf")),
+                                       {{0, 0, 1}}, {encryptedSecondary}, {}, &encryptedSecondaryOutcome) ||
+            encryptedSecondaryOutcome.status != pdf::OrganizeStatus::SecondaryEncrypted ||
+            !encryptedSecondaryOutcome.errorMessage.contains(QStringLiteral("Encrypted secondary PDFs"))) {
+            std::cerr << "[FAIL] Encrypted secondary refusal did not return the clear UI message: "
+                      << encryptedSecondaryOutcome.errorMessage.toStdString() << std::endl;
+            return 1;
+        }
+
         // InvalidSpec through seam
         ui::MainWindow::OrganizeOutcome badSpecOut;
         if (win.organizeDocumentToFile(tempDir.filePath(QStringLiteral("badspec.pdf")), {{-1, 0}}, {}, &badSpecOut) ||
