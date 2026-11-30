@@ -271,8 +271,12 @@ add_executable(pdf-reader
     src/ui/PdfViewerWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
@@ -337,8 +341,12 @@ add_executable(test_widget
     src/ui/SearchResultsWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
@@ -389,8 +397,12 @@ add_executable(test_redaction_rotation
     src/ui/SearchResultsWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
@@ -446,8 +458,12 @@ add_executable(test_organize_pages
     src/ui/SearchResultsWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
@@ -498,8 +514,12 @@ add_executable(test_viewer_characterization
     src/ui/SearchResultsWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h
@@ -548,8 +568,12 @@ add_executable(test_password_prompt
     src/ui/SearchResultsWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
     src/ui/OrganizePagesDialog.h
     src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
     src/ui/MainWindow.h

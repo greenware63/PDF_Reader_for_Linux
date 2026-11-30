@@ -7,6 +7,7 @@
 #include <functional>
 #include "engine/IDocument.h"
 #include "PdfViewerWidget.h"
+#include "PageSplitPlan.h"
 #include "FindBar.h"
 #include "ThumbnailListWidget.h"
 #include "SearchResultsWidget.h"
@@ -88,6 +89,20 @@ public:
         QString errorMessage;
     };
 
+    struct SplitOutcome {
+        pdf::OrganizeStatus status{pdf::OrganizeStatus::InternalError};
+        bool success{false};
+        int partsWritten{0};
+        int totalPages{0};
+        int danglingOutlineCount{0};
+        int danglingLinkCount{0};
+        bool catalogEntriesDropped{false};
+        int failedPartIndex{0}; // one-based; zero means failure before processing parts
+        QStringList outputPaths;
+        QStringList conflictingPaths;
+        QString errorMessage;
+    };
+
     /// Organizes pages of the currently active document into @p outputPath via a temp fd + validation + atomic commit.
     bool organizeDocumentToFile(const QString& outputPath,
                                 const std::vector<pdf::PageSpec>& specs,
@@ -110,10 +125,19 @@ public:
                                 const std::vector<QString>& secondaryPaths,
                                 OrganizeOutcome* outcome);
 
+    /// Splits the active document into new files, never replacing existing output paths.
+    bool splitDocumentToFiles(const QString& outputDirectory,
+                              const QString& baseName,
+                              const std::vector<PageSplitPlan::Part>& parts,
+                              const pdf::OrganizeOptions& options = {},
+                              SplitOutcome* outcome = nullptr);
+
 #ifdef PDF_WORKER_TEST_HOOKS
     using OrganizeConsentPrompt = std::function<bool(pdf::OrganizeStatus)>;
     void setOrganizeConsentPromptForTesting(OrganizeConsentPrompt prompt) { m_organizeConsentPromptForTesting = std::move(prompt); }
     void setOrganizeBeforeValidationHookForTesting(std::function<void()> hook) { m_organizeBeforeValidationHookForTesting = std::move(hook); }
+    using SplitBetweenPartsHook = std::function<void(int, const QString&)>;
+    void setSplitBetweenPartsHookForTesting(SplitBetweenPartsHook hook) { m_splitBetweenPartsHookForTesting = std::move(hook); }
 #endif
 
     /// Validates a worker-written organized PDF file before atomic commit.
@@ -123,7 +147,7 @@ public:
                                         QByteArray& outBytes,
                                         QString* error = nullptr);
 
-    bool isWorkerBusy() const noexcept { return m_workerBusy; }
+    bool isWorkerBusy() const noexcept { return m_workerBusyDepth > 0; }
 
     /// Color mode / dark mode / reading theme status.
     ColorMode colorMode() const noexcept { return m_colorMode; }
@@ -162,6 +186,7 @@ public Q_SLOTS:
     void exportAsPdf();
     void exportFlattenedPdfAction();
     void organizePages();
+    void splitPdf();
     void toggleRedactionMode();
     void markSelectionForRedaction();
     void clearRedactionMarks();
@@ -200,6 +225,8 @@ private Q_SLOTS:
     void onEditLogDirtyChanged(bool dirty);
 
 private:
+    class WorkerBusyGuard;
+    class SplitPartPermissionGuard;
     void setupUi();
     void setupActions();
     void showPasswordDialog(const QString& filePath, bool incorrectPassword);
@@ -208,6 +235,12 @@ private:
     void updateRecentFilesMenu();
     void connectViewer(PdfViewerWidget* viewer);
     void updateStickyNoteAction();
+    bool runOrganizeWithConsentInternal(const QString& outputPath,
+                                        const std::vector<pdf::PageSpec>& specs,
+                                        const std::vector<QString>& secondaryPaths,
+                                        const pdf::OrganizeOptions& initialOptions,
+                                        OrganizeOutcome* outcome,
+                                        pdf::OrganizeOptions* acceptedOptions);
 
     FindBar* m_findBar{nullptr};
     QTabWidget* m_docTabs{nullptr};
@@ -245,11 +278,14 @@ private:
     void updateOrganizePagesAction();
 
     QLabel* m_redactStatusLabel{nullptr};
-    bool m_workerBusy{false};
+    int m_workerBusyDepth{0};
+    bool m_splitPartInProgress{false};
     QAction* m_organizePagesAction{nullptr};
+    QAction* m_splitPdfAction{nullptr};
 #ifdef PDF_WORKER_TEST_HOOKS
     OrganizeConsentPrompt m_organizeConsentPromptForTesting;
     std::function<void()> m_organizeBeforeValidationHookForTesting;
+    SplitBetweenPartsHook m_splitBetweenPartsHookForTesting;
 #endif
     QAction* m_saveAction{nullptr};
     QAction* m_saveAsAction{nullptr};
