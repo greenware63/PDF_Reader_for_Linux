@@ -29,6 +29,7 @@
 #include <cmath>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <sys/stat.h>
 
 template <typename W>
@@ -587,6 +588,87 @@ int testSplitFlow(const QString& signedPdf) {
 #endif
 
 #ifdef PDF_WORKER_TEST_HOOKS
+    const QByteArray linkRaceContents("preserve-link-target");
+    const QString linkRaceDirectory = root.filePath(QStringLiteral("link_race"));
+    if (!QDir().mkpath(linkRaceDirectory)) return 1;
+    const QString linkRaceTarget = QDir(linkRaceDirectory).filePath(QStringLiteral("linkrace_part01_p1-2.pdf"));
+    bool linkRaceTargetCreated = false;
+    win.setSplitBeforePublishHookForTesting([&](int partNumber, const QString& targetPath) {
+        if (partNumber == 1) {
+            QFile target(targetPath);
+            linkRaceTargetCreated = target.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
+                                    target.write(linkRaceContents) == linkRaceContents.size();
+        }
+    });
+    ui::MainWindow::SplitOutcome linkRaceOutcome;
+    const bool linkRaceRefused = !win.splitDocumentToFiles(
+        linkRaceDirectory, QStringLiteral("linkrace"), {{0, 1}}, {}, &linkRaceOutcome);
+    win.setSplitBeforePublishHookForTesting({});
+    if (!linkRaceTargetCreated || !linkRaceRefused || linkRaceOutcome.failedPartIndex != 1 ||
+        !QFileInfo(linkRaceTarget).isFile() ||
+        fileSha256(linkRaceTarget) != QCryptographicHash::hash(linkRaceContents, QCryptographicHash::Sha256)) {
+        std::cerr << "[FAIL] Link-path split publisher replaced a file that appeared after preflight" << std::endl;
+        return 1;
+    }
+    QFile::remove(linkRaceTarget);
+
+    const QString fallbackDirectory = root.filePath(QStringLiteral("fallback_success"));
+    if (!QDir().mkpath(fallbackDirectory)) return 1;
+    int fallbackLinkAttempts = 0;
+    win.setSplitHardLinkerForTesting([&](const QString&, const QString&) {
+        ++fallbackLinkAttempts;
+        return std::make_error_code(std::errc::operation_not_permitted);
+    });
+    ui::MainWindow::SplitOutcome fallbackOutcome;
+    const bool fallbackSucceeded = win.splitDocumentToFiles(
+        fallbackDirectory, QStringLiteral("fallback"), {{0, 1}}, {}, &fallbackOutcome);
+    win.setSplitHardLinkerForTesting({});
+    const QString fallbackOutput = QDir(fallbackDirectory).filePath(QStringLiteral("fallback_part01_p1-2.pdf"));
+    bool fallbackPdfValid = false;
+    if (fallbackSucceeded) {
+        pdf::ipc::WorkerClient fallbackVerifier;
+        const auto opened = fallbackVerifier.openDocumentSync(91, fallbackOutput.toStdString());
+        fallbackPdfValid = opened.error == pdf::DocumentError::None && opened.pageCount == 2;
+        fallbackVerifier.closeDocumentSync();
+        fallbackVerifier.stop();
+    }
+    if (!fallbackSucceeded || fallbackLinkAttempts != 1 || !fallbackPdfValid ||
+        !QDir(fallbackDirectory).entryList({QStringLiteral(".pdf_split_*")}, QDir::Dirs | QDir::Hidden |
+                                                 QDir::NoDotAndDotDot).isEmpty()) {
+        std::cerr << "[FAIL] Forced exclusive-copy fallback did not publish a valid split PDF" << std::endl;
+        return 1;
+    }
+
+    const QByteArray fallbackRaceContents("preserve-fallback-target");
+    const QString fallbackRaceDirectory = root.filePath(QStringLiteral("fallback_race"));
+    if (!QDir().mkpath(fallbackRaceDirectory)) return 1;
+    const QString fallbackRaceTarget = QDir(fallbackRaceDirectory).filePath(QStringLiteral("fallbackrace_part01_p1-2.pdf"));
+    bool fallbackRaceTargetCreated = false;
+    fallbackLinkAttempts = 0;
+    win.setSplitHardLinkerForTesting([&](const QString&, const QString&) {
+        ++fallbackLinkAttempts;
+        return std::make_error_code(std::errc::operation_not_supported);
+    });
+    win.setSplitBeforePublishHookForTesting([&](int partNumber, const QString& targetPath) {
+        if (partNumber == 1) {
+            QFile target(targetPath);
+            fallbackRaceTargetCreated = target.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
+                                        target.write(fallbackRaceContents) == fallbackRaceContents.size();
+        }
+    });
+    ui::MainWindow::SplitOutcome fallbackRaceOutcome;
+    const bool fallbackRaceRefused = !win.splitDocumentToFiles(
+        fallbackRaceDirectory, QStringLiteral("fallbackrace"), {{0, 1}}, {}, &fallbackRaceOutcome);
+    win.setSplitBeforePublishHookForTesting({});
+    win.setSplitHardLinkerForTesting({});
+    if (!fallbackRaceTargetCreated || !fallbackRaceRefused || fallbackLinkAttempts != 1 ||
+        fallbackRaceOutcome.failedPartIndex != 1 || !QFileInfo(fallbackRaceTarget).isFile() ||
+        fileSha256(fallbackRaceTarget) != QCryptographicHash::hash(fallbackRaceContents, QCryptographicHash::Sha256)) {
+        std::cerr << "[FAIL] Fallback split publisher replaced a file that appeared after preflight" << std::endl;
+        return 1;
+    }
+    QFile::remove(fallbackRaceTarget);
+
     const QString rollbackDirectory = root.filePath(QStringLiteral("rollback"));
     if (!QDir().mkpath(rollbackDirectory)) return 1;
     const QString rollbackPartOne = QDir(rollbackDirectory).filePath(QStringLiteral("rollback_part01_p1-2.pdf"));

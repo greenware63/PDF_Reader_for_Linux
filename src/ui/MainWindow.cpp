@@ -43,7 +43,11 @@
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QUrl>
+#include <array>
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
+#include <system_error>
 #include <unordered_set>
 #include "OrganizePagesDialog.h"
 #include "SplitPagesDialog.h"
@@ -52,6 +56,7 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <share.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -69,7 +74,9 @@ bool sameDestinationFile(const QString& first, const QString& second) {
     return a.absoluteFilePath() == b.absoluteFilePath();
 }
 
-bool createHardLinkWithoutReplace(const QString& source, const QString& destination, QString* error) {
+using SplitLinker = std::function<std::error_code(const QString&, const QString&)>;
+
+std::error_code createHardLinkWithoutReplace(const QString& source, const QString& destination) {
 #ifdef _WIN32
     const std::filesystem::path sourcePath(source.toStdWString());
     const std::filesystem::path destinationPath(destination.toStdWString());
@@ -79,13 +86,7 @@ bool createHardLinkWithoutReplace(const QString& source, const QString& destinat
 #endif
     std::error_code ec;
     std::filesystem::create_hard_link(sourcePath, destinationPath, ec);
-    if (ec) {
-        if (error) {
-            *error = QString::fromStdString(ec.message());
-        }
-        return false;
-    }
-    return true;
+    return ec;
 }
 
 void closeFileDescriptor(int fd) noexcept {
@@ -96,6 +97,14 @@ void closeFileDescriptor(int fd) noexcept {
     ::_close(fd);
 #else
     ::close(fd);
+#endif
+}
+
+int closeFileDescriptorChecked(int fd) noexcept {
+#ifdef _WIN32
+    return ::_close(fd);
+#else
+    return ::close(fd);
 #endif
 }
 
@@ -120,6 +129,165 @@ public:
 private:
     int m_fd{-1};
 };
+
+bool isUnsupportedHardLinkError(const std::error_code& error) {
+#ifdef _WIN32
+    return error == std::errc::operation_not_permitted ||
+           error == std::errc::operation_not_supported ||
+           error == std::errc::function_not_supported;
+#else
+    return error.value() == EPERM || error.value() == ENOSYS ||
+           error.value() == ENOTSUP || error.value() == EOPNOTSUPP;
+#endif
+}
+
+int openStagedFileForCopy(const QString& path) {
+#ifdef _WIN32
+    const std::wstring nativePath = path.toStdWString();
+    return ::_wopen(nativePath.c_str(), _O_RDONLY | _O_BINARY);
+#else
+    const QByteArray nativePath = QFile::encodeName(path);
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    return ::open(nativePath.constData(), flags);
+#endif
+}
+
+int createExclusiveOutputFile(const QString& path) {
+#ifdef _WIN32
+    const std::wstring nativePath = path.toStdWString();
+    int fd = -1;
+    const errno_t result = ::_wsopen_s(&fd, nativePath.c_str(),
+                                       _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                                       _SH_DENYRW, _S_IREAD | _S_IWRITE);
+    if (result != 0) {
+        errno = static_cast<int>(result);
+        return -1;
+    }
+    return fd;
+#else
+    const QByteArray nativePath = QFile::encodeName(path);
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+    return ::open(nativePath.constData(), flags, S_IRUSR | S_IWUSR);
+#endif
+}
+
+int readCopyChunk(int fd, char* buffer, size_t capacity) {
+#ifdef _WIN32
+    return ::_read(fd, buffer, static_cast<unsigned int>(capacity));
+#else
+    return static_cast<int>(::read(fd, buffer, capacity));
+#endif
+}
+
+int writeCopyChunk(int fd, const char* buffer, size_t length) {
+#ifdef _WIN32
+    return ::_write(fd, buffer, static_cast<unsigned int>(length));
+#else
+    return static_cast<int>(::write(fd, buffer, length));
+#endif
+}
+
+int syncCopiedFile(int fd) {
+#ifdef _WIN32
+    return ::_commit(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
+
+bool copyStagedFileToExclusiveOutput(const QString& source,
+                                     const QString& destination,
+                                     QString* error) {
+    const int sourceFd = openStagedFileForCopy(source);
+    if (sourceFd < 0) {
+        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    ScopedFileDescriptor input(sourceFd);
+
+    const int destinationFd = createExclusiveOutputFile(destination);
+    if (destinationFd < 0) {
+        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    ScopedFileDescriptor output(destinationFd);
+    bool destinationCreated = true;
+    auto fail = [&](const QString& reason) {
+        output.reset();
+        input.reset();
+        if (destinationCreated) {
+            QFile::remove(destination);
+            destinationCreated = false;
+        }
+        if (error) *error = reason;
+        return false;
+    };
+
+    std::array<char, 64 * 1024> buffer{};
+    for (;;) {
+        const int bytesRead = readCopyChunk(input.get(), buffer.data(), buffer.size());
+        if (bytesRead < 0) {
+            if (errno == EINTR) continue;
+            return fail(QString::fromLocal8Bit(std::strerror(errno)));
+        }
+        if (bytesRead == 0) break;
+
+        int offset = 0;
+        while (offset < bytesRead) {
+            const int bytesWritten = writeCopyChunk(output.get(), buffer.data() + offset,
+                                                    static_cast<size_t>(bytesRead - offset));
+            if (bytesWritten < 0) {
+                if (errno == EINTR) continue;
+                return fail(QString::fromLocal8Bit(std::strerror(errno)));
+            }
+            if (bytesWritten == 0) {
+                return fail(QObject::tr("The output copy made no write progress."));
+            }
+            offset += bytesWritten;
+        }
+    }
+
+    if (syncCopiedFile(output.get()) != 0) {
+        return fail(QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    const int outputToClose = output.release();
+    if (closeFileDescriptorChecked(outputToClose) != 0) {
+        return fail(QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    destinationCreated = false;
+    return true;
+}
+
+bool publishStagedFileWithoutReplace(const QString& source,
+                                     const QString& destination,
+                                     const SplitLinker& linker,
+                                     QString* error) {
+    const std::error_code linkError = linker ? linker(source, destination)
+                                             : createHardLinkWithoutReplace(source, destination);
+    if (!linkError) {
+        return true;
+    }
+    if (!isUnsupportedHardLinkError(linkError)) {
+        if (error) *error = QString::fromStdString(linkError.message());
+        return false;
+    }
+    return copyStagedFileToExclusiveOutput(source, destination, error);
+}
 
 class ScopedFileDescriptorList {
 public:
@@ -2683,7 +2851,14 @@ bool MainWindow::splitDocumentToFiles(const QString& outputDirectory,
         }
 
         QString publishError;
-        if (!createHardLinkWithoutReplace(stagingPath, targetPath, &publishError)) {
+        SplitLinker injectedLinker;
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (m_splitBeforePublishHookForTesting) {
+            m_splitBeforePublishHookForTesting(static_cast<int>(i + 1), targetPath);
+        }
+        injectedLinker = m_splitHardLinkerForTesting;
+#endif
+        if (!publishStagedFileWithoutReplace(stagingPath, targetPath, injectedLinker, &publishError)) {
             localOutcome.failedPartIndex = static_cast<int>(i + 1);
             localOutcome.status = pdf::OrganizeStatus::SaveFailed;
             localOutcome.errorMessage = tr("Part %1 was written, but its output could not be published without replacing an existing path: %2\n%3")

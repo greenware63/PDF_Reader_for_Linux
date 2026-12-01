@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QStringList>
 #include <functional>
+#include <system_error>
 #include "engine/IDocument.h"
 #include "PdfViewerWidget.h"
 #include "PageSplitPlan.h"
@@ -138,6 +139,10 @@ public:
     void setOrganizeBeforeValidationHookForTesting(std::function<void()> hook) { m_organizeBeforeValidationHookForTesting = std::move(hook); }
     using SplitBetweenPartsHook = std::function<void(int, const QString&)>;
     void setSplitBetweenPartsHookForTesting(SplitBetweenPartsHook hook) { m_splitBetweenPartsHookForTesting = std::move(hook); }
+    using SplitBeforePublishHook = std::function<void(int, const QString&)>;
+    void setSplitBeforePublishHookForTesting(SplitBeforePublishHook hook) { m_splitBeforePublishHookForTesting = std::move(hook); }
+    using SplitHardLinker = std::function<std::error_code(const QString&, const QString&)>;
+    void setSplitHardLinkerForTesting(SplitHardLinker linker) { m_splitHardLinkerForTesting = std::move(linker); }
 #endif
 
     /// Validates a worker-written organized PDF file before atomic commit.
@@ -286,6 +291,8 @@ private:
     OrganizeConsentPrompt m_organizeConsentPromptForTesting;
     std::function<void()> m_organizeBeforeValidationHookForTesting;
     SplitBetweenPartsHook m_splitBetweenPartsHookForTesting;
+    SplitBeforePublishHook m_splitBeforePublishHookForTesting;
+    SplitHardLinker m_splitHardLinkerForTesting;
 #endif
     QAction* m_saveAction{nullptr};
     QAction* m_saveAsAction{nullptr};
