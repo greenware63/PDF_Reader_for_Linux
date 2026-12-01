@@ -1,7 +1,9 @@
 #include "TestIsolation.h"
 #include "ui/MainWindow.h"
 #include "ui/PageOrganizePlan.h"
+#include "ui/PageSplitPlan.h"
 #include "ui/OrganizePagesDialog.h"
+#include "ui/SplitPagesDialog.h"
 #include "ui/SecondaryDocumentProbe.h"
 #include "ipc/WorkerClient.h"
 
@@ -18,10 +20,16 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QDialogButtonBox>
+#include <QSpinBox>
 
 #include <cmath>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <sys/stat.h>
 
 template <typename W>
@@ -60,6 +68,103 @@ QByteArray fileSha256(const QString& path) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
     return QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256);
+}
+
+bool writeMarkedPdf(const QString& path, int pageCount) {
+    if (pageCount <= 0) return false;
+    const int objectCount = 3 + pageCount * 2;
+    QByteArray bytes("%PDF-1.4\n");
+    std::vector<qint64> offsets(static_cast<size_t>(objectCount + 1), 0);
+    auto addObject = [&](int objectId, const QByteArray& body) {
+        offsets[static_cast<size_t>(objectId)] = bytes.size();
+        bytes += QByteArray::number(objectId) + " 0 obj\n" + body + "\nendobj\n";
+    };
+
+    QByteArray kids;
+    for (int page = 0; page < pageCount; ++page) {
+        kids += QByteArray::number(4 + page * 2) + " 0 R ";
+    }
+    addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    addObject(2, "<< /Type /Pages /Count " + QByteArray::number(pageCount) + " /Kids [ " + kids + "] >>");
+    addObject(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (int page = 0; page < pageCount; ++page) {
+        const int pageObject = 4 + page * 2;
+        const int contentObject = pageObject + 1;
+        addObject(pageObject,
+                  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 3 0 R >> >> /Contents " +
+                  QByteArray::number(contentObject) + " 0 R >>");
+        const QByteArray content = "BT /F1 24 Tf 72 720 Td (MARKER_PAGE_" +
+                                   QByteArray::number(page + 1) + ") Tj ET\n";
+        addObject(contentObject, "<< /Length " + QByteArray::number(content.size()) +
+                                " >>\nstream\n" + content + "endstream");
+    }
+
+    const qint64 xrefOffset = bytes.size();
+    bytes += "xref\n0 " + QByteArray::number(objectCount + 1) + "\n0000000000 65535 f \n";
+    for (int objectId = 1; objectId <= objectCount; ++objectId) {
+        bytes += QByteArray::number(offsets[static_cast<size_t>(objectId)]).rightJustified(10, '0') + " 00000 n \n";
+    }
+    bytes += "trailer\n<< /Size " + QByteArray::number(objectCount + 1) +
+             " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xrefOffset) + "\n%%EOF\n";
+
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+}
+
+int testSplitPlan() {
+    std::cout << "[1b] Testing GUI-free split ranges, every-N, cap, and names..." << std::endl;
+    ui::PageSplitPlan plan;
+    std::string error;
+    if (!ui::PageSplitPlan::parseRanges("1-2, 3, 4-5", 5, plan, &error) ||
+        plan.parts().size() != 3 || plan.parts()[0].firstPage != 0 || plan.parts()[0].lastPage != 1 ||
+        plan.parts()[1].firstPage != 2 || plan.parts()[1].lastPage != 2 ||
+        plan.parts()[2].firstPage != 3 || plan.parts()[2].lastPage != 4) {
+        std::cerr << "[FAIL] Valid split range list parsed incorrectly: " << error << std::endl;
+        return 1;
+    }
+
+    const std::vector<std::string> invalidRanges = {
+        "", "1,,2", ",1", "1,", "word", "1-2-3", "3-1", "0", "6", "01-02,1-2"
+    };
+    for (const auto& invalid : invalidRanges) {
+        error.clear();
+        if (ui::PageSplitPlan::parseRanges(invalid, 5, plan, &error) || error.empty() || !plan.empty()) {
+            std::cerr << "[FAIL] Invalid split range was accepted or lacked an error: " << invalid << std::endl;
+            return 1;
+        }
+    }
+
+    if (!ui::PageSplitPlan::everyNPages(5, 2, plan, &error) || plan.parts().size() != 3 ||
+        plan.parts()[0].pageCount() != 2 || plan.parts()[1].pageCount() != 2 ||
+        plan.parts()[2].firstPage != 4 || plan.parts()[2].lastPage != 4) {
+        std::cerr << "[FAIL] Every-N split dropped or mis-sized the remainder page" << std::endl;
+        return 1;
+    }
+    if (ui::PageSplitPlan::everyNPages(501, 1, plan, &error) || error.find("500") == std::string::npos) {
+        std::cerr << "[FAIL] Every-N split did not enforce the 500-part cap" << std::endl;
+        return 1;
+    }
+
+    std::string tooManyRanges;
+    for (int page = 1; page <= 501; ++page) {
+        if (!tooManyRanges.empty()) tooManyRanges += ',';
+        tooManyRanges += std::to_string(page);
+    }
+    if (ui::PageSplitPlan::parseRanges(tooManyRanges, 501, plan, &error) ||
+        error.find("500") == std::string::npos) {
+        std::cerr << "[FAIL] Range parser did not enforce the 500-part cap" << std::endl;
+        return 1;
+    }
+
+    if (ui::PageSplitPlan::fileName("report", 3, 1, {0, 1}) != "report_part01_p1-2.pdf" ||
+        ui::PageSplitPlan::fileName("report", 500, 500, {998, 999}) != "report_part500_p999-1000.pdf" ||
+        ui::PageSplitPlan::sanitizeBaseName("a/b\\c\n") != "a_b_c_" ||
+        ui::PageSplitPlan::fileName("../bad", 2, 2, {2, 2}).find('/') != std::string::npos) {
+        std::cerr << "[FAIL] Split output naming, zero-padding, or base-name sanitizing was incorrect" << std::endl;
+        return 1;
+    }
+    return 0;
 }
 
 int testPlanModel() {
@@ -317,6 +422,376 @@ int testSecondaryProbe(const QString& validPdf, const QString& encryptedPdf) {
     return 0;
 }
 
+int testSplitFlow(const QString& signedPdf) {
+    static_cast<void>(signedPdf);
+    std::cout << "[2b] Testing split dialog preview, real-worker outputs, conflicts, rollback, and busy scope..." << std::endl;
+    QTemporaryDir root;
+    if (!root.isValid()) {
+        std::cerr << "[FAIL] Could not create split integration-test directory" << std::endl;
+        return 1;
+    }
+
+    const QString sourcePath = root.filePath(QStringLiteral("five_page_markers.pdf"));
+    if (!writeMarkedPdf(sourcePath, 5)) {
+        std::cerr << "[FAIL] Could not create five-page marker PDF" << std::endl;
+        return 1;
+    }
+    const QByteArray sourceHash = fileSha256(sourcePath);
+
+    ui::MainWindow win;
+    if (!win.openFile(sourcePath) || !waitForLoaded(win.currentViewer()) || win.currentViewer()->pageCount() != 5) {
+        std::cerr << "[FAIL] Could not open five-page marker PDF" << std::endl;
+        return 1;
+    }
+
+    ui::SplitPagesDialog preview(5, sourcePath);
+    auto* mode = preview.findChild<QComboBox*>(QStringLiteral("splitMode"));
+    auto* rangeInput = preview.findChild<QLineEdit*>(QStringLiteral("splitRanges"));
+    auto* everyN = preview.findChild<QSpinBox*>(QStringLiteral("splitEveryN"));
+    auto* buttonBox = preview.findChild<QDialogButtonBox*>(QStringLiteral("splitDialogButtons"));
+    if (!mode || !rangeInput || !everyN || !buttonBox || !buttonBox->button(QDialogButtonBox::Ok)) {
+        std::cerr << "[FAIL] Split dialog is missing its mode, input, or buttons" << std::endl;
+        return 1;
+    }
+    const QStringList rangeNames = {
+        QStringLiteral("five_page_markers_part01_p1-2.pdf"),
+        QStringLiteral("five_page_markers_part02_p3-3.pdf"),
+        QStringLiteral("five_page_markers_part03_p4-5.pdf")
+    };
+    if (preview.previewNames() != rangeNames || !buttonBox->button(QDialogButtonBox::Ok)->isEnabled()) {
+        std::cerr << "[FAIL] Split dialog preview does not match the pure range naming function" << std::endl;
+        return 1;
+    }
+    rangeInput->setText("1,,2");
+    if (buttonBox->button(QDialogButtonBox::Ok)->isEnabled() || !preview.previewNames().isEmpty()) {
+        std::cerr << "[FAIL] Split dialog left OK enabled or showed preview for invalid ranges" << std::endl;
+        return 1;
+    }
+    mode->setCurrentIndex(1);
+    everyN->setValue(2);
+    const QStringList everyNames = {
+        QStringLiteral("five_page_markers_part01_p1-2.pdf"),
+        QStringLiteral("five_page_markers_part02_p3-4.pdf"),
+        QStringLiteral("five_page_markers_part03_p5-5.pdf")
+    };
+    if (preview.previewNames() != everyNames || !buttonBox->button(QDialogButtonBox::Ok)->isEnabled()) {
+        std::cerr << "[FAIL] Every-N dialog preview did not use the pure split naming function" << std::endl;
+        return 1;
+    }
+
+    ui::PageSplitPlan rangePlan;
+    std::string planError;
+    if (!ui::PageSplitPlan::parseRanges("1-2,3,4-5", 5, rangePlan, &planError)) {
+        std::cerr << "[FAIL] Could not parse valid split integration ranges: " << planError << std::endl;
+        return 1;
+    }
+
+    const QString outputDirectory = root.filePath(QStringLiteral("outputs"));
+    if (!QDir().mkpath(outputDirectory)) {
+        std::cerr << "[FAIL] Could not create split output directory" << std::endl;
+        return 1;
+    }
+    const qsizetype beforeFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                        .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+    ui::MainWindow::SplitOutcome splitOutcome;
+    if (!win.splitDocumentToFiles(outputDirectory, QStringLiteral("five"), rangePlan.parts(), {}, &splitOutcome) ||
+        splitOutcome.status != pdf::OrganizeStatus::Ok || splitOutcome.partsWritten != 3 ||
+        splitOutcome.totalPages != 5 || splitOutcome.outputPaths.size() != 3) {
+        std::cerr << "[FAIL] Real-worker split failed: " << splitOutcome.errorMessage.toStdString() << std::endl;
+        return 1;
+    }
+
+    const std::vector<std::vector<std::u16string>> expectedMarkers = {
+        {u"MARKER_PAGE_1", u"MARKER_PAGE_2"},
+        {u"MARKER_PAGE_3"},
+        {u"MARKER_PAGE_4", u"MARKER_PAGE_5"}
+    };
+    const size_t outputCount = static_cast<size_t>(splitOutcome.outputPaths.size());
+    for (size_t partIndex = 0; partIndex < outputCount; ++partIndex) {
+        pdf::ipc::WorkerClient verifyClient;
+        const int64_t documentId = static_cast<int64_t>(partIndex + 1);
+        const auto opened = verifyClient.openDocumentSync(documentId, splitOutcome.outputPaths[partIndex].toStdString());
+        bool outputOk = opened.error == pdf::DocumentError::None &&
+                        opened.pageCount == static_cast<int>(expectedMarkers[partIndex].size());
+        for (size_t pageIndex = 0; outputOk && pageIndex < expectedMarkers[partIndex].size(); ++pageIndex) {
+            const auto text = verifyClient.getPageTextSync(documentId, static_cast<int>(pageIndex));
+            outputOk = text && text->text.find(expectedMarkers[partIndex][pageIndex]) != std::u16string::npos;
+        }
+        verifyClient.closeDocumentSync();
+        verifyClient.stop();
+        if (!outputOk) {
+            std::cerr << "[FAIL] Split output part " << (partIndex + 1)
+                      << " had the wrong page count or text markers" << std::endl;
+            return 1;
+        }
+    }
+    const qsizetype afterFdCount = QDir(QStringLiteral("/proc/self/fd"))
+                                       .entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+    if (fileSha256(sourcePath) != sourceHash ||
+        (beforeFdCount > 0 && afterFdCount != beforeFdCount) ||
+        !QDir(outputDirectory).entryList({QStringLiteral(".pdf_split_*")}, QDir::Dirs | QDir::Hidden |
+                                             QDir::NoDotAndDotDot).isEmpty()) {
+        std::cerr << "[FAIL] Split modified the source or left staging files/descriptors" << std::endl;
+        return 1;
+    }
+
+    // All conflicts are found before part one is built, and their contents stay untouched.
+    const QString conflictDirectory = root.filePath(QStringLiteral("conflicts"));
+    if (!QDir().mkpath(conflictDirectory)) return 1;
+    const QString conflictOne = QDir(conflictDirectory).filePath(QStringLiteral("conflict_part01_p1-2.pdf"));
+    const QString conflictThree = QDir(conflictDirectory).filePath(QStringLiteral("conflict_part03_p4-5.pdf"));
+    for (const QString& path : {conflictOne, conflictThree}) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write("keep") != 4) return 1;
+    }
+    const QByteArray conflictHashOne = fileSha256(conflictOne);
+    const QByteArray conflictHashThree = fileSha256(conflictThree);
+    ui::MainWindow::SplitOutcome conflictOutcome;
+    if (win.splitDocumentToFiles(conflictDirectory, QStringLiteral("conflict"), rangePlan.parts(), {}, &conflictOutcome) ||
+        conflictOutcome.conflictingPaths.size() != 2 || conflictOutcome.partsWritten != 0 ||
+        QFileInfo::exists(QDir(conflictDirectory).filePath(QStringLiteral("conflict_part02_p3-3.pdf"))) ||
+        fileSha256(conflictOne) != conflictHashOne || fileSha256(conflictThree) != conflictHashThree) {
+        std::cerr << "[FAIL] Existing split targets were not all refused before creating any output" << std::endl;
+        return 1;
+    }
+
+    const QString missingDirectory = root.filePath(QStringLiteral("missing_folder"));
+    ui::MainWindow::SplitOutcome missingFolderOutcome;
+    if (win.splitDocumentToFiles(missingDirectory, QStringLiteral("missing"), rangePlan.parts(), {}, &missingFolderOutcome) ||
+        QFileInfo::exists(missingDirectory)) {
+        std::cerr << "[FAIL] Split accepted a missing output folder or created it" << std::endl;
+        return 1;
+    }
+
+#ifdef Q_OS_LINUX
+    const QString readOnlyDirectory = root.filePath(QStringLiteral("read_only"));
+    if (!QDir().mkpath(readOnlyDirectory) ||
+        !QFile::setPermissions(readOnlyDirectory, QFileDevice::ReadOwner | QFileDevice::ExeOwner |
+                                                   QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                                                   QFileDevice::ReadOther | QFileDevice::ExeOther)) {
+        std::cerr << "[FAIL] Could not create an unwritable split folder fixture" << std::endl;
+        return 1;
+    }
+    QString unwritablePath = readOnlyDirectory;
+    if (QFileInfo(unwritablePath).isWritable()) {
+        unwritablePath = QStringLiteral("/sys");
+    }
+    ui::MainWindow::SplitOutcome unwritableOutcome;
+    const bool unwritableRejected = !QFileInfo(unwritablePath).isWritable() &&
+        !win.splitDocumentToFiles(unwritablePath, QStringLiteral("readonly"), rangePlan.parts(), {}, &unwritableOutcome);
+    QFile::setPermissions(readOnlyDirectory, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                               QFileDevice::ExeOwner);
+    if (!unwritableRejected) {
+        std::cerr << "[FAIL] Split accepted an unwritable output folder" << std::endl;
+        return 1;
+    }
+#endif
+
+#ifdef PDF_WORKER_TEST_HOOKS
+    const QByteArray linkRaceContents("preserve-link-target");
+    const QString linkRaceDirectory = root.filePath(QStringLiteral("link_race"));
+    if (!QDir().mkpath(linkRaceDirectory)) return 1;
+    const QString linkRaceTarget = QDir(linkRaceDirectory).filePath(QStringLiteral("linkrace_part01_p1-2.pdf"));
+    bool linkRaceTargetCreated = false;
+    win.setSplitBeforePublishHookForTesting([&](int partNumber, const QString& targetPath) {
+        if (partNumber == 1) {
+            QFile target(targetPath);
+            linkRaceTargetCreated = target.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
+                                    target.write(linkRaceContents) == linkRaceContents.size();
+        }
+    });
+    ui::MainWindow::SplitOutcome linkRaceOutcome;
+    const bool linkRaceRefused = !win.splitDocumentToFiles(
+        linkRaceDirectory, QStringLiteral("linkrace"), {{0, 1}}, {}, &linkRaceOutcome);
+    win.setSplitBeforePublishHookForTesting({});
+    if (!linkRaceTargetCreated || !linkRaceRefused || linkRaceOutcome.failedPartIndex != 1 ||
+        !QFileInfo(linkRaceTarget).isFile() ||
+        fileSha256(linkRaceTarget) != QCryptographicHash::hash(linkRaceContents, QCryptographicHash::Sha256)) {
+        std::cerr << "[FAIL] Link-path split publisher replaced a file that appeared after preflight" << std::endl;
+        return 1;
+    }
+    QFile::remove(linkRaceTarget);
+
+    const QString fallbackDirectory = root.filePath(QStringLiteral("fallback_success"));
+    if (!QDir().mkpath(fallbackDirectory)) return 1;
+    int fallbackLinkAttempts = 0;
+    win.setSplitHardLinkerForTesting([&](const QString&, const QString&) {
+        ++fallbackLinkAttempts;
+        return std::make_error_code(std::errc::operation_not_permitted);
+    });
+    ui::MainWindow::SplitOutcome fallbackOutcome;
+    const bool fallbackSucceeded = win.splitDocumentToFiles(
+        fallbackDirectory, QStringLiteral("fallback"), {{0, 1}}, {}, &fallbackOutcome);
+    win.setSplitHardLinkerForTesting({});
+    const QString fallbackOutput = QDir(fallbackDirectory).filePath(QStringLiteral("fallback_part01_p1-2.pdf"));
+    bool fallbackPdfValid = false;
+    if (fallbackSucceeded) {
+        pdf::ipc::WorkerClient fallbackVerifier;
+        const auto opened = fallbackVerifier.openDocumentSync(91, fallbackOutput.toStdString());
+        fallbackPdfValid = opened.error == pdf::DocumentError::None && opened.pageCount == 2;
+        fallbackVerifier.closeDocumentSync();
+        fallbackVerifier.stop();
+    }
+    if (!fallbackSucceeded || fallbackLinkAttempts != 1 || !fallbackPdfValid ||
+        !QDir(fallbackDirectory).entryList({QStringLiteral(".pdf_split_*")}, QDir::Dirs | QDir::Hidden |
+                                                 QDir::NoDotAndDotDot).isEmpty()) {
+        std::cerr << "[FAIL] Forced exclusive-copy fallback did not publish a valid split PDF" << std::endl;
+        return 1;
+    }
+
+    const QByteArray fallbackRaceContents("preserve-fallback-target");
+    const QString fallbackRaceDirectory = root.filePath(QStringLiteral("fallback_race"));
+    if (!QDir().mkpath(fallbackRaceDirectory)) return 1;
+    const QString fallbackRaceTarget = QDir(fallbackRaceDirectory).filePath(QStringLiteral("fallbackrace_part01_p1-2.pdf"));
+    bool fallbackRaceTargetCreated = false;
+    fallbackLinkAttempts = 0;
+    win.setSplitHardLinkerForTesting([&](const QString&, const QString&) {
+        ++fallbackLinkAttempts;
+        return std::make_error_code(std::errc::operation_not_supported);
+    });
+    win.setSplitBeforePublishHookForTesting([&](int partNumber, const QString& targetPath) {
+        if (partNumber == 1) {
+            QFile target(targetPath);
+            fallbackRaceTargetCreated = target.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
+                                        target.write(fallbackRaceContents) == fallbackRaceContents.size();
+        }
+    });
+    ui::MainWindow::SplitOutcome fallbackRaceOutcome;
+    const bool fallbackRaceRefused = !win.splitDocumentToFiles(
+        fallbackRaceDirectory, QStringLiteral("fallbackrace"), {{0, 1}}, {}, &fallbackRaceOutcome);
+    win.setSplitBeforePublishHookForTesting({});
+    win.setSplitHardLinkerForTesting({});
+    if (!fallbackRaceTargetCreated || !fallbackRaceRefused || fallbackLinkAttempts != 1 ||
+        fallbackRaceOutcome.failedPartIndex != 1 || !QFileInfo(fallbackRaceTarget).isFile() ||
+        fileSha256(fallbackRaceTarget) != QCryptographicHash::hash(fallbackRaceContents, QCryptographicHash::Sha256)) {
+        std::cerr << "[FAIL] Fallback split publisher replaced a file that appeared after preflight" << std::endl;
+        return 1;
+    }
+    QFile::remove(fallbackRaceTarget);
+
+    const QString rollbackDirectory = root.filePath(QStringLiteral("rollback"));
+    if (!QDir().mkpath(rollbackDirectory)) return 1;
+    const QString rollbackPartOne = QDir(rollbackDirectory).filePath(QStringLiteral("rollback_part01_p1-2.pdf"));
+    const QString rollbackPartTwo = QDir(rollbackDirectory).filePath(QStringLiteral("rollback_part02_p3-3.pdf"));
+    const QString rollbackPartThree = QDir(rollbackDirectory).filePath(QStringLiteral("rollback_part03_p4-5.pdf"));
+    win.setSplitBetweenPartsHookForTesting([&](int completedParts, const QString& nextPath) {
+        if (completedParts == 2) {
+            QDir().mkdir(nextPath);
+        }
+    });
+    ui::MainWindow::SplitOutcome rollbackOutcome;
+    const bool rollbackReportedFailure = !win.splitDocumentToFiles(
+        rollbackDirectory, QStringLiteral("rollback"), rangePlan.parts(), {}, &rollbackOutcome);
+    win.setSplitBetweenPartsHookForTesting({});
+    if (!rollbackReportedFailure || rollbackOutcome.failedPartIndex != 3 ||
+        QFileInfo::exists(rollbackPartOne) || QFileInfo::exists(rollbackPartTwo) ||
+        !QFileInfo(rollbackPartThree).isDir() || rollbackOutcome.partsWritten != 0 ||
+        !QDir(rollbackPartThree).removeRecursively()) {
+        std::cerr << "[FAIL] Split rollback did not remove parts 1 and 2 after part 3 failed" << std::endl;
+        return 1;
+    }
+
+    const QString busyDirectory = root.filePath(QStringLiteral("busy_parts"));
+    if (!QDir().mkpath(busyDirectory)) return 1;
+    bool busyChecked = false;
+    bool tabCloseRefused = false;
+    bool windowCloseRefused = false;
+    win.setSplitBetweenPartsHookForTesting([&](int completedParts, const QString&) {
+        if (completedParts == 1) {
+            busyChecked = win.isWorkerBusy();
+            if (busyChecked) {
+                const int tabCount = win.documentTabs()->count();
+                win.closeTab(0);
+                tabCloseRefused = win.documentTabs()->count() == tabCount && win.currentViewer()->isDocumentOpen();
+                QCloseEvent closeEvent;
+                QCoreApplication::sendEvent(&win, &closeEvent);
+                windowCloseRefused = !closeEvent.isAccepted();
+            }
+        }
+    });
+    ui::MainWindow::SplitOutcome busyOutcome;
+    const bool busySplitOk = win.splitDocumentToFiles(
+        busyDirectory, QStringLiteral("busy"), rangePlan.parts(), {}, &busyOutcome);
+    win.setSplitBetweenPartsHookForTesting({});
+    if (!busySplitOk || !busyChecked || !tabCloseRefused || !windowCloseRefused || win.isWorkerBusy()) {
+        std::cerr << "[FAIL] Split busy guard was released between parts or allowed closing" << std::endl;
+        return 1;
+    }
+
+    // The source refusal is acknowledged on part one; the accepted flag is reused for later parts.
+    ui::MainWindow signedWindow;
+    if (!signedWindow.openFile(signedPdf) || !waitForLoaded(signedWindow.currentViewer()) ||
+        signedWindow.currentViewer()->pageCount() != 1) {
+        std::cerr << "[FAIL] Could not open signed fixture for split consent test" << std::endl;
+        return 1;
+    }
+    const QString signedOutputDirectory = root.filePath(QStringLiteral("signed_parts"));
+    if (!QDir().mkpath(signedOutputDirectory)) return 1;
+    const std::vector<ui::PageSplitPlan::Part> repeatedSinglePage = {{0, 0}, {0, 0}, {0, 0}};
+    int consentCount = 0;
+    bool consentWasBusy = false;
+    bool consentParentEnabled = false;
+    signedWindow.setOrganizeConsentPromptForTesting([&](pdf::OrganizeStatus status) {
+        ++consentCount;
+        consentWasBusy = signedWindow.isWorkerBusy();
+        consentParentEnabled = signedWindow.isEnabled();
+        return status == pdf::OrganizeStatus::SignedNotAcknowledged;
+    });
+    ui::MainWindow::SplitOutcome signedOutcome;
+    if (!signedWindow.splitDocumentToFiles(signedOutputDirectory, QStringLiteral("signed"),
+                                            repeatedSinglePage, {}, &signedOutcome) ||
+        consentCount != 1 || signedOutcome.partsWritten != 3 || !consentWasBusy || !consentParentEnabled ||
+        !signedWindow.isEnabled() || signedWindow.isWorkerBusy()) {
+        std::cerr << "[FAIL] Signed split did not keep one actionable consent prompt inside the full busy scope" << std::endl;
+        return 1;
+    }
+#else
+    std::cout << "  -> skipped (hooks off): rollback, between-part busy probe, and consent counter" << std::endl;
+#endif
+
+    // A 100-page output part from a 1,000-page source records the per-part reopen cost.
+    const QString thousandPagePath = root.filePath(QStringLiteral("thousand_pages.pdf"));
+    if (!writeMarkedPdf(thousandPagePath, 1000)) {
+        std::cerr << "[FAIL] Could not create 1,000-page timing source" << std::endl;
+        return 1;
+    }
+    ui::MainWindow timingWindow;
+    if (!timingWindow.openFile(thousandPagePath) || !waitForLoaded(timingWindow.currentViewer()) ||
+        timingWindow.currentViewer()->pageCount() != 1000) {
+        std::cerr << "[FAIL] Could not open 1,000-page timing source" << std::endl;
+        return 1;
+    }
+    const QString timingDirectory = root.filePath(QStringLiteral("timed_part"));
+    if (!QDir().mkpath(timingDirectory)) return 1;
+    QElapsedTimer partTimer;
+    partTimer.start();
+    ui::MainWindow::SplitOutcome timingOutcome;
+    if (!timingWindow.splitDocumentToFiles(timingDirectory, QStringLiteral("timed"), {{0, 99}}, {}, &timingOutcome)) {
+        std::cerr << "[FAIL] Timed split part failed: " << timingOutcome.errorMessage.toStdString() << std::endl;
+        return 1;
+    }
+    std::cout << "[SPLIT TIMING] One 100-page part from a 1,000-page document: "
+              << partTimer.elapsed() << " ms" << std::endl;
+
+    const QString dirtyDirectory = root.filePath(QStringLiteral("dirty"));
+    if (!QDir().mkpath(dirtyDirectory)) return 1;
+    win.currentViewer()->addSquareAnnotation(0, QRectF(72.0, 680.0, 68.0, 40.0));
+    QCoreApplication::processEvents();
+    if (!win.currentViewer()->editLog().isDirty()) {
+        std::cerr << "[FAIL] Could not make the split source dirty for refusal test" << std::endl;
+        return 1;
+    }
+    ui::MainWindow::SplitOutcome dirtyOutcome;
+    if (win.splitDocumentToFiles(dirtyDirectory, QStringLiteral("dirty"), rangePlan.parts(), {}, &dirtyOutcome) ||
+        !dirtyOutcome.errorMessage.contains(QStringLiteral("before splitting this document")) ||
+        QFileInfo::exists(QDir(dirtyDirectory).filePath(QStringLiteral("dirty_part01_p1-2.pdf")))) {
+        std::cerr << "[FAIL] Split did not refuse a dirty edit log during preflight before creating output" << std::endl;
+        return 1;
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -325,6 +800,9 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
 
     if (testPlanModel() != 0) {
+        return 1;
+    }
+    if (testSplitPlan() != 0) {
         return 1;
     }
 
@@ -344,6 +822,9 @@ int main(int argc, char** argv) {
 
     if (testSecondaryProbe(resolveFixture(QStringLiteral("page_org_merge_a.pdf")),
                            resolveFixture(QStringLiteral("page_org_merge_enc.pdf"))) != 0) {
+        return 1;
+    }
+    if (testSplitFlow(signedPdf) != 0) {
         return 1;
     }
 

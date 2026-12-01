@@ -39,14 +39,24 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QCryptographicHash>
+#include <QDesktopServices>
+#include <QUrl>
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <system_error>
 #include <unordered_set>
 #include "OrganizePagesDialog.h"
+#include "SplitPagesDialog.h"
 #include "RedactionFileSafety.h"
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <share.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -64,6 +74,21 @@ bool sameDestinationFile(const QString& first, const QString& second) {
     return a.absoluteFilePath() == b.absoluteFilePath();
 }
 
+using SplitLinker = std::function<std::error_code(const QString&, const QString&)>;
+
+std::error_code createHardLinkWithoutReplace(const QString& source, const QString& destination) {
+#ifdef _WIN32
+    const std::filesystem::path sourcePath(source.toStdWString());
+    const std::filesystem::path destinationPath(destination.toStdWString());
+#else
+    const std::filesystem::path sourcePath(QFile::encodeName(source).constData());
+    const std::filesystem::path destinationPath(QFile::encodeName(destination).constData());
+#endif
+    std::error_code ec;
+    std::filesystem::create_hard_link(sourcePath, destinationPath, ec);
+    return ec;
+}
+
 void closeFileDescriptor(int fd) noexcept {
     if (fd < 0) {
         return;
@@ -72,6 +97,14 @@ void closeFileDescriptor(int fd) noexcept {
     ::_close(fd);
 #else
     ::close(fd);
+#endif
+}
+
+int closeFileDescriptorChecked(int fd) noexcept {
+#ifdef _WIN32
+    return ::_close(fd);
+#else
+    return ::close(fd);
 #endif
 }
 
@@ -96,6 +129,165 @@ public:
 private:
     int m_fd{-1};
 };
+
+bool isUnsupportedHardLinkError(const std::error_code& error) {
+#ifdef _WIN32
+    return error == std::errc::operation_not_permitted ||
+           error == std::errc::operation_not_supported ||
+           error == std::errc::function_not_supported;
+#else
+    return error.value() == EPERM || error.value() == ENOSYS ||
+           error.value() == ENOTSUP || error.value() == EOPNOTSUPP;
+#endif
+}
+
+int openStagedFileForCopy(const QString& path) {
+#ifdef _WIN32
+    const std::wstring nativePath = path.toStdWString();
+    return ::_wopen(nativePath.c_str(), _O_RDONLY | _O_BINARY);
+#else
+    const QByteArray nativePath = QFile::encodeName(path);
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    return ::open(nativePath.constData(), flags);
+#endif
+}
+
+int createExclusiveOutputFile(const QString& path) {
+#ifdef _WIN32
+    const std::wstring nativePath = path.toStdWString();
+    int fd = -1;
+    const errno_t result = ::_wsopen_s(&fd, nativePath.c_str(),
+                                       _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                                       _SH_DENYRW, _S_IREAD | _S_IWRITE);
+    if (result != 0) {
+        errno = static_cast<int>(result);
+        return -1;
+    }
+    return fd;
+#else
+    const QByteArray nativePath = QFile::encodeName(path);
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+    return ::open(nativePath.constData(), flags, S_IRUSR | S_IWUSR);
+#endif
+}
+
+int readCopyChunk(int fd, char* buffer, size_t capacity) {
+#ifdef _WIN32
+    return ::_read(fd, buffer, static_cast<unsigned int>(capacity));
+#else
+    return static_cast<int>(::read(fd, buffer, capacity));
+#endif
+}
+
+int writeCopyChunk(int fd, const char* buffer, size_t length) {
+#ifdef _WIN32
+    return ::_write(fd, buffer, static_cast<unsigned int>(length));
+#else
+    return static_cast<int>(::write(fd, buffer, length));
+#endif
+}
+
+int syncCopiedFile(int fd) {
+#ifdef _WIN32
+    return ::_commit(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
+
+bool copyStagedFileToExclusiveOutput(const QString& source,
+                                     const QString& destination,
+                                     QString* error) {
+    const int sourceFd = openStagedFileForCopy(source);
+    if (sourceFd < 0) {
+        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    ScopedFileDescriptor input(sourceFd);
+
+    const int destinationFd = createExclusiveOutputFile(destination);
+    if (destinationFd < 0) {
+        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    ScopedFileDescriptor output(destinationFd);
+    bool destinationCreated = true;
+    auto fail = [&](const QString& reason) {
+        output.reset();
+        input.reset();
+        if (destinationCreated) {
+            QFile::remove(destination);
+            destinationCreated = false;
+        }
+        if (error) *error = reason;
+        return false;
+    };
+
+    std::array<char, 64 * 1024> buffer{};
+    for (;;) {
+        const int bytesRead = readCopyChunk(input.get(), buffer.data(), buffer.size());
+        if (bytesRead < 0) {
+            if (errno == EINTR) continue;
+            return fail(QString::fromLocal8Bit(std::strerror(errno)));
+        }
+        if (bytesRead == 0) break;
+
+        int offset = 0;
+        while (offset < bytesRead) {
+            const int bytesWritten = writeCopyChunk(output.get(), buffer.data() + offset,
+                                                    static_cast<size_t>(bytesRead - offset));
+            if (bytesWritten < 0) {
+                if (errno == EINTR) continue;
+                return fail(QString::fromLocal8Bit(std::strerror(errno)));
+            }
+            if (bytesWritten == 0) {
+                return fail(QObject::tr("The output copy made no write progress."));
+            }
+            offset += bytesWritten;
+        }
+    }
+
+    if (syncCopiedFile(output.get()) != 0) {
+        return fail(QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    const int outputToClose = output.release();
+    if (closeFileDescriptorChecked(outputToClose) != 0) {
+        return fail(QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    destinationCreated = false;
+    return true;
+}
+
+bool publishStagedFileWithoutReplace(const QString& source,
+                                     const QString& destination,
+                                     const SplitLinker& linker,
+                                     QString* error) {
+    const std::error_code linkError = linker ? linker(source, destination)
+                                             : createHardLinkWithoutReplace(source, destination);
+    if (!linkError) {
+        return true;
+    }
+    if (!isUnsupportedHardLinkError(linkError)) {
+        if (error) *error = QString::fromStdString(linkError.message());
+        return false;
+    }
+    return copyStagedFileToExclusiveOutput(source, destination, error);
+}
 
 class ScopedFileDescriptorList {
 public:
@@ -224,6 +416,48 @@ static QStandardItem* findBestOutlineItem(QStandardItem* parent, int currentPage
 
 } // namespace
 
+class MainWindow::WorkerBusyGuard {
+public:
+    explicit WorkerBusyGuard(MainWindow* window)
+        : m_window(window), m_restoreEnabled(window->isEnabled()) {
+        ++m_window->m_workerBusyDepth;
+        m_window->setEnabled(false);
+        m_window->updateOrganizePagesAction();
+    }
+
+    ~WorkerBusyGuard() {
+        if (m_window->m_workerBusyDepth > 0) {
+            --m_window->m_workerBusyDepth;
+        }
+        if (m_window->m_workerBusyDepth == 0) {
+            m_window->setEnabled(m_restoreEnabled);
+        }
+        m_window->updateOrganizePagesAction();
+    }
+
+    WorkerBusyGuard(const WorkerBusyGuard&) = delete;
+    WorkerBusyGuard& operator=(const WorkerBusyGuard&) = delete;
+
+private:
+    MainWindow* m_window;
+    bool m_restoreEnabled;
+};
+
+class MainWindow::SplitPartPermissionGuard {
+public:
+    explicit SplitPartPermissionGuard(MainWindow* window)
+        : m_window(window), m_previous(window->m_splitPartInProgress) {
+        m_window->m_splitPartInProgress = true;
+    }
+    ~SplitPartPermissionGuard() { m_window->m_splitPartInProgress = m_previous; }
+    SplitPartPermissionGuard(const SplitPartPermissionGuard&) = delete;
+    SplitPartPermissionGuard& operator=(const SplitPartPermissionGuard&) = delete;
+
+private:
+    MainWindow* m_window;
+    bool m_previous;
+};
+
 QString MainWindow::readingPositionKey(const QString& filePath) {
     if (filePath.isEmpty()) {
         return QString();
@@ -314,7 +548,7 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (m_workerBusy) {
+    if (isWorkerBusy()) {
         // A worker operation (redaction or page organization) is in flight and holds this window's viewer.
         event->ignore();
         return;
@@ -592,6 +826,8 @@ void MainWindow::setupActions() {
 
     m_organizePagesAction = fileMenu->addAction(tr("&Organize Pages..."), this, &MainWindow::organizePages);
     m_organizePagesAction->setEnabled(false);
+    m_splitPdfAction = fileMenu->addAction(tr("&Split PDF…"), this, &MainWindow::splitPdf);
+    m_splitPdfAction->setEnabled(false);
 
     fileMenu->addSeparator();
     QAction* closeAction = fileMenu->addAction(tr("&Close Tab"), this, &MainWindow::closeCurrentTab);
@@ -1082,7 +1318,7 @@ void MainWindow::closeCurrentTab() {
 }
 
 void MainWindow::closeTab(int index) {
-    if (m_workerBusy) {
+    if (isWorkerBusy()) {
         return;
     }
     if (!m_docTabs || index < 0 || index >= m_docTabs->count()) {
@@ -1871,11 +2107,7 @@ void MainWindow::applyAndSaveRedactions() {
 
     pdf::ipc::RedactDocumentResponse response;
     {
-        struct BusyGuard {
-            MainWindow* w;
-            explicit BusyGuard(MainWindow* win) : w(win) { w->m_workerBusy = true; w->setEnabled(false); }
-            ~BusyGuard() { w->setEnabled(true); w->m_workerBusy = false; }
-        } busy(this);
+        WorkerBusyGuard busy(this);
         statusBar()->showMessage(tr("Applying burn-in redaction in sandboxed worker…"));
         QApplication::setOverrideCursor(Qt::WaitCursor);
         response = viewer->renderWorker().redactDocumentSync(documentId, ipcRedactions, 150.0, 1);
@@ -2095,13 +2327,15 @@ void MainWindow::onEditLogDirtyChanged(bool dirty) {
 }
 
 void MainWindow::updateOrganizePagesAction() {
-    if (!m_organizePagesAction) {
-        return;
-    }
     auto* v = currentViewer();
     const bool enabled = v && v->isDocumentOpen() &&
-                         !v->isSaveInProgress() && !v->isEditInProgress() && !m_workerBusy;
-    m_organizePagesAction->setEnabled(enabled);
+                         !v->isSaveInProgress() && !v->isEditInProgress() && !isWorkerBusy();
+    if (m_organizePagesAction) {
+        m_organizePagesAction->setEnabled(enabled);
+    }
+    if (m_splitPdfAction) {
+        m_splitPdfAction->setEnabled(enabled);
+    }
 }
 
 bool MainWindow::validateOrganizedOutput(const QString& filePath,
@@ -2158,7 +2392,8 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
 
     auto* viewer = currentViewer();
     if (!viewer || !viewer->isDocumentOpen() || outputPath.isEmpty() ||
-        viewer->isSaveInProgress() || viewer->isEditInProgress() || m_workerBusy) {
+        viewer->isSaveInProgress() || viewer->isEditInProgress() ||
+        (isWorkerBusy() && !m_splitPartInProgress)) {
         localOutcome.errorMessage = tr("No document is ready for page organization.");
         return finish(false);
     }
@@ -2235,19 +2470,7 @@ bool MainWindow::organizeDocumentToFile(const QString& outputPath,
     ScopedFileDescriptor outputDescriptor(dupFd);
 
     const int64_t documentId = viewer->currentDocumentId();
-    struct BusyGuard {
-        MainWindow* w;
-        explicit BusyGuard(MainWindow* win) : w(win) {
-            w->m_workerBusy = true;
-            w->setEnabled(false);
-            w->updateOrganizePagesAction();
-        }
-        ~BusyGuard() {
-            w->setEnabled(true);
-            w->m_workerBusy = false;
-            w->updateOrganizePagesAction();
-        }
-    } busy(this);
+    WorkerBusyGuard busy(this);
 
     ScopedFileDescriptorList secondaryDescriptors;
     uint64_t totalSecondaryBytes = 0;
@@ -2398,11 +2621,29 @@ bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
                                         const std::vector<pdf::PageSpec>& specs,
                                         const std::vector<QString>& secondaryPaths,
                                         OrganizeOutcome* outcome) {
-    pdf::OrganizeOptions opts;
+    return runOrganizeWithConsentInternal(outputPath, specs, secondaryPaths, {}, outcome, nullptr);
+}
+
+bool MainWindow::runOrganizeWithConsentInternal(const QString& outputPath,
+                                                const std::vector<pdf::PageSpec>& specs,
+                                                const std::vector<QString>& secondaryPaths,
+                                                const pdf::OrganizeOptions& initialOptions,
+                                                OrganizeOutcome* outcome,
+                                                pdf::OrganizeOptions* acceptedOptions) {
+    pdf::OrganizeOptions opts = initialOptions;
     OrganizeOutcome localOutcome;
     bool ok = organizeDocumentToFile(outputPath, specs, secondaryPaths, opts, &localOutcome);
 
     auto askConsent = [this](pdf::OrganizeStatus status) -> bool {
+        struct ConsentPromptEnableGuard {
+            explicit ConsentPromptEnableGuard(MainWindow* window)
+                : target(window), wasEnabled(window->isEnabled()) {
+                target->setEnabled(true);
+            }
+            ~ConsentPromptEnableGuard() { target->setEnabled(wasEnabled); }
+            MainWindow* target;
+            bool wasEnabled;
+        } enablePrompt(this);
 #ifdef PDF_WORKER_TEST_HOOKS
         if (m_organizeConsentPromptForTesting) {
             return m_organizeConsentPromptForTesting(status);
@@ -2450,13 +2691,212 @@ bool MainWindow::runOrganizeWithConsent(const QString& outputPath,
     if (outcome) {
         *outcome = localOutcome;
     }
+    if (acceptedOptions) {
+        *acceptedOptions = opts;
+    }
     return ok;
+}
+
+bool MainWindow::splitDocumentToFiles(const QString& outputDirectory,
+                                     const QString& baseName,
+                                     const std::vector<PageSplitPlan::Part>& parts,
+                                     const pdf::OrganizeOptions& options,
+                                     SplitOutcome* outcome) {
+    SplitOutcome localOutcome;
+    auto finish = [&](bool ok) -> bool {
+        localOutcome.success = ok;
+        if (ok) {
+            localOutcome.status = pdf::OrganizeStatus::Ok;
+        }
+        if (outcome) {
+            *outcome = localOutcome;
+        }
+        return ok;
+    };
+
+    auto* viewer = currentViewer();
+    if (!viewer || !viewer->isDocumentOpen() || viewer->pageCount() <= 0 ||
+        viewer->isSaveInProgress() || viewer->isEditInProgress() || isWorkerBusy()) {
+        localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+        localOutcome.errorMessage = tr("No document is ready to split.");
+        return finish(false);
+    }
+    if (viewer->editLog().isDirty()) {
+        localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+        localOutcome.errorMessage = tr("Save or discard unsaved edits before splitting this document.");
+        return finish(false);
+    }
+    if (parts.empty() || parts.size() > PageSplitPlan::kMaxParts) {
+        localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+        localOutcome.errorMessage = tr("A split must contain between 1 and 500 parts.");
+        return finish(false);
+    }
+
+    const QFileInfo directoryInfo(outputDirectory.trimmed());
+    if (outputDirectory.trimmed().isEmpty() || !directoryInfo.exists() ||
+        !directoryInfo.isDir() || !directoryInfo.isWritable()) {
+        localOutcome.status = pdf::OrganizeStatus::SaveFailed;
+        localOutcome.errorMessage = tr("Choose an existing writable output folder.");
+        return finish(false);
+    }
+    const QString absoluteDirectory = directoryInfo.absoluteFilePath();
+    const QByteArray baseBytes = baseName.toUtf8();
+    std::vector<QString> targetPaths;
+    targetPaths.reserve(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& part = parts[i];
+        if (part.firstPage < 0 || part.lastPage < part.firstPage || part.lastPage >= viewer->pageCount()) {
+            localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+            localOutcome.errorMessage = tr("Part %1 contains a page outside the source document.").arg(i + 1);
+            return finish(false);
+        }
+        const std::string name = PageSplitPlan::fileName(
+            std::string(baseBytes.constData(), static_cast<size_t>(baseBytes.size())),
+            parts.size(), i + 1, part);
+        if (name.empty()) {
+            localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+            localOutcome.errorMessage = tr("The split plan contains an invalid output name.");
+            return finish(false);
+        }
+        const QString fileName = QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+        targetPaths.push_back(QDir(absoluteDirectory).filePath(fileName));
+    }
+
+    // Check the whole target set before starting any worker request or creating any file.
+    for (const QString& targetPath : targetPaths) {
+        const QFileInfo targetInfo(targetPath);
+        if (targetInfo.exists() || targetInfo.isSymLink()) {
+            localOutcome.conflictingPaths.push_back(targetPath);
+        }
+    }
+    if (!localOutcome.conflictingPaths.isEmpty()) {
+        localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+        localOutcome.errorMessage = tr("These output files already exist; nothing was created:\n%1")
+                                        .arg(localOutcome.conflictingPaths.join(QLatin1Char('\n')));
+        return finish(false);
+    }
+
+    WorkerBusyGuard busy(this);
+    QTemporaryDir stagingDirectory(QDir(absoluteDirectory).filePath(QStringLiteral(".pdf_split_XXXXXX")));
+    if (!stagingDirectory.isValid()) {
+        localOutcome.status = pdf::OrganizeStatus::SaveFailed;
+        localOutcome.errorMessage = tr("Could not create a private staging folder in the output directory.");
+        return finish(false);
+    }
+    stagingDirectory.setAutoRemove(true);
+
+    pdf::OrganizeOptions acceptedOptions = options;
+    std::vector<QString> createdPaths;
+    createdPaths.reserve(parts.size());
+    auto rollback = [&]() {
+        QStringList cleanupFailures;
+        for (auto it = createdPaths.rbegin(); it != createdPaths.rend(); ++it) {
+            if (!QFile::remove(*it) && QFileInfo::exists(*it)) {
+                cleanupFailures.push_back(*it);
+            }
+        }
+        localOutcome.outputPaths.clear();
+        localOutcome.partsWritten = 0;
+        localOutcome.totalPages = 0;
+        localOutcome.danglingOutlineCount = 0;
+        localOutcome.danglingLinkCount = 0;
+        localOutcome.catalogEntriesDropped = false;
+        if (!cleanupFailures.isEmpty()) {
+            localOutcome.errorMessage += tr("\nRollback could not remove:\n%1")
+                                             .arg(cleanupFailures.join(QLatin1Char('\n')));
+        }
+    };
+
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const QString& targetPath = targetPaths[i];
+        if (QFileInfo::exists(targetPath) || QFileInfo(targetPath).isSymLink()) {
+            localOutcome.failedPartIndex = static_cast<int>(i + 1);
+            localOutcome.status = pdf::OrganizeStatus::InvalidSpec;
+            localOutcome.errorMessage = tr("Part %1 target already exists; refusing to overwrite: %2")
+                                            .arg(i + 1).arg(targetPath);
+            rollback();
+            return finish(false);
+        }
+
+        const auto& part = parts[i];
+        std::vector<pdf::PageSpec> specs;
+        specs.reserve(static_cast<size_t>(part.pageCount()));
+        for (int page = part.firstPage; page <= part.lastPage; ++page) {
+            specs.push_back(pdf::PageSpec{page, 0, 0});
+        }
+        const QString stagingPath = QDir(stagingDirectory.path())
+                                        .filePath(QStringLiteral("part_%1.pdf").arg(i + 1, 3, 10, QLatin1Char('0')));
+        OrganizeOutcome partOutcome;
+        bool partOk = false;
+        {
+            SplitPartPermissionGuard allowNestedPart(this);
+            if (i == 0) {
+                partOk = runOrganizeWithConsentInternal(stagingPath, specs, {}, options,
+                                                        &partOutcome, &acceptedOptions);
+            } else {
+                partOk = organizeDocumentToFile(stagingPath, specs, acceptedOptions, &partOutcome);
+            }
+        }
+        if (!partOk) {
+            localOutcome.failedPartIndex = static_cast<int>(i + 1);
+            localOutcome.status = partOutcome.status;
+            const QString reason = partOutcome.errorMessage.isEmpty()
+                ? tr("The organize operation failed.")
+                : partOutcome.errorMessage;
+            localOutcome.errorMessage = tr("Part %1 (pages %2–%3) failed: %4")
+                                            .arg(i + 1).arg(part.firstPage + 1)
+                                            .arg(part.lastPage + 1).arg(reason);
+            rollback();
+            return finish(false);
+        }
+
+        QString publishError;
+        SplitLinker injectedLinker;
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (m_splitBeforePublishHookForTesting) {
+            m_splitBeforePublishHookForTesting(static_cast<int>(i + 1), targetPath);
+        }
+        injectedLinker = m_splitHardLinkerForTesting;
+#endif
+        if (!publishStagedFileWithoutReplace(stagingPath, targetPath, injectedLinker, &publishError)) {
+            localOutcome.failedPartIndex = static_cast<int>(i + 1);
+            localOutcome.status = pdf::OrganizeStatus::SaveFailed;
+            localOutcome.errorMessage = tr("Part %1 was written, but its output could not be published without replacing an existing path: %2\n%3")
+                                            .arg(i + 1).arg(targetPath, publishError);
+            rollback();
+            return finish(false);
+        }
+
+        createdPaths.push_back(targetPath);
+        localOutcome.outputPaths.push_back(targetPath);
+        if (!QFile::remove(stagingPath)) {
+            localOutcome.failedPartIndex = static_cast<int>(i + 1);
+            localOutcome.status = pdf::OrganizeStatus::SaveFailed;
+            localOutcome.errorMessage = tr("Part %1 was published, but its staging copy could not be removed: %2")
+                                            .arg(i + 1).arg(stagingPath);
+            rollback();
+            return finish(false);
+        }
+        ++localOutcome.partsWritten;
+        localOutcome.totalPages += part.pageCount();
+        localOutcome.danglingOutlineCount += partOutcome.danglingOutlineCount;
+        localOutcome.danglingLinkCount += partOutcome.danglingLinkCount;
+        localOutcome.catalogEntriesDropped = localOutcome.catalogEntriesDropped || partOutcome.catalogEntriesDropped;
+
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (i + 1 < parts.size() && m_splitBetweenPartsHookForTesting) {
+            m_splitBetweenPartsHookForTesting(static_cast<int>(i + 1), targetPaths[i + 1]);
+        }
+#endif
+    }
+
+    return finish(true);
 }
 
 void MainWindow::organizePages() {
     auto* viewer = currentViewer();
     if (!viewer || !viewer->isDocumentOpen() ||
-        viewer->isSaveInProgress() || viewer->isEditInProgress() || m_workerBusy) {
+        viewer->isSaveInProgress() || viewer->isEditInProgress() || isWorkerBusy()) {
         return;
     }
 
@@ -2545,6 +2985,58 @@ void MainWindow::organizePages() {
     box.exec();
     if (box.clickedButton() == openNewTabBtn) {
         openFile(savePath, true);
+    }
+}
+
+void MainWindow::splitPdf() {
+    auto* viewer = currentViewer();
+    if (!viewer || !viewer->isDocumentOpen() || viewer->isSaveInProgress() ||
+        viewer->isEditInProgress() || isWorkerBusy()) {
+        return;
+    }
+    if (viewer->editLog().isDirty()) {
+        QMessageBox::warning(this, tr("Save Edits Before Splitting"),
+                             tr("Save or discard unsaved edits before splitting this document."));
+        return;
+    }
+
+    SplitPagesDialog dialog(viewer->pageCount(), viewer->currentFilePath(), this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    SplitOutcome outcome;
+    if (!splitDocumentToFiles(dialog.outputDirectory(), dialog.baseName(),
+                              dialog.plan().parts(), {}, &outcome)) {
+        if (outcome.outputPaths.isEmpty() &&
+            (outcome.status == pdf::OrganizeStatus::SignedNotAcknowledged ||
+             outcome.status == pdf::OrganizeStatus::EncryptedNotAcknowledged)) {
+            return;
+        }
+        QMessageBox::critical(this, tr("Split PDF Failed"), outcome.errorMessage);
+        return;
+    }
+
+    QString summary = tr("<p><b>Split completed successfully.</b></p>"
+                         "<ul>"
+                         "<li><b>Parts written:</b> %1</li>"
+                         "<li><b>Total pages:</b> %2</li>"
+                         "<li><b>Dangling bookmarks:</b> %3</li>"
+                         "<li><b>Dangling links:</b> %4</li>"
+                         "</ul>")
+                          .arg(outcome.partsWritten)
+                          .arg(outcome.totalPages)
+                          .arg(outcome.danglingOutlineCount)
+                          .arg(outcome.danglingLinkCount);
+    if (outcome.catalogEntriesDropped) {
+        summary += tr("<p><b>Warning:</b> Encryption was removed; bookmarks, page labels, and forms were not carried over to the split outputs.</p>");
+    }
+
+    QMessageBox box(QMessageBox::Information, tr("Split PDF Complete"), summary, QMessageBox::Ok, this);
+    QPushButton* openFolderButton = box.addButton(tr("Open Folder"), QMessageBox::ActionRole);
+    box.exec();
+    if (box.clickedButton() == openFolderButton) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dialog.outputDirectory()));
     }
 }
 
