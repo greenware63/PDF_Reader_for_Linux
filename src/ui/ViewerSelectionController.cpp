@@ -8,34 +8,19 @@
 
 namespace ui {
 
-static void rotateRectPointsForDisplay(const pdf::PageCharBox& r, double pageW, double pageH, int rotation,
-                                       double& outPx, double& outPy, double& outPw, double& outPh) {
-    const int normRot = ((rotation % 360) + 360) % 360;
-    outPx = r.left;
-    outPy = r.top;
-    outPw = r.width();
-    outPh = r.height();
-
-    switch (normRot) {
-        case 90:
-            outPx = pageH - r.bottom;
-            outPy = r.left;
-            outPw = r.height();
-            outPh = r.width();
-            break;
-        case 180:
-            outPx = pageW - r.right;
-            outPy = pageH - r.bottom;
-            break;
-        case 270:
-            outPx = r.top;
-            outPy = pageW - r.right;
-            outPw = r.height();
-            outPh = r.width();
-            break;
-        default:
-            break;
+static bool rotateRectPointsForDisplay(const pdf::PageCharBox& r, const pdf::PageGeometry& geometry,
+                                       int rotation, double& outPx, double& outPy,
+                                       double& outPw, double& outPh) {
+    pdf::PageRect display;
+    if (!pdf::rotateDisplayRectForView(geometry, {r.left, r.bottom, r.right, r.top},
+                                       rotation, display)) {
+        return false;
     }
+    outPx = display.left;
+    outPy = display.top;
+    outPw = display.right - display.left;
+    outPh = display.bottom - display.top;
+    return true;
 }
 
 std::shared_ptr<const pdf::PageText> ViewerSelectionController::getPageText(int pageIndex) const {
@@ -248,7 +233,7 @@ void ViewerSelectionController::drawSelection(QPainter& painter, int pageIndex, 
 
     for (const auto& r : rects) {
         double px = 0.0, py = 0.0, pw = 0.0, ph = 0.0;
-        rotateRectPointsForDisplay(r, pl.widthPoints, pl.heightPoints, rotation, px, py, pw, ph);
+        if (!rotateRectPointsForDisplay(r, pl.geometry, rotation, px, py, pw, ph)) continue;
         QRectF selRect(
             static_cast<qreal>(static_cast<double>(pl.leftPixel - scrollDocX) + px * effScale),
             static_cast<qreal>(static_cast<double>(pl.topPixel - scrollDocY) + py * effScale),

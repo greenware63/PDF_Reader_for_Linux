@@ -5284,12 +5284,13 @@ void runGroup4AnnotationAndRedaction(const QString& samplePdf, const QString& tw
                 const auto& p0 = strokes[0][0];
                 const auto& p1 = strokes[0][1];
 
-                // Coordinate math: Y must be inverted: pl0.heightPoints - dispY0
-                const double expectedY0 = pl0.heightPoints - dispY0;
-                coordMathOk = (std::abs(p0.x - dispX0) < 1e-4) &&
-                              (std::abs(p0.y - expectedY0) < 1e-4) &&
-                              (std::abs(p1.x - (dispX0 + 1.0)) < 1e-4) &&
-                              (std::abs(p1.y - expectedY0) < 1e-4);
+                pdf::PagePoint expected0, expected1;
+                coordMathOk = pdf::displayToUser(pl0.geometry, {dispX0, dispY0}, expected0) &&
+                              pdf::displayToUser(pl0.geometry, {dispX0 + 1.0, dispY0}, expected1) &&
+                              (std::abs(p0.x - expected0.x) < 1e-4) &&
+                              (std::abs(p0.y - expected0.y) < 1e-4) &&
+                              (std::abs(p1.x - expected1.x) < 1e-4) &&
+                              (std::abs(p1.y - expected1.y) < 1e-4);
 
                 // Boundary filter check: distance squared between p0 and p1 is exactly 1.0
                 const double distSq = (p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y);
@@ -5342,10 +5343,12 @@ void runGroup4AnnotationAndRedaction(const QString& samplePdf, const QString& tw
             if (singleClickOk) {
                 const auto& p0 = strokes[0][0];
                 const auto& p1 = strokes[0][1];
-                const double expectedY = pl0.heightPoints - dispY;
-
-                const bool p0Ok = (std::abs(p0.x - dispX) < 1e-4) && (std::abs(p0.y - expectedY) < 1e-4);
-                const bool p1Ok = (std::abs(p1.x - (p0.x + 0.1)) < 1e-4) && (std::abs(p1.y - p0.y) < 1e-4);
+                pdf::PagePoint expected;
+                const bool p0Ok = pdf::displayToUser(pl0.geometry, {dispX, dispY}, expected) &&
+                                  (std::abs(p0.x - expected.x) < 1e-4) &&
+                                  (std::abs(p0.y - expected.y) < 1e-4);
+                const bool p1Ok = (std::abs(p1.x - (p0.x + 0.1)) < 1e-4) &&
+                                  (std::abs(p1.y - p0.y) < 1e-4);
                 syntheticPointOk = p0Ok && p1Ok;
             }
         }

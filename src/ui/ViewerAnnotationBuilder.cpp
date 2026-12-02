@@ -244,7 +244,7 @@ ViewerAnnotationBuilder::BuiltAnnotation ViewerAnnotationBuilder::buildStamp(
 
 ViewerAnnotationBuilder::BuiltAnnotation ViewerAnnotationBuilder::buildFileAttachment(
     int pageIndex, double userX, double userY, const QString& fileName,
-    const QByteArray& data, uint32_t colorArgb, const QSizeF& pageSizePoints) {
+    const QByteArray& data, uint32_t colorArgb, const pdf::PageGeometry& geometry) {
     if (!pdf::isValidAttachmentFileName(fileName)) {
         return {{}, BuildError::AttachmentBadFileName, {}};
     }
@@ -257,7 +257,7 @@ ViewerAnnotationBuilder::BuiltAnnotation ViewerAnnotationBuilder::buildFileAttac
     }
 
     const QSizeF iconSize(24.0, 24.0);
-    const QRectF rect = placeOnPage(QPointF(userX, userY), iconSize, pageSizePoints);
+    const QRectF rect = placeOnPage(QPointF(userX, userY), iconSize, geometry);
     if (rect.isEmpty() || rect.width() < 0.5 || rect.height() < 0.5) {
         return {{}, BuildError::Invalid, {}};
     }
@@ -393,6 +393,19 @@ QRectF ViewerAnnotationBuilder::placeOnPage(const QPointF& anchor, const QSizeF&
     const double left = std::clamp(anchor.x(), marginX, pageSizePoints.width() - marginX - w);
     const double upper = std::clamp(anchor.y(), marginY + h, pageSizePoints.height() - marginY);
     return QRectF(left, upper - h, w, h);
+}
+
+QRectF ViewerAnnotationBuilder::placeOnPage(const QPointF& anchor, const QSizeF& size,
+                                             const pdf::PageGeometry& geometry) {
+    if (!geometry.isValid()) {
+        return {};
+    }
+    const QRectF local = placeOnPage(
+        QPointF(anchor.x() - geometry.left, anchor.y() - geometry.bottom),
+        size, QSizeF(geometry.widthPoints(), geometry.heightPoints()));
+    return local.isEmpty()
+        ? QRectF()
+        : local.translated(geometry.left, geometry.bottom);
 }
 
 QString ViewerAnnotationBuilder::annotationTooltipHtml(const QString& author, const QString& contents) {

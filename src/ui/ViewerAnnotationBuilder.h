@@ -2,6 +2,7 @@
 
 #include "engine/AnnotationTypes.h"
 #include "engine/PageText.h"
+#include "engine/PageGeometry.h"
 
 #include <QByteArray>
 #include <QPointF>
@@ -65,7 +66,7 @@ public:
 
     static BuiltAnnotation buildFileAttachment(int pageIndex, double userX, double userY,
                                                const QString& fileName, const QByteArray& data,
-                                               uint32_t colorArgb, const QSizeF& pageSizePoints);
+                                               uint32_t colorArgb, const pdf::PageGeometry& geometry);
 
     static BuiltAnnotation buildMarkup(const pdf::PageText& pageText, int pageIndex,
                                        int startChar, int endChar,
@@ -78,6 +79,8 @@ public:
     static TextBoxFit fitTextBoxOutline(pdf::AnnotationItem& item, QString* undrawable = nullptr);
 
     static QRectF placeOnPage(const QPointF& anchor, const QSizeF& size, const QSizeF& pageSizePoints);
+    static QRectF placeOnPage(const QPointF& anchor, const QSizeF& size,
+                              const pdf::PageGeometry& geometry);
 
     static QString annotationTooltipHtml(const QString& author, const QString& contents);
 };

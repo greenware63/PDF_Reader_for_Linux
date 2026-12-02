@@ -66,6 +66,15 @@ To prevent memory exhaustion and denial-of-service from malformed or hostile PDF
 
 ## Annotations
 
+### Page Geometry
+
+- Pages with non-zero MediaBox or visible-box origins are supported for annotation placement,
+  form interaction, text selection, and search highlighting. Annotation and edit-log coordinates
+  remain in PDF user space, so later changes to the visible box do not rewrite stored positions.
+- Cropping or rotating pages on disk is still not supported by the viewer.
+- Newly added file attachments currently have no generated appearance stream and may not be visible
+  on the page, although their attachment data and annotation geometry are saved.
+
 | Capability | Status |
 |---|---|
 | Sticky notes, text markup, rectangles, circles, freehand ink: add, undo/redo, save | **Supported** |

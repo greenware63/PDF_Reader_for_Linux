@@ -2218,7 +2218,11 @@ namespace {
 // when the page is too small for that.
 QPointF defaultAnnotationAnchor(const ui::PdfViewerWidget& viewer, int page) {
     const auto& pl = viewer.layout().getPageLayout(page);
-    return QPointF(72.0, pl.heightPoints - 72.0);
+    pdf::PagePoint user;
+    if (!pdf::displayToUser(pl.geometry, {72.0, 72.0}, user)) {
+        return QPointF();
+    }
+    return QPointF(user.x, user.y);
 }
 } // namespace
 

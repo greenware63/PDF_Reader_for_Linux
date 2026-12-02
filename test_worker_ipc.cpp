@@ -4314,11 +4314,11 @@ int main(int argc, char* argv[]) {
     std::cout << "  -> Skipped (requires ENABLE_TEST_HOOKS=ON)" << std::endl;
 #endif
 
-    // --- TEST 44: Page Organization over IPC (protocol v15) ---
+    // --- TEST 44: Page Organization over IPC (protocol v18) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 17) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 17" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 18) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 18" << std::endl;
             return 1;
         }
 
@@ -4355,11 +4355,15 @@ int main(int argc, char* argv[]) {
         {
             pdf::ipc::WorkerClient client;
             auto openRes = client.openDocumentSync(440, richPdf.toStdString());
-            if (openRes.error != pdf::DocumentError::None || openRes.pageCount < 3 || openRes.pageSizes.size() < 3) {
+            if (openRes.error != pdf::DocumentError::None || openRes.pageCount < 3 || openRes.pageGeometries.size() < 3) {
                 std::cerr << "[FAIL] 44a: Failed to open page_org_rich.pdf" << std::endl;
                 return 1;
             }
-            const auto srcSizes = openRes.pageSizes;
+            std::vector<std::pair<double, double>> srcSizes;
+            srcSizes.reserve(openRes.pageGeometries.size());
+            for (const auto& geometry : openRes.pageGeometries) {
+                srcSizes.emplace_back(geometry.displayWidthPoints(), geometry.displayHeightPoints());
+            }
             const QString outPath = tempDir.filePath(QStringLiteral("org_roundtrip.pdf"));
             const int fd = openWriteFd(outPath);
             if (fd < 0) {
@@ -4446,23 +4450,23 @@ int main(int argc, char* argv[]) {
             pdf::ipc::WorkerClient verifyClient;
             auto verifyOpen = verifyClient.openDocumentSync(441, outPath.toStdString());
             if (verifyOpen.error != pdf::DocumentError::None || verifyOpen.pageCount != 2 ||
-                verifyOpen.pageSizes.size() != 2) {
+                verifyOpen.pageGeometries.size() != 2) {
                 std::cerr << "[FAIL] 44a: Reloaded organized PDF has unexpected pageCount=" << verifyOpen.pageCount << std::endl;
                 return 1;
             }
-            const auto& outSize0 = verifyOpen.pageSizes[0];
-            const auto& outSize1 = verifyOpen.pageSizes[1];
-            if (std::abs(outSize0.first - srcSizes[2].second) >= 0.01 ||
-                std::abs(outSize0.second - srcSizes[2].first) >= 0.01) {
+            const auto& outSize0 = verifyOpen.pageGeometries[0];
+            const auto& outSize1 = verifyOpen.pageGeometries[1];
+            if (std::abs(outSize0.displayWidthPoints() - srcSizes[2].second) >= 0.01 ||
+                std::abs(outSize0.displayHeightPoints() - srcSizes[2].first) >= 0.01) {
                 std::cerr << "[FAIL] 44a: Organized page 0 (src page 2 + 90 deg) dimensions mismatch: got ("
-                          << outSize0.first << "x" << outSize0.second << "), expected ("
+                          << outSize0.displayWidthPoints() << "x" << outSize0.displayHeightPoints() << "), expected ("
                           << srcSizes[2].second << "x" << srcSizes[2].first << ")" << std::endl;
                 return 1;
             }
-            if (std::abs(outSize1.first - srcSizes[0].first) >= 0.01 ||
-                std::abs(outSize1.second - srcSizes[0].second) >= 0.01) {
+            if (std::abs(outSize1.displayWidthPoints() - srcSizes[0].first) >= 0.01 ||
+                std::abs(outSize1.displayHeightPoints() - srcSizes[0].second) >= 0.01) {
                 std::cerr << "[FAIL] 44a: Organized page 1 (src page 0 + 180 deg) dimensions mismatch: got ("
-                          << outSize1.first << "x" << outSize1.second << "), expected ("
+                          << outSize1.displayWidthPoints() << "x" << outSize1.displayHeightPoints() << "), expected ("
                           << srcSizes[0].first << "x" << srcSizes[0].second << ")" << std::endl;
                 return 1;
             }
@@ -5075,7 +5079,7 @@ int main(int argc, char* argv[]) {
             {
                 pdf::ipc::WorkerClient verClient;
                 auto vo = verClient.openDocumentSync(452, scratchOut.toStdString());
-                if (vo.error != pdf::DocumentError::None || vo.pageCount != 4 || vo.pageSizes.size() != 4) {
+                if (vo.error != pdf::DocumentError::None || vo.pageCount != 4 || vo.pageGeometries.size() != 4) {
                     std::cerr << "[FAIL] 45b: failed to reload PrimaryScratch output or wrong page count" << std::endl;
                     return 1;
                 }
@@ -5086,8 +5090,8 @@ int main(int argc, char* argv[]) {
                     {360.0, 520.0, "A-3"},
                 };
                 for (int i = 0; i < 4; ++i) {
-                    if (std::abs(vo.pageSizes[static_cast<size_t>(i)].first - exp[i].w) > 1.0 ||
-                        std::abs(vo.pageSizes[static_cast<size_t>(i)].second - exp[i].h) > 1.0) {
+                    if (std::abs(vo.pageGeometries[static_cast<size_t>(i)].displayWidthPoints() - exp[i].w) > 1.0 ||
+                        std::abs(vo.pageGeometries[static_cast<size_t>(i)].displayHeightPoints() - exp[i].h) > 1.0) {
                         std::cerr << "[FAIL] 45b: reloaded page " << i << " size mismatch" << std::endl;
                         return 1;
                     }
@@ -5813,4 +5817,3 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
-

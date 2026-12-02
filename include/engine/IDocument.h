@@ -3,6 +3,7 @@
 #include "IPage.h"
 #include "OutlineTypes.h"
 #include "PageOrganizationTypes.h"
+#include "PageGeometry.h"
 #include <memory>
 #include <string>
 #include <cstdint>
@@ -89,6 +90,11 @@ public:
      * @return std::pair of {widthPoints, heightPoints}, or {0.0, 0.0} on failure.
      */
     virtual std::pair<double, double> pageSizePoints(int pageIndex) const = 0;
+
+    /**
+     * @brief Returns the effective visible box, media box, and intrinsic clockwise rotation.
+     */
+    virtual PageGeometry pageGeometry(int pageIndex) const = 0;
 
     /**
      * @brief Loads and returns a page object. Keeps document alive via shared ownership.

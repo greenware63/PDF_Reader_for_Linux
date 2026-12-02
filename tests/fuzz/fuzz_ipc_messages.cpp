@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -219,6 +220,14 @@ void testPayloadWithAllTypes(const uint8_t* data, size_t size) {
     }
 }
 
+bool rejectsInvalidPageGeometry(const pdf::PageGeometry& geometry) {
+    OpenDocumentResponse response;
+    response.result.pageCount = 1;
+    response.result.pageGeometries.push_back(geometry);
+    OpenDocumentResponse decoded;
+    return !deserialize(serialize(response), decoded);
+}
+
 } // namespace
 
 // Standard libFuzzer entry point when built with -fsanitize=fuzzer
@@ -232,6 +241,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 int main(int argc, char* argv[]) {
     QCoreApplication app(argc, argv);
     std::cout << "[IPC FUZZ TEST] Starting deterministic IPC message deserialization fuzz test..." << std::endl;
+    {
+        pdf::PageGeometry invalid;
+        invalid.left = std::numeric_limits<double>::quiet_NaN();
+        if (!rejectsInvalidPageGeometry(invalid)) {
+            std::cerr << "[FAIL] IPC accepted a non-finite page box" << std::endl;
+            return 1;
+        }
+        invalid = {};
+        invalid.mediaRight = 1.0e8;
+        if (!rejectsInvalidPageGeometry(invalid)) {
+            std::cerr << "[FAIL] IPC accepted an out-of-bounds page box" << std::endl;
+            return 1;
+        }
+        invalid = {};
+        invalid.rotation = 4;
+        if (!rejectsInvalidPageGeometry(invalid)) {
+            std::cerr << "[FAIL] IPC accepted an invalid page rotation" << std::endl;
+            return 1;
+        }
+        std::cout << "[ok] page geometry IPC rejects non-finite and out-of-bounds records" << std::endl;
+    }
 
     // 1. Boundary & edge-case buffers
     std::vector<std::vector<uint8_t>> corpus = {
@@ -251,6 +281,16 @@ int main(int argc, char* argv[]) {
     {
         OpenDocumentRequest req{101, QStringLiteral("sample.pdf"), QStringLiteral("secret123")};
         QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        OpenDocumentResponse res;
+        res.documentId = 101;
+        res.result.pageCount = 1;
+        res.result.pageGeometries.push_back(pdf::PageGeometry{
+            50.0, 50.0, 500.0, 700.0, 0.0, 0.0, 612.0, 792.0, 0
+        });
+        QByteArray b = serialize(res);
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
     {

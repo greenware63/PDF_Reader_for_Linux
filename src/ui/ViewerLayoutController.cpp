@@ -63,10 +63,10 @@ ViewerLayoutController::ViewerLayoutController()
 {
 }
 
-void ViewerLayoutController::setDocument(int pageCount, const std::vector<std::pair<double, double>>& pageSizes) {
+void ViewerLayoutController::setDocument(int pageCount, const std::vector<pdf::PageGeometry>& pageGeometries) {
     m_pageCount = pageCount;
     m_layout.setFocusPage(0);
-    m_layout.setPageSizes(pageSizes);
+    m_layout.setPageGeometries(pageGeometries);
     m_currentPage = 0;
     m_docScrollX = 0;
     m_docScrollY = 0;

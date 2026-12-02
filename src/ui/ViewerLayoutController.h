@@ -83,7 +83,7 @@ public:
     ViewerLayoutController();
     ~ViewerLayoutController() = default;
 
-    void setDocument(int pageCount, const std::vector<std::pair<double, double>>& pageSizes);
+    void setDocument(int pageCount, const std::vector<pdf::PageGeometry>& pageGeometries);
     void resetDocument();
 
     bool isDocumentOpen() const noexcept { return m_pageCount > 0; }

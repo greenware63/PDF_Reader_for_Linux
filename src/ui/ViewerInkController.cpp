@@ -31,10 +31,14 @@ bool ViewerInkController::beginStroke(const layout::DocumentLayout& layout, int6
         double ax = 0.0, ay = 0.0;
         if (layout.documentToPagePoints(page, docX, docY, ax, ay)) {
             const auto& pl = layout.getPageLayout(page);
+            pdf::PagePoint user;
+            if (!pdf::displayToUser(pl.geometry, {ax, ay}, user)) {
+                return false;
+            }
             m_isDrawingInk = true;
             m_inkCurrentPage = page;
             m_currentInkStroke.clear();
-            m_currentInkStroke.push_back({ax, pl.heightPoints - ay});
+            m_currentInkStroke.push_back({user.x, user.y});
             return true;
         }
     }
@@ -48,8 +52,12 @@ bool ViewerInkController::extendStroke(const layout::DocumentLayout& layout, int
     double ax = 0.0, ay = 0.0;
     if (layout.documentToPagePoints(m_inkCurrentPage, docX, docY, ax, ay)) {
         const auto& pl = layout.getPageLayout(m_inkCurrentPage);
-        const double userX = ax;
-        const double userY = pl.heightPoints - ay;
+        pdf::PagePoint user;
+        if (!pdf::displayToUser(pl.geometry, {ax, ay}, user)) {
+            return false;
+        }
+        const double userX = user.x;
+        const double userY = user.y;
         if (m_currentInkStroke.empty()) {
             m_currentInkStroke.push_back({userX, userY});
         } else {
@@ -96,10 +104,12 @@ void ViewerInkController::drawActiveStroke(QPainter& painter, const layout::Docu
     QPolygonF poly;
     poly.reserve(static_cast<qsizetype>(m_currentInkStroke.size()));
     for (const auto& pt : m_currentInkStroke) {
-        const double pageX = pt.x;
-        const double pageY = pl.heightPoints - pt.y;
+        pdf::PagePoint display;
+        if (!pdf::userToDisplay(pl.geometry, {pt.x, pt.y}, display)) {
+            continue;
+        }
         int64_t docX = 0, docY = 0;
-        if (layout.pagePointsToDocument(m_inkCurrentPage, pageX, pageY, docX, docY)) {
+        if (layout.pagePointsToDocument(m_inkCurrentPage, display.x, display.y, docX, docY)) {
             poly.append(QPointF(static_cast<qreal>(docX - scrollDocX), static_cast<qreal>(docY - scrollDocY)));
         }
     }

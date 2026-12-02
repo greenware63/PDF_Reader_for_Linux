@@ -11,35 +11,19 @@ namespace {
 
 constexpr qint64 MAX_VALIDATED_PDF_BYTES = 512LL * 1024 * 1024;
 
-// Rotates a page-point rectangle into displayed page-point coordinates [px, py, pw, ph]
-void rotateRectPointsForDisplay(const pdf::PageCharBox& r, double pageW, double pageH, int rotation,
-                                double& outPx, double& outPy, double& outPw, double& outPh) {
-    const int normRot = ((rotation % 360) + 360) % 360;
-    outPx = r.left;
-    outPy = r.top;
-    outPw = r.width();
-    outPh = r.height();
-
-    switch (normRot) {
-        case 90:
-            outPx = pageH - r.bottom;
-            outPy = r.left;
-            outPw = r.height();
-            outPh = r.width();
-            break;
-        case 180:
-            outPx = pageW - r.right;
-            outPy = pageH - r.bottom;
-            break;
-        case 270:
-            outPx = r.top;
-            outPy = pageW - r.right;
-            outPw = r.height();
-            outPh = r.width();
-            break;
-        default:
-            break;
+bool rotateRectPointsForDisplay(const pdf::PageCharBox& r, const pdf::PageGeometry& geometry,
+                                int rotation, double& outPx, double& outPy,
+                                double& outPw, double& outPh) {
+    pdf::PageRect display;
+    if (!pdf::rotateDisplayRectForView(geometry, {r.left, r.bottom, r.right, r.top},
+                                       rotation, display)) {
+        return false;
     }
+    outPx = display.left;
+    outPy = display.top;
+    outPw = display.right - display.left;
+    outPh = display.bottom - display.top;
+    return true;
 }
 
 } // namespace
@@ -249,7 +233,7 @@ void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& file
     m_sourceFileSize = sourceInfo.exists() ? sourceInfo.size() : -1;
     m_sourceFileModified = sourceInfo.exists() ? sourceInfo.lastModified() : QDateTime();
     m_pageCount = openResult.pageCount;
-    m_layoutController.setDocument(m_pageCount, openResult.pageSizes);
+    m_layoutController.setDocument(m_pageCount, openResult.pageGeometries);
     m_pageLabels.clear();
     m_pageLabels.reserve(m_pageCount);
     if (!openResult.pageLabels.empty() && static_cast<int>(openResult.pageLabels.size()) == m_pageCount) {
@@ -959,7 +943,7 @@ void PdfViewerWidget::drawSearchHighlights(QPainter& painter, int pageIndex, con
         const bool isActive = (static_cast<int>(i) == activeIndex);
         for (const auto& r : match.rects) {
             double px = 0.0, py = 0.0, pw = 0.0, ph = 0.0;
-            rotateRectPointsForDisplay(r, pl.widthPoints, pl.heightPoints, rotation(), px, py, pw, ph);
+            if (!rotateRectPointsForDisplay(r, pl.geometry, rotation(), px, py, pw, ph)) continue;
             QRectF selRect(
                 static_cast<qreal>(static_cast<double>(pl.leftPixel - scrollDocX) + px * effScale),
                 static_cast<qreal>(static_cast<double>(pl.topPixel - scrollDocY) + py * effScale),
@@ -993,7 +977,7 @@ void PdfViewerWidget::scrollToMatch(const pdf::SearchMatch& match) {
         matchLeftPt = 1e9; matchRightPt = -1e9; matchTopPt = 1e9; matchBottomPt = -1e9;
         for (const auto& rect : match.rects) {
             double px = 0.0, py = 0.0, pw = 0.0, ph = 0.0;
-            rotateRectPointsForDisplay(rect, pl.widthPoints, pl.heightPoints, rotation(), px, py, pw, ph);
+            if (!rotateRectPointsForDisplay(rect, pl.geometry, rotation(), px, py, pw, ph)) continue;
             matchLeftPt = std::min(matchLeftPt, px);
             matchRightPt = std::max(matchRightPt, px + pw);
             matchTopPt = std::min(matchTopPt, py);
@@ -2037,9 +2021,10 @@ bool PdfViewerWidget::addFileAttachmentAnnotation(int pageIndex, double userX, d
     }
 
     const auto& pl = layout().getPageLayout(pageIndex);
-    const QSizeF pageSize(pl.widthPoints, pl.heightPoints);
+    const QSizeF pageSize(pl.geometry.widthPoints(), pl.geometry.heightPoints());
 
-    const auto built = ViewerAnnotationBuilder::buildFileAttachment(pageIndex, userX, userY, fileName, data, colorArgb, pageSize);
+    const auto built = ViewerAnnotationBuilder::buildFileAttachment(
+        pageIndex, userX, userY, fileName, data, colorArgb, pl.geometry);
     if (built.error != ViewerAnnotationBuilder::BuildError::None) {
         switch (built.error) {
             case ViewerAnnotationBuilder::BuildError::AttachmentBadFileName:
@@ -2078,12 +2063,13 @@ bool PdfViewerWidget::addDefaultAnnotationAt(int pageIndex, pdf::AnnotationSubty
         return false;
     }
     const auto& pl = layout().getPageLayout(pageIndex);
-    const QSizeF pageSize(pl.widthPoints, pl.heightPoints);
+    const QSizeF pageSize(pl.geometry.widthPoints(), pl.geometry.heightPoints());
     const QSizeF size = ViewerAnnotationBuilder::defaultAnnotationSize(subtype, pageSize, contents);
     if (size.isEmpty()) {
         return false;
     }
-    const QRectF rect = placeOnPage(QPointF(userX, userY), size, pageSize);
+    const QRectF rect = ViewerAnnotationBuilder::placeOnPage(
+        QPointF(userX, userY), size, pl.geometry);
     if (rect.isEmpty()) {
         return false;
     }
@@ -2291,8 +2277,13 @@ void PdfViewerWidget::contextMenuEvent(QContextMenuEvent* event) {
         double ax = 0.0, ay = 0.0;
         if (layout().documentToPagePoints(clickPage, docX, docY, ax, ay)) {
             const auto& pl = layout().getPageLayout(clickPage);
-            const double userX = ax;
-            const double userY = pl.heightPoints - ay;
+            pdf::PagePoint user;
+            if (!pdf::displayToUser(pl.geometry, {ax, ay}, user)) {
+                event->accept();
+                return;
+            }
+            const double userX = user.x;
+            const double userY = user.y;
 
             auto hit = m_renderWorker.hitTestAnnotationSync(m_currentDocumentId, clickPage, userX, userY, kExplicitHitTestTimeoutMs);
             if (hit.hit && !hit.annotation.name.isEmpty()) {
@@ -2368,8 +2359,13 @@ void PdfViewerWidget::mouseDoubleClickEvent(QMouseEvent* event) {
             double ax = 0.0, ay = 0.0;
             if (layout().documentToPagePoints(clickPage, docX, docY, ax, ay)) {
                 const auto& pl = layout().getPageLayout(clickPage);
-                const double userX = ax;
-                const double userY = pl.heightPoints - ay;
+                pdf::PagePoint user;
+                if (!pdf::displayToUser(pl.geometry, {ax, ay}, user)) {
+                    event->accept();
+                    return;
+                }
+                const double userX = user.x;
+                const double userY = user.y;
 
                 auto hit = m_renderWorker.hitTestAnnotationSync(m_currentDocumentId, clickPage, userX, userY, kExplicitHitTestTimeoutMs);
                 if (hit.hit && hit.annotation.subtype == pdf::AnnotationSubtype::Text) {
@@ -2411,8 +2407,13 @@ bool PdfViewerWidget::viewportEvent(QEvent* event) {
             double ax = 0.0, ay = 0.0;
             if (layout().documentToPagePoints(page, docX, docY, ax, ay)) {
                 const auto& pl = layout().getPageLayout(page);
-                const double userX = ax;
-                const double userY = pl.heightPoints - ay;
+                pdf::PagePoint user;
+                if (!pdf::displayToUser(pl.geometry, {ax, ay}, user)) {
+                    event->ignore();
+                    return true;
+                }
+                const double userX = user.x;
+                const double userY = user.y;
                 // Tooltips repeat while the pointer rests; do not stack a second wait on top of one still pending.
                 if (m_hoverHitTestPending) {
                     event->ignore();
@@ -3228,15 +3229,17 @@ const pdf::FormFieldItem* PdfViewerWidget::hitTestFormField(int64_t docX, int64_
         return nullptr;
     }
     const auto& pl = layout().getPageLayout(page);
-    const double userX = px;
-    const double userY = pl.heightPoints - py;
+    pdf::PagePoint user;
+    if (!pdf::displayToUser(pl.geometry, {px, py}, user)) {
+        return nullptr;
+    }
 
     const auto* fields = cachedFormFields(page);
     if (!fields) {
         return nullptr;
     }
     for (auto it = fields->rbegin(); it != fields->rend(); ++it) {
-        if (it->contains(userX, userY)) {
+        if (it->contains(user.x, user.y)) {
             if (outPageIndex) {
                 *outPageIndex = page;
             }
@@ -3256,12 +3259,14 @@ QRectF PdfViewerWidget::formFieldWidgetRect(int pageIndex, const pdf::FormFieldI
     const double minY = std::min(field.bottom, field.top);
     const double maxY = std::max(field.bottom, field.top);
 
-    const double topDownY0 = pl.heightPoints - maxY;
-    const double topDownY1 = pl.heightPoints - minY;
+    pdf::PageRect display;
+    if (!pdf::userToDisplay(pl.geometry, pdf::PageRect{minX, minY, maxX, maxY}, display)) {
+        return QRectF();
+    }
 
     int64_t d0x = 0, d0y = 0, d1x = 0, d1y = 0;
-    if (!layout().pagePointsToDocument(pageIndex, minX, topDownY0, d0x, d0y) ||
-        !layout().pagePointsToDocument(pageIndex, maxX, topDownY1, d1x, d1y)) {
+    if (!layout().pagePointsToDocument(pageIndex, display.left, display.top, d0x, d0y) ||
+        !layout().pagePointsToDocument(pageIndex, display.right, display.bottom, d1x, d1y)) {
         return QRectF();
     }
 

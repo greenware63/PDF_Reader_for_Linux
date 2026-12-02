@@ -879,17 +879,17 @@ int main(int argc, char** argv) {
         const auto vOpen = verifyClient.openDocumentSync(1, outPath.toStdString());
         verifyClient.closeDocumentSync();
         verifyClient.stop();
-        if (vOpen.error != pdf::DocumentError::None || vOpen.pageCount != 2 || vOpen.pageSizes.size() != 2) {
+        if (vOpen.error != pdf::DocumentError::None || vOpen.pageCount != 2 || vOpen.pageGeometries.size() != 2) {
             std::cerr << "[FAIL] Reloaded organized PDF invalid (pages=" << vOpen.pageCount << ")" << std::endl;
             return 1;
         }
-        if (std::abs(vOpen.pageSizes[0].first - srcSize2.heightPoints) >= 0.5 ||
-            std::abs(vOpen.pageSizes[0].second - srcSize2.widthPoints) >= 0.5) {
+        if (std::abs(vOpen.pageGeometries[0].displayWidthPoints() - srcSize2.heightPoints) >= 0.5 ||
+            std::abs(vOpen.pageGeometries[0].displayHeightPoints() - srcSize2.widthPoints) >= 0.5) {
             std::cerr << "[FAIL] Page 0 rotated 90 deg dimensions mismatch" << std::endl;
             return 1;
         }
-        if (std::abs(vOpen.pageSizes[1].first - srcSize0.widthPoints) >= 0.5 ||
-            std::abs(vOpen.pageSizes[1].second - srcSize0.heightPoints) >= 0.5) {
+        if (std::abs(vOpen.pageGeometries[1].displayWidthPoints() - srcSize0.widthPoints) >= 0.5 ||
+            std::abs(vOpen.pageGeometries[1].displayHeightPoints() - srcSize0.heightPoints) >= 0.5) {
             std::cerr << "[FAIL] Page 1 rotated 180 deg dimensions mismatch" << std::endl;
             return 1;
         }
@@ -905,9 +905,9 @@ int main(int argc, char** argv) {
         secondaryInfoClient.closeDocumentSync();
         secondaryInfoClient.stop();
         if (secondaryInfo.error != pdf::DocumentError::None || secondaryInfo.pageCount < 2 ||
-            secondaryInfo.pageSizes.size() < 2 ||
+            secondaryInfo.pageGeometries.size() < 2 ||
             secondSecondaryInfo.error != pdf::DocumentError::None || secondSecondaryInfo.pageCount < 1 ||
-            secondSecondaryInfo.pageSizes.empty()) {
+            secondSecondaryInfo.pageGeometries.empty()) {
             std::cerr << "[FAIL] Could not inspect secondary fixture for UI merge verification" << std::endl;
             return 1;
         }
@@ -940,14 +940,19 @@ int main(int argc, char** argv) {
         mergedVerifyClient.closeDocumentSync();
         mergedVerifyClient.stop();
         if (mergedInfo.error != pdf::DocumentError::None || mergedInfo.pageCount != 5 ||
-            mergedInfo.pageSizes.size() != 5 ||
-            std::abs(mergedInfo.pageSizes[0].first - secondSecondaryInfo.pageSizes.back().first) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[0].second - secondSecondaryInfo.pageSizes.back().second) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[1].first - secondaryInfo.pageSizes.back().first) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[1].second - secondaryInfo.pageSizes.back().second) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[2].first - srcSize0.widthPoints) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[3].first - secondaryInfo.pageSizes[0].first) >= 0.5 ||
-            std::abs(mergedInfo.pageSizes[4].first - srcSize1.widthPoints) >= 0.5) {
+            mergedInfo.pageGeometries.size() != 5 ||
+            std::abs(mergedInfo.pageGeometries[0].displayWidthPoints() -
+                     secondSecondaryInfo.pageGeometries.back().displayWidthPoints()) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[0].displayHeightPoints() -
+                     secondSecondaryInfo.pageGeometries.back().displayHeightPoints()) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[1].displayWidthPoints() -
+                     secondaryInfo.pageGeometries.back().displayWidthPoints()) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[1].displayHeightPoints() -
+                     secondaryInfo.pageGeometries.back().displayHeightPoints()) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[2].displayWidthPoints() - srcSize0.widthPoints) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[3].displayWidthPoints() -
+                     secondaryInfo.pageGeometries[0].displayWidthPoints()) >= 0.5 ||
+            std::abs(mergedInfo.pageGeometries[4].displayWidthPoints() - srcSize1.widthPoints) >= 0.5) {
             std::cerr << "[FAIL] Reloaded cross-document output had the wrong page order or dimensions" << std::endl;
             return 1;
         }

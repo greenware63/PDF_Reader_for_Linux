@@ -421,6 +421,38 @@ std::pair<double, double> PdfiumDocument::pageSizePoints(int pageIndex) const {
     return {0.0, 0.0};
 }
 
+PageGeometry PdfiumDocument::pageGeometry(int pageIndex) const {
+    PageGeometry invalid{};
+    invalid.right = invalid.top = invalid.mediaRight = invalid.mediaTop = 0.0;
+    if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
+        return invalid;
+    }
+    std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
+    FPDF_PAGE page = FPDF_LoadPage(m_doc.get(), pageIndex);
+    if (!page) {
+        return invalid;
+    }
+
+    FS_RECTF visible{};
+    PageGeometry geometry;
+    float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
+    const bool valid = FPDF_GetPageBoundingBox(page, &visible) &&
+                       FPDFPage_GetMediaBox(page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop);
+    if (valid) {
+        geometry.left = visible.left;
+        geometry.bottom = visible.bottom;
+        geometry.right = visible.right;
+        geometry.top = visible.top;
+        geometry.mediaLeft = mediaLeft;
+        geometry.mediaBottom = mediaBottom;
+        geometry.mediaRight = mediaRight;
+        geometry.mediaTop = mediaTop;
+        geometry.rotation = FPDFPage_GetRotation(page);
+    }
+    FPDF_ClosePage(page);
+    return valid && geometry.isValid() ? geometry : invalid;
+}
+
 std::unique_ptr<IPage> PdfiumDocument::getPage(int pageIndex) {
     if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
         return nullptr;
@@ -440,21 +472,14 @@ constexpr size_t MAX_OUTLINE_DEPTH = 128;
 
 struct OutlineExtractionState {
     std::unordered_set<FPDF_BOOKMARK> visited;
-    struct PageGeometry {
-        float left{0.0f};
-        float bottom{0.0f};
-        float right{0.0f};
-        float top{0.0f};
-        int rotation{0};
-    };
-    std::unordered_map<int, PageGeometry> pageGeometry;
+    std::unordered_map<int, pdf::PageGeometry> pageGeometry;
     size_t itemCount{0};
 };
 
 static bool getDisplayedYFraction(FPDF_DOCUMENT doc, int pageIndex, bool hasX, bool hasY,
                                   float x, float y, OutlineExtractionState& state,
                                   double& fraction) {
-    if (pageIndex < 0 || !hasY || !std::isfinite(x) || !std::isfinite(y)) {
+    if (pageIndex < 0 || !hasY || (hasX && !std::isfinite(x)) || !std::isfinite(y)) {
         return false;
     }
 
@@ -465,46 +490,39 @@ static bool getDisplayedYFraction(FPDF_DOCUMENT doc, int pageIndex, bool hasX, b
             return false;
         }
 
-        OutlineExtractionState::PageGeometry geometry;
-        const bool hasCropBox = FPDFPage_GetCropBox(page, &geometry.left, &geometry.bottom,
-                                                     &geometry.right, &geometry.top);
-        if (!hasCropBox &&
-            !FPDFPage_GetMediaBox(page, &geometry.left, &geometry.bottom, &geometry.right, &geometry.top)) {
-            FPDF_ClosePage(page);
+        pdf::PageGeometry geometry;
+        float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
+        FS_RECTF visible{};
+        bool valid = FPDF_GetPageBoundingBox(page, &visible) &&
+                     FPDFPage_GetMediaBox(page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop);
+        if (valid) {
+            geometry.left = visible.left;
+            geometry.bottom = visible.bottom;
+            geometry.right = visible.right;
+            geometry.top = visible.top;
+            geometry.mediaLeft = mediaLeft;
+            geometry.mediaBottom = mediaBottom;
+            geometry.mediaRight = mediaRight;
+            geometry.mediaTop = mediaTop;
+            geometry.rotation = FPDFPage_GetRotation(page);
+        }
+        FPDF_ClosePage(page);
+        if (!valid || !geometry.isValid()) {
             return false;
         }
-        geometry.rotation = FPDFPage_GetRotation(page);
-        FPDF_ClosePage(page);
         geometryIt = state.pageGeometry.emplace(pageIndex, geometry).first;
     }
 
     const auto& geometry = geometryIt->second;
-    const double width = static_cast<double>(geometry.right) - geometry.left;
-    const double height = static_cast<double>(geometry.top) - geometry.bottom;
-    if (!(width > 0.0) || !(height > 0.0)) {
+    const double defaultX = geometry.rotation == 3 ? geometry.right : geometry.left;
+    pdf::PagePoint display;
+    if (!pdf::userToDisplay(geometry, {hasX ? static_cast<double>(x) : defaultX,
+                                       static_cast<double>(y)}, display) ||
+        !(geometry.displayHeightPoints() > 0.0)) {
         return false;
     }
 
-    double position = 0.0;
-    double extent = height;
-    switch ((geometry.rotation % 4 + 4) % 4) {
-        case 1:
-            position = (hasX ? static_cast<double>(x) : geometry.left) - geometry.left;
-            extent = width;
-            break;
-        case 2:
-            position = static_cast<double>(y) - geometry.bottom;
-            break;
-        case 3:
-            position = geometry.right - (hasX ? static_cast<double>(x) : geometry.right);
-            extent = width;
-            break;
-        default:
-            position = geometry.top - static_cast<double>(y);
-            break;
-    }
-
-    fraction = std::clamp(position / extent, 0.0, 1.0);
+    fraction = std::clamp(display.y / geometry.displayHeightPoints(), 0.0, 1.0);
     return true;
 }
 
