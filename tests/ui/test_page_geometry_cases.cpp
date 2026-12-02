@@ -82,6 +82,30 @@ bool writeOriginFixtureImpl(const QString& path, bool nonzeroMedia, bool cropped
     return file.open(QIODevice::WriteOnly) && file.write(pdf) == pdf.size();
 }
 
+bool writeBadPageIsolationFixture(const QString& path) {
+    std::vector<QByteArray> objects(6);
+    objects[1] = "<< /Type /Catalog /Pages 2 0 R >>";
+    objects[2] = "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>";
+    objects[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>";
+    objects[4] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2000000 2000000] /Resources << >> >>";
+    objects[5] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>";
+
+    QByteArray pdf("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    std::vector<qint64> offsets(objects.size(), 0);
+    for (size_t i = 1; i < objects.size(); ++i) {
+        offsets[i] = pdf.size();
+        pdf += QByteArray::number(i) + " 0 obj\n" + objects[i] + "\nendobj\n";
+    }
+    const qint64 xref = pdf.size();
+    pdf += "xref\n0 6\n0000000000 65535 f \n";
+    for (size_t i = 1; i < offsets.size(); ++i) {
+        pdf += QByteArray::number(offsets[i]).rightJustified(10, '0') + " 00000 n \n";
+    }
+    pdf += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n";
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(pdf) == pdf.size();
+}
+
 QPoint documentPointForPage(const ui::PdfViewerWidget& viewer, int pageIndex, QPointF pagePoint) {
     const auto& pl = viewer.layout().getPageLayout(pageIndex);
     const double sx = static_cast<double>(pl.widthPixel) / pl.widthPoints;
@@ -519,6 +543,57 @@ bool runRedactionOriginCase(ui::PdfViewerWidget& viewer, const OriginFixture& fi
     return true;
 }
 
+bool runBadPageIsolationFixture(const QString& directory) {
+    const QString path = directory + QStringLiteral("/one-bad-page.pdf");
+    if (!writeBadPageIsolationFixture(path)) {
+        std::cerr << "[FAIL] cannot create one-bad-page fixture\n";
+        return false;
+    }
+
+    ui::PdfViewerWidget viewer;
+    viewer.resize(900, 900);
+    viewer.show();
+    pump(100);
+    if (viewer.openDocument(path) != pdf::DocumentError::None || viewer.pageCount() != 3) {
+        std::cerr << "[FAIL] one invalid page prevented the document from opening with all pages\n";
+        return false;
+    }
+
+    const int64_t documentId = viewer.currentDocumentId();
+    const auto firstPage = viewer.renderWorker().renderPageForPrintSync(documentId, 0, 1.0, 1.0, 0);
+    const auto badPage = viewer.renderWorker().renderPageForPrintSync(documentId, 1, 1.0, 1.0, 0);
+    const auto lastPage = viewer.renderWorker().renderPageForPrintSync(documentId, 2, 1.0, 1.0, 0);
+    if (!firstPage.isValid() || badPage.isValid() || !lastPage.isValid()) {
+        std::cerr << "[FAIL] bad-page fixture did not isolate render failure to its invalid page\n";
+        return false;
+    }
+
+    viewer.goToPage(1);
+    pump(1200);
+    const auto& badLayout = viewer.layout().getPageLayout(1);
+    if (!badLayout.geometry.isPlaceholder || !badLayout.geometry.isValid() ||
+        badLayout.geometry.widthPoints() > 1.0e6 || badLayout.geometry.heightPoints() > 1.0e6) {
+        std::cerr << "[FAIL] invalid page did not carry bounded placeholder geometry\n";
+        return false;
+    }
+    const QPoint center = viewportPointForPage(
+        viewer, 1, QPointF(badLayout.widthPoints / 2.0, badLayout.heightPoints / 2.0));
+    const QImage screenshot = viewer.viewport()->grab().toImage();
+    if (center.x() < 0 || center.y() < 0 ||
+        center.x() >= screenshot.width() || center.y() >= screenshot.height()) {
+        std::cerr << "[FAIL] invalid-page placeholder was outside the visible viewport\n";
+        return false;
+    }
+    const QColor placeholder = screenshot.pixelColor(center);
+    if (placeholder.red() <= placeholder.green() + 5 ||
+        placeholder.red() <= placeholder.blue() + 5) {
+        std::cerr << "[FAIL] invalid page did not paint the visible error placeholder at its center\n";
+        return false;
+    }
+    std::cout << "[ok] a bad page is isolated and displayed as a page-error placeholder\n";
+    return true;
+}
+
 bool runPageOriginFixturesImpl(const QString& directory) {
     const OriginFixture fixtures[] = {
         {"cropped-origin-0", false, true, 0},
@@ -539,7 +614,11 @@ bool runPageOriginFixturesImpl(const QString& directory) {
     attachmentFile.close();
 
     int failures = 0;
+    const char* onlyFixture = std::getenv("PAGE_GEOMETRY_FIXTURE_ONLY");
     for (const OriginFixture& fixture : fixtures) {
+        if (onlyFixture && QString::fromLatin1(fixture.name) != QString::fromLocal8Bit(onlyFixture)) {
+            continue;
+        }
         const QString path = directory + QLatin1Char('/') + QString::fromLatin1(fixture.name) + QStringLiteral(".pdf");
         if (!writeOriginFixtureImpl(path, fixture.nonzeroMedia, fixture.cropped, fixture.rotation)) {
             std::cerr << "[FAIL] cannot write " << fixture.name << "\n";
@@ -643,6 +722,9 @@ bool runPageOriginFixturesImpl(const QString& directory) {
                 ++failures;
             }
         }
+    }
+    if (!runBadPageIsolationFixture(directory)) {
+        ++failures;
     }
     std::cout << "PAGE ORIGIN BASELINE: " << failures << " failure(s)\n";
     return failures == 0;

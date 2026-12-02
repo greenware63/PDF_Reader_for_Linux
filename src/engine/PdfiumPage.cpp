@@ -197,8 +197,10 @@ PdfiumPage::PdfiumPage(DocumentHandle doc, int pageIndex, std::shared_ptr<FormEn
                 m_width = m_geometry.displayWidthPoints();
                 m_height = m_geometry.displayHeightPoints();
             } else {
-                m_width = FPDF_GetPageWidthF(m_page);
-                m_height = FPDF_GetPageHeightF(m_page);
+                const auto placeholder = placeholderPageGeometry(
+                    FPDF_GetPageWidthF(m_page), FPDF_GetPageHeightF(m_page));
+                m_width = placeholder.displayWidthPoints();
+                m_height = placeholder.displayHeightPoints();
             }
         }
     }

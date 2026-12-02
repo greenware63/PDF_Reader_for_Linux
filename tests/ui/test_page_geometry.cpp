@@ -157,6 +157,11 @@ bool testConverters() {
     if (pdf::userToDisplay(invalid, {1.0, 1.0}, output)) {
         reportFailure("converter accepted a non-finite page box", failures);
     }
+    const auto fallback = pdf::placeholderPageGeometry(2.0e6, 2.0e6);
+    if (!fallback.isValid() || !fallback.isPlaceholder ||
+        fallback.widthPoints() != 612.0 || fallback.heightPoints() != 792.0) {
+        reportFailure("unreasonable page dimensions did not produce the bounded placeholder geometry", failures);
+    }
     if (failures == 0) {
         std::cout << "[ok] point, rectangle, and quad converter matrix\n";
     }
@@ -282,6 +287,9 @@ int main(int argc, char** argv) {
     if (!directory.isValid()) {
         std::cerr << "[FAIL] no temporary directory for page geometry tests\n";
         return 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--converters-only") {
+        return runPageGeometryConverterTests(directory.path()) ? 0 : 1;
     }
     return runPageGeometryConverterTests(directory.path()) &&
            runPageOriginFixtures(directory.path()) ? 0 : 1;

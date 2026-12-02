@@ -4314,11 +4314,11 @@ int main(int argc, char* argv[]) {
     std::cout << "  -> Skipped (requires ENABLE_TEST_HOOKS=ON)" << std::endl;
 #endif
 
-    // --- TEST 44: Page Organization over IPC (protocol v18) ---
+    // --- TEST 44: Page Organization over IPC (protocol v19) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 18) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 18" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 19) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 19" << std::endl;
             return 1;
         }
 

@@ -228,6 +228,19 @@ bool rejectsInvalidPageGeometry(const pdf::PageGeometry& geometry) {
     return !deserialize(serialize(response), decoded);
 }
 
+bool preservesPlaceholderPageGeometry() {
+    OpenDocumentResponse response;
+    response.result.pageCount = 1;
+    response.result.pageGeometries.push_back(pdf::placeholderPageGeometry());
+    OpenDocumentResponse decoded;
+    if (!deserialize(serialize(response), decoded) ||
+        decoded.result.pageGeometries.size() != 1) {
+        return false;
+    }
+    const auto& geometry = decoded.result.pageGeometries.front();
+    return geometry.isValid() && geometry.isPlaceholder;
+}
+
 } // namespace
 
 // Standard libFuzzer entry point when built with -fsanitize=fuzzer
@@ -258,6 +271,15 @@ int main(int argc, char* argv[]) {
         invalid.rotation = 4;
         if (!rejectsInvalidPageGeometry(invalid)) {
             std::cerr << "[FAIL] IPC accepted an invalid page rotation" << std::endl;
+            return 1;
+        }
+        invalid = pdf::placeholderPageGeometry();
+        if (rejectsInvalidPageGeometry(invalid)) {
+            std::cerr << "[FAIL] IPC rejected a valid fallback page geometry" << std::endl;
+            return 1;
+        }
+        if (!preservesPlaceholderPageGeometry()) {
+            std::cerr << "[FAIL] IPC did not preserve the page-error placeholder marker" << std::endl;
             return 1;
         }
         std::cout << "[ok] page geometry IPC rejects non-finite and out-of-bounds records" << std::endl;

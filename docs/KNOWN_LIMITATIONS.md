@@ -71,6 +71,9 @@ To prevent memory exhaustion and denial-of-service from malformed or hostile PDF
 - Pages with non-zero MediaBox or visible-box origins are supported for annotation placement,
   form interaction, text selection, and search highlighting. Annotation and edit-log coordinates
   remain in PDF user space, so later changes to the visible box do not rewrite stored positions.
+- If an individual page has invalid, non-finite, or unreasonable box geometry, the document still
+  opens; that page uses a bounded placeholder size and displays a page-error placeholder while other
+  valid pages remain available.
 - Cropping or rotating pages on disk is still not supported by the viewer.
 - Newly added file attachments currently have no generated appearance stream and may not be visible
   on the page, although their attachment data and annotation geometry are saved.

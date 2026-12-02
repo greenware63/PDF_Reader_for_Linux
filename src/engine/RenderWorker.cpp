@@ -282,20 +282,8 @@ OpenResult RenderWorker::openDocumentSync(int64_t documentId, const std::string&
             result.pageGeometries.reserve(newPageCount);
             for (int i = 0; i < newPageCount; ++i) {
                 const auto geometry = newDoc->pageGeometry(i);
-                if (!geometry.isValid()) {
-                    m_activeDocumentId.store(oldDocId);
-                    {
-                        std::lock_guard<std::mutex> lock(m_mutex);
-                        m_queue.insert(m_queue.begin(),
-                                       std::make_move_iterator(savedQueue.begin()),
-                                       std::make_move_iterator(savedQueue.end()));
-                    }
-                    result.error = DocumentError::InvalidFormat;
-                    result.pageGeometries.clear();
-                    promise->set_value(std::move(result));
-                    return;
-                }
-                result.pageGeometries.push_back(geometry);
+                result.pageGeometries.push_back(
+                    geometry.isValid() ? geometry : placeholderPageGeometry());
             }
 
             // Success: safely replace active document and active ID, and purge worker page cache on worker thread
@@ -366,13 +354,8 @@ void RenderWorker::openDocumentAsync(int64_t documentId, const std::string& file
             result.pageGeometries.reserve(newPageCount);
             for (int i = 0; i < newPageCount; ++i) {
                 const auto geometry = newDoc->pageGeometry(i);
-                if (!geometry.isValid()) {
-                    result.error = DocumentError::InvalidFormat;
-                    result.pageGeometries.clear();
-                    Q_EMIT documentOpened(documentId, result);
-                    return;
-                }
-                result.pageGeometries.push_back(geometry);
+                result.pageGeometries.push_back(
+                    geometry.isValid() ? geometry : placeholderPageGeometry());
             }
 
             // Load succeeded: atomically switch active document and flush obsolete render requests

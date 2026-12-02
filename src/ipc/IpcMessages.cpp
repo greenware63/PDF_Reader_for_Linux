@@ -6,7 +6,7 @@ namespace pdf {
 namespace {
 
 constexpr quint32 MAX_PAGE_COUNT = 100000;
-constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 68;
+constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 69;
 constexpr quint32 MAX_OUTLINE_ITEMS = 10000;
 constexpr quint32 MAX_PAGE_CHARACTERS = 4000000;
 constexpr quint32 IPC_MAX_SEARCH_MATCHES = 10000;
@@ -58,7 +58,8 @@ QDataStream& operator<<(QDataStream& out, const OpenResult& res) {
     for (const auto& geometry : res.pageGeometries) {
         out << geometry.left << geometry.bottom << geometry.right << geometry.top
             << geometry.mediaLeft << geometry.mediaBottom << geometry.mediaRight << geometry.mediaTop;
-        out << static_cast<qint32>(geometry.rotation);
+        out << static_cast<qint32>(geometry.rotation)
+            << static_cast<quint8>(geometry.isPlaceholder ? 1 : 0);
     }
     out << static_cast<quint32>(res.pageLabels.size());
     for (const auto& label : res.pageLabels) {
@@ -90,13 +91,19 @@ QDataStream& operator>>(QDataStream& in, OpenResult& res) {
     for (quint32 i = 0; i < sizeCount; ++i) {
         PageGeometry geometry;
         qint32 rotation = 0;
+        quint8 isPlaceholder = 0;
         in >> geometry.left >> geometry.bottom >> geometry.right >> geometry.top
            >> geometry.mediaLeft >> geometry.mediaBottom >> geometry.mediaRight >> geometry.mediaTop
-           >> rotation;
+           >> rotation >> isPlaceholder;
         if (in.status() != QDataStream::Ok) {
             return in;
         }
+        if (isPlaceholder > 1) {
+            in.setStatus(QDataStream::ReadCorruptData);
+            return in;
+        }
         geometry.rotation = rotation;
+        geometry.isPlaceholder = isPlaceholder != 0;
         if (!geometry.isValid()) {
             in.setStatus(QDataStream::ReadCorruptData);
             return in;

@@ -422,15 +422,16 @@ std::pair<double, double> PdfiumDocument::pageSizePoints(int pageIndex) const {
 }
 
 PageGeometry PdfiumDocument::pageGeometry(int pageIndex) const {
-    PageGeometry invalid{};
-    invalid.right = invalid.top = invalid.mediaRight = invalid.mediaTop = 0.0;
     if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
-        return invalid;
+        return placeholderPageGeometry();
     }
     std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
     FPDF_PAGE page = FPDF_LoadPage(m_doc.get(), pageIndex);
     if (!page) {
-        return invalid;
+        FS_SIZEF size{0.0f, 0.0f};
+        return FPDF_GetPageSizeByIndexF(m_doc.get(), pageIndex, &size)
+            ? placeholderPageGeometry(size.width, size.height)
+            : placeholderPageGeometry();
     }
 
     FS_RECTF visible{};
@@ -450,7 +451,13 @@ PageGeometry PdfiumDocument::pageGeometry(int pageIndex) const {
         geometry.rotation = FPDFPage_GetRotation(page);
     }
     FPDF_ClosePage(page);
-    return valid && geometry.isValid() ? geometry : invalid;
+    if (valid && geometry.isValid()) {
+        return geometry;
+    }
+    FS_SIZEF size{0.0f, 0.0f};
+    return FPDF_GetPageSizeByIndexF(m_doc.get(), pageIndex, &size)
+        ? placeholderPageGeometry(size.width, size.height)
+        : placeholderPageGeometry();
 }
 
 std::unique_ptr<IPage> PdfiumDocument::getPage(int pageIndex) {

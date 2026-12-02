@@ -31,6 +31,7 @@ struct PageGeometry {
     double mediaRight{612.0};
     double mediaTop{792.0};
     int rotation{0};
+    bool isPlaceholder{false};
 
     double widthPoints() const noexcept { return right - left; }
     double heightPoints() const noexcept { return top - bottom; }
@@ -59,6 +60,19 @@ struct PageGeometry {
                right <= mediaRight && top <= mediaTop;
     }
 };
+
+inline PageGeometry placeholderPageGeometry(double width = 612.0, double height = 792.0) noexcept {
+    constexpr double kMaxExtent = 1.0e6;
+    PageGeometry geometry;
+    if (std::isfinite(width) && std::isfinite(height) &&
+        width > 0.0 && height > 0.0 &&
+        width <= kMaxExtent && height <= kMaxExtent) {
+        geometry.right = geometry.mediaRight = width;
+        geometry.top = geometry.mediaTop = height;
+    }
+    geometry.isPlaceholder = true;
+    return geometry;
+}
 
 inline bool displayToUser(const PageGeometry& geometry, PagePoint display, PagePoint& user) noexcept {
     if (!geometry.isValid() || !std::isfinite(display.x) || !std::isfinite(display.y)) {

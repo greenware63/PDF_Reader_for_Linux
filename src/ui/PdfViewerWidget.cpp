@@ -1580,6 +1580,11 @@ void PdfViewerWidget::paintEvent(QPaintEvent* /*event*/) {
             static_cast<qreal>(t.tileHeight)
         );
 
+        if (layout().getPageLayout(t.pageIndex).geometry.isPlaceholder) {
+            drawErrorPlaceholder(painter, tileRect);
+            continue;
+        }
+
         std::optional<pdf::PixelBuffer> cachedBuf;
         auto action = m_tileController.evaluateVisibleTile(
             key, t, tileVpX, tileVpY, vpCenterX, vpCenterY,
@@ -2021,7 +2026,6 @@ bool PdfViewerWidget::addFileAttachmentAnnotation(int pageIndex, double userX, d
     }
 
     const auto& pl = layout().getPageLayout(pageIndex);
-    const QSizeF pageSize(pl.geometry.widthPoints(), pl.geometry.heightPoints());
 
     const auto built = ViewerAnnotationBuilder::buildFileAttachment(
         pageIndex, userX, userY, fileName, data, colorArgb, pl.geometry);
