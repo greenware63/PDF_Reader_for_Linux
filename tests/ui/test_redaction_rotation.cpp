@@ -23,17 +23,28 @@
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QFileDialog>
 #include <QFile>
 #include <QImage>
+#include <QContextMenuEvent>
+#include <QInputDialog>
+#include <QLineF>
+#include <QLineEdit>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QThread>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -270,9 +281,14 @@ bool runCase(const QString& samplePdf, const IRect& srcInk, int rot, Mode mode, 
 
 int main(int argc, char** argv) {
     const testsupport::IsolatedUserSettings isolatedSettings; // never touch the real ~/.config/PDFReader
+    std::cout.setf(std::ios::unitbuf);
+    std::cerr.setf(std::ios::unitbuf);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     const QString sample = (argc > 1) ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("sample.pdf");
 
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) { std::cerr << "[FAIL] no temp dir\n"; return 1; }
     const bool required = std::getenv("REDACT_REQUIRE_WITNESSES") && std::string(std::getenv("REDACT_REQUIRE_WITNESSES")) == "1";
     if (!haveTool(QStringLiteral("pdftoppm"))) {
         if (required) {
@@ -282,9 +298,6 @@ int main(int argc, char** argv) {
         std::cout << "Skipped: pdftoppm witness not installed\n";
         return 0;
     }
-
-    QTemporaryDir tmp;
-    if (!tmp.isValid()) { std::cerr << "[FAIL] no temp dir\n"; return 1; }
 
     QImage src;
     if (!render72(sample, tmp.path() + QStringLiteral("/src"), src)) { std::cerr << "[FAIL] cannot render source\n"; return 1; }

@@ -278,6 +278,13 @@ OpenResult RenderWorker::openDocumentSync(int64_t documentId, const std::string&
                 promise->set_value(std::move(result));
                 return;
             }
+            const int newPageCount = newDoc->pageCount();
+            result.pageGeometries.reserve(newPageCount);
+            for (int i = 0; i < newPageCount; ++i) {
+                const auto geometry = newDoc->pageGeometry(i);
+                result.pageGeometries.push_back(
+                    geometry.isValid() ? geometry : placeholderPageGeometry());
+            }
 
             // Success: safely replace active document and active ID, and purge worker page cache on worker thread
             {
@@ -294,11 +301,7 @@ OpenResult RenderWorker::openDocumentSync(int64_t documentId, const std::string&
             m_workerDocument = std::move(newDoc);
 
             result.error = DocumentError::None;
-            result.pageCount = m_workerDocument->pageCount();
-            result.pageSizes.reserve(result.pageCount);
-            for (int i = 0; i < result.pageCount; ++i) {
-                result.pageSizes.push_back(m_workerDocument->pageSizePoints(i));
-            }
+            result.pageCount = newPageCount;
             result.pageLabels = m_workerDocument->getPageLabels();
             promise->set_value(std::move(result));
         }});
@@ -347,6 +350,13 @@ void RenderWorker::openDocumentAsync(int64_t documentId, const std::string& file
                 Q_EMIT documentOpened(documentId, result);
                 return;
             }
+            const int newPageCount = newDoc->pageCount();
+            result.pageGeometries.reserve(newPageCount);
+            for (int i = 0; i < newPageCount; ++i) {
+                const auto geometry = newDoc->pageGeometry(i);
+                result.pageGeometries.push_back(
+                    geometry.isValid() ? geometry : placeholderPageGeometry());
+            }
 
             // Load succeeded: atomically switch active document and flush obsolete render requests
             {
@@ -365,11 +375,7 @@ void RenderWorker::openDocumentAsync(int64_t documentId, const std::string& file
             m_workerDocument = std::move(newDoc);
 
             result.error = DocumentError::None;
-            result.pageCount = m_workerDocument->pageCount();
-            result.pageSizes.reserve(result.pageCount);
-            for (int i = 0; i < result.pageCount; ++i) {
-                result.pageSizes.push_back(m_workerDocument->pageSizePoints(i));
-            }
+            result.pageCount = newPageCount;
             result.pageLabels = m_workerDocument->getPageLabels();
             Q_EMIT documentOpened(documentId, result);
         }});

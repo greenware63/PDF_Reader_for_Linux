@@ -11,9 +11,25 @@ void DocumentLayout::setPageSizes(const std::vector<std::pair<double, double>>& 
         page.pageIndex = static_cast<int>(i);
         page.widthPoints = pageSizePoints[i].first;
         page.heightPoints = pageSizePoints[i].second;
+        page.geometry.right = page.geometry.mediaRight = page.widthPoints;
+        page.geometry.top = page.geometry.mediaTop = page.heightPoints;
         m_pages.push_back(page);
     }
 
+    updateLayout(m_scale, m_dpr, m_viewportWidth, m_pageGap, m_horizontalMargin);
+}
+
+void DocumentLayout::setPageGeometries(const std::vector<pdf::PageGeometry>& pageGeometries) {
+    m_pages.clear();
+    m_pages.reserve(pageGeometries.size());
+    for (size_t i = 0; i < pageGeometries.size(); ++i) {
+        PageLayout page;
+        page.pageIndex = static_cast<int>(i);
+        page.geometry = pageGeometries[i];
+        page.widthPoints = page.geometry.displayWidthPoints();
+        page.heightPoints = page.geometry.displayHeightPoints();
+        m_pages.push_back(page);
+    }
     updateLayout(m_scale, m_dpr, m_viewportWidth, m_pageGap, m_horizontalMargin);
 }
 
@@ -417,27 +433,19 @@ bool DocumentLayout::documentToPagePoints(int pageIndex, int64_t docX, int64_t d
     const double dispX = static_cast<double>(docX - p.leftPixel) / effScale;
     const double dispY = static_cast<double>(docY - p.topPixel) / effScale;
 
-    const double W = (p.widthPoints > 0.0) ? p.widthPoints : DEFAULT_PLACEHOLDER_WIDTH_POINTS;
-    const double H = (p.heightPoints > 0.0) ? p.heightPoints : DEFAULT_PLACEHOLDER_HEIGHT_POINTS;
-
-    switch (m_rotation) {
-        case 90:
-            outPageX = dispY;
-            outPageY = H - dispX;
-            break;
-        case 180:
-            outPageX = W - dispX;
-            outPageY = H - dispY;
-            break;
-        case 270:
-            outPageX = W - dispY;
-            outPageY = dispX;
-            break;
-        default:
-            outPageX = dispX;
-            outPageY = dispY;
-            break;
+    pdf::PageGeometry geometry = p.geometry;
+    if (!geometry.isValid()) {
+        const double width = (p.widthPoints > 0.0) ? p.widthPoints : DEFAULT_PLACEHOLDER_WIDTH_POINTS;
+        const double height = (p.heightPoints > 0.0) ? p.heightPoints : DEFAULT_PLACEHOLDER_HEIGHT_POINTS;
+        geometry = {0.0, 0.0, width, height, 0.0, 0.0, width, height, 0};
     }
+    pdf::PagePoint baseDisplay;
+    if (!pdf::unrotateDisplayPointForView(geometry, {dispX, dispY}, m_rotation,
+                                          baseDisplay)) {
+        return false;
+    }
+    outPageX = baseDisplay.x;
+    outPageY = baseDisplay.y;
     return true;
 }
 
@@ -447,32 +455,23 @@ bool DocumentLayout::pagePointsToDocument(int pageIndex, double pageX, double pa
     }
     const auto& p = m_pages[pageIndex];
     const double effScale = m_scale * m_dpr;
-
-    const double W = (p.widthPoints > 0.0) ? p.widthPoints : DEFAULT_PLACEHOLDER_WIDTH_POINTS;
-    const double H = (p.heightPoints > 0.0) ? p.heightPoints : DEFAULT_PLACEHOLDER_HEIGHT_POINTS;
-
-    double dispX = pageX;
-    double dispY = pageY;
-
-    switch (m_rotation) {
-        case 90:
-            dispX = H - pageY;
-            dispY = pageX;
-            break;
-        case 180:
-            dispX = W - pageX;
-            dispY = H - pageY;
-            break;
-        case 270:
-            dispX = pageY;
-            dispY = W - pageX;
-            break;
-        default:
-            break;
+    if (effScale <= 0.0) {
+        return false;
     }
 
-    outDocX = p.leftPixel + static_cast<int64_t>(std::round(dispX * effScale));
-    outDocY = p.topPixel + static_cast<int64_t>(std::round(dispY * effScale));
+    pdf::PageGeometry geometry = p.geometry;
+    if (!geometry.isValid()) {
+        const double width = (p.widthPoints > 0.0) ? p.widthPoints : DEFAULT_PLACEHOLDER_WIDTH_POINTS;
+        const double height = (p.heightPoints > 0.0) ? p.heightPoints : DEFAULT_PLACEHOLDER_HEIGHT_POINTS;
+        geometry = {0.0, 0.0, width, height, 0.0, 0.0, width, height, 0};
+    }
+    pdf::PagePoint rotatedDisplay;
+    if (!pdf::rotateDisplayPointForView(geometry, {pageX, pageY}, m_rotation,
+                                        rotatedDisplay)) {
+        return false;
+    }
+    outDocX = p.leftPixel + static_cast<int64_t>(std::round(rotatedDisplay.x * effScale));
+    outDocY = p.topPixel + static_cast<int64_t>(std::round(rotatedDisplay.y * effScale));
     return true;
 }
 

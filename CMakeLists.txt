@@ -436,6 +436,59 @@ target_link_libraries(test_redaction_rotation PRIVATE
     pdf_ipc
 )
 
+# Page-origin correctness, converter round trips, and PDFium mapping oracle.
+add_executable(test_page_geometry
+    tests/ui/test_page_geometry.cpp
+    tests/ui/test_page_geometry_cases.cpp
+    src/ui/ColorMode.h
+    src/ui/FindBar.h
+    src/ui/FindBar.cpp
+    src/ui/ThumbnailListWidget.h
+    src/ui/ThumbnailListWidget.cpp
+    src/ui/SearchResultsWidget.h
+    src/ui/SearchResultsWidget.cpp
+    src/ui/PageOrganizePlan.h
+    src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
+    src/ui/OrganizePagesDialog.h
+    src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
+    src/ui/FreeTextLayout.h
+    src/ui/FreeTextLayout.cpp
+    src/ui/ViewerLayoutController.h
+    src/ui/ViewerLayoutController.cpp
+    src/ui/ViewerTileController.h
+    src/ui/ViewerTileController.cpp
+    src/ui/ViewerSelectionController.h
+    src/ui/ViewerSelectionController.cpp
+    src/ui/ViewerSearchController.h
+    src/ui/ViewerSearchController.cpp
+    src/ui/ViewerRedactionController.h
+    src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerInkController.cpp
+    src/ui/ViewerAnnotationBuilder.h
+    src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/PdfViewerWidget.cpp
+)
+target_include_directories(test_page_geometry PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+)
+target_link_libraries(test_page_geometry PRIVATE
+    Qt6::Widgets
+    Qt6::PrintSupport
+    pdf_engine
+    pdf_ipc
+)
+add_dependencies(test_page_geometry pdf_worker)
+
 # Unit tests for the redaction save guards (never overwrite the source; atomic all-or-nothing write).
 add_executable(test_redaction_file_safety
     tests/ui/test_redaction_file_safety.cpp
@@ -733,6 +786,10 @@ add_test(
     COMMAND test_redaction_rotation "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
 )
 add_test(
+    NAME PageGeometryTestSuite
+    COMMAND test_page_geometry
+)
+add_test(
     NAME RedactionFileSafetyTestSuite
     COMMAND test_redaction_file_safety
 )
@@ -783,6 +840,9 @@ if(WIN32)
     set_tests_properties(RedactionRotationTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
     )
+    set_tests_properties(PageGeometryTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
+    )
     set_tests_properties(RedactionFileSafetyTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR}"
     )
@@ -808,6 +868,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
     target_link_options(test_hostile_forms PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(fuzz_ipc_messages PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_redaction_rotation PRIVATE -Wl,--allow-multiple-definition)
+    target_link_options(test_page_geometry PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_viewer_characterization PRIVATE -Wl,--allow-multiple-definition)
 endif()
 
@@ -843,6 +904,12 @@ if(WIN32)
             "$<TARGET_FILE_DIR:test_redaction_rotation>"
         COMMENT "Deploying pdfium.dll next to test_redaction_rotation"
     )
+    add_custom_command(TARGET test_page_geometry POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${pdfium_binaries_SOURCE_DIR}/bin/pdfium.dll"
+            "$<TARGET_FILE_DIR:test_page_geometry>"
+        COMMENT "Deploying pdfium.dll next to test_page_geometry"
+    )
     add_custom_command(TARGET pdf_worker POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${pdfium_binaries_SOURCE_DIR}/bin/pdfium.dll"
@@ -867,6 +934,10 @@ elseif(UNIX AND NOT APPLE)
         INSTALL_RPATH "$ORIGIN/../lib"
     )
     set_target_properties(test_redaction_rotation PROPERTIES
+        BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
+        INSTALL_RPATH "$ORIGIN/../lib"
+    )
+    set_target_properties(test_page_geometry PROPERTIES
         BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
         INSTALL_RPATH "$ORIGIN/../lib"
     )

@@ -5,6 +5,7 @@
 #include <utility>
 #include <algorithm>
 #include <cmath>
+#include "engine/PageGeometry.h"
 
 namespace layout {
 
@@ -86,6 +87,7 @@ struct PageLayout {
     int64_t rowBottomPixel{0}; // Bottom edge of the row this page sits in (non-decreasing over page index)
     double widthPoints{0.0};
     double heightPoints{0.0};
+    pdf::PageGeometry geometry;
 
     int64_t rightPixel() const { return leftPixel + widthPixel; }
     int64_t bottomPixel() const { return topPixel + heightPixel; }
@@ -137,6 +139,7 @@ public:
      * @brief Initializes the document layout with page dimensions in PDF points.
      */
     void setPageSizes(const std::vector<std::pair<double, double>>& pageSizePoints);
+    void setPageGeometries(const std::vector<pdf::PageGeometry>& pageGeometries);
 
     /**
      * @brief Recomputes 64-bit pixel layout when scale, device pixel ratio, or viewport width changes.

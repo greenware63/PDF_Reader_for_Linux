@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/IPage.h"
+#include "engine/PageGeometry.h"
 #include <fpdfview.h>
 #include <fpdf_formfill.h>
 #include <memory>
@@ -26,7 +27,7 @@ public:
     PdfiumPage(DocumentHandle doc, int pageIndex, std::shared_ptr<FormEnv> form = nullptr);
     ~PdfiumPage() override;
 
-    bool isValid() const { return m_page != nullptr; }
+    bool isValid() const { return m_page != nullptr && m_geometry.isValid(); }
     int pageIndex() const override { return m_pageIndex; }
     double widthPoints() const override { return m_width; }
     double heightPoints() const override { return m_height; }
@@ -67,6 +68,7 @@ private:
     int m_pageIndex{0};
     double m_width{0.0};
     double m_height{0.0};
+    PageGeometry m_geometry{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0};
 };
 
 } // namespace pdf

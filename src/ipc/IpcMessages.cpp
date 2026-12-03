@@ -6,6 +6,7 @@ namespace pdf {
 namespace {
 
 constexpr quint32 MAX_PAGE_COUNT = 100000;
+constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 69;
 constexpr quint32 MAX_OUTLINE_ITEMS = 10000;
 constexpr quint32 MAX_PAGE_CHARACTERS = 4000000;
 constexpr quint32 IPC_MAX_SEARCH_MATCHES = 10000;
@@ -53,9 +54,12 @@ QDataStream& operator>>(QDataStream& in, DocumentError& err) {
 QDataStream& operator<<(QDataStream& out, const OpenResult& res) {
     out << res.error;
     out << static_cast<qint32>(res.pageCount);
-    out << static_cast<quint32>(res.pageSizes.size());
-    for (const auto& size : res.pageSizes) {
-        out << size.first << size.second;
+    out << static_cast<quint32>(res.pageGeometries.size());
+    for (const auto& geometry : res.pageGeometries) {
+        out << geometry.left << geometry.bottom << geometry.right << geometry.top
+            << geometry.mediaLeft << geometry.mediaBottom << geometry.mediaRight << geometry.mediaTop;
+        out << static_cast<qint32>(geometry.rotation)
+            << static_cast<quint8>(geometry.isPlaceholder ? 1 : 0);
     }
     out << static_cast<quint32>(res.pageLabels.size());
     for (const auto& label : res.pageLabels) {
@@ -69,17 +73,42 @@ QDataStream& operator>>(QDataStream& in, OpenResult& res) {
     qint32 count = 0;
     in >> count;
     res.pageCount = count;
-    quint32 sizeCount = 0;
-    in >> sizeCount;
-    res.pageSizes.clear();
-    if (!validateCollection(in, sizeCount, MAX_PAGE_COUNT, 16)) {
+    if (count < 0 || static_cast<quint32>(count) > MAX_PAGE_COUNT) {
+        in.setStatus(QDataStream::ReadCorruptData);
         return in;
     }
-    res.pageSizes.reserve(sizeCount);
+    quint32 sizeCount = 0;
+    in >> sizeCount;
+    res.pageGeometries.clear();
+    if (sizeCount != static_cast<quint32>(count)) {
+        in.setStatus(QDataStream::ReadCorruptData);
+        return in;
+    }
+    if (!validateCollection(in, sizeCount, MAX_PAGE_COUNT, MIN_PAGE_GEOMETRY_BYTES)) {
+        return in;
+    }
+    res.pageGeometries.reserve(sizeCount);
     for (quint32 i = 0; i < sizeCount; ++i) {
-        double w = 0.0, h = 0.0;
-        in >> w >> h;
-        res.pageSizes.emplace_back(w, h);
+        PageGeometry geometry;
+        qint32 rotation = 0;
+        quint8 isPlaceholder = 0;
+        in >> geometry.left >> geometry.bottom >> geometry.right >> geometry.top
+           >> geometry.mediaLeft >> geometry.mediaBottom >> geometry.mediaRight >> geometry.mediaTop
+           >> rotation >> isPlaceholder;
+        if (in.status() != QDataStream::Ok) {
+            return in;
+        }
+        if (isPlaceholder > 1) {
+            in.setStatus(QDataStream::ReadCorruptData);
+            return in;
+        }
+        geometry.rotation = rotation;
+        geometry.isPlaceholder = isPlaceholder != 0;
+        if (!geometry.isValid()) {
+            in.setStatus(QDataStream::ReadCorruptData);
+            return in;
+        }
+        res.pageGeometries.push_back(geometry);
     }
     quint32 labelCount = 0;
     in >> labelCount;

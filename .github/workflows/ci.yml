@@ -181,3 +181,6 @@ jobs:
 
       - name: Check docs for line-number citations
         run: python3 scripts/check_docs.py
+
+      - name: Check page geometry conversions
+        run: python3 scripts/check_page_geometry_conversions.py

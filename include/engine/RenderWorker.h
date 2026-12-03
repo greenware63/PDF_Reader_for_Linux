@@ -22,6 +22,7 @@
 #include "engine/FormFieldTypes.h"
 #include "engine/PixelBuffer.h"
 #include "engine/PageText.h"
+#include "engine/PageGeometry.h"
 #include "engine/SearchTypes.h"
 #include "cache/TileCache.h"
 #include "ipc/IpcProtocol.h"
@@ -48,7 +49,7 @@ struct TileRenderRequest {
 struct OpenResult {
     DocumentError error{DocumentError::None};
     int pageCount{0};
-    std::vector<std::pair<double, double>> pageSizes;
+    std::vector<PageGeometry> pageGeometries;
     std::vector<std::string> pageLabels;
 };
 

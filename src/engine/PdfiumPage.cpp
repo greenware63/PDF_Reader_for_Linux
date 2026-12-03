@@ -4,6 +4,7 @@
 #include <fpdf_text.h>
 #include <fpdf_annot.h>
 #include <fpdf_edit.h>
+#include <fpdf_transformpage.h>
 #include <fpdf_doc.h>
 #include <fpdf_attachment.h>
 #include <fpdf_flatten.h>
@@ -178,8 +179,29 @@ PdfiumPage::PdfiumPage(DocumentHandle doc, int pageIndex, std::shared_ptr<FormEn
             FORM_OnAfterLoadPage(m_page, m_form->handle);
         }
         if (m_page) {
-            m_width = FPDF_GetPageWidthF(m_page);
-            m_height = FPDF_GetPageHeightF(m_page);
+            FS_RECTF visible{};
+            float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
+            if (FPDF_GetPageBoundingBox(m_page, &visible) &&
+                FPDFPage_GetMediaBox(m_page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop)) {
+                m_geometry.left = visible.left;
+                m_geometry.bottom = visible.bottom;
+                m_geometry.right = visible.right;
+                m_geometry.top = visible.top;
+                m_geometry.mediaLeft = mediaLeft;
+                m_geometry.mediaBottom = mediaBottom;
+                m_geometry.mediaRight = mediaRight;
+                m_geometry.mediaTop = mediaTop;
+                m_geometry.rotation = FPDFPage_GetRotation(m_page);
+            }
+            if (m_geometry.isValid()) {
+                m_width = m_geometry.displayWidthPoints();
+                m_height = m_geometry.displayHeightPoints();
+            } else {
+                const auto placeholder = placeholderPageGeometry(
+                    FPDF_GetPageWidthF(m_page), FPDF_GetPageHeightF(m_page));
+                m_width = placeholder.displayWidthPoints();
+                m_height = placeholder.displayHeightPoints();
+            }
         }
     }
 }
@@ -442,31 +464,22 @@ PageText PdfiumPage::extractText() {
         result.text.assign(reinterpret_cast<const char16_t*>(buffer.data()), extracted - 1);
     }
 
-    // FPDFText_GetCharBox() reports boxes in PDF user space (bottom-left origin, unrotated, and offset by
-    // the page's crop box origin). The page is rendered through FPDF_RenderPageBitmap, which applies the
-    // crop box and /Rotate, so convert with the same transform: FPDF_PageToDevice() at 1 device pixel per
-    // point yields top-down coordinates that match the rendered page for any crop box and rotation.
-    // FPDF_PageToDevice returns integers, so use a device rect of 16 pixels per point (1/16 pt resolution)
-    // and scale the results back to points.
-    constexpr double DEVICE_PIXELS_PER_POINT = 16.0;
-    const int devW = std::max(1, static_cast<int>(std::lround(m_width * DEVICE_PIXELS_PER_POINT)));
-    const int devH = std::max(1, static_cast<int>(std::lround(m_height * DEVICE_PIXELS_PER_POINT)));
-    const double sx = m_width / devW;
-    const double sy = m_height / devH;
     auto userRectToTopDown = [&](double l, double r, double b, double t, PageCharBox& out) -> bool {
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        FPDF_PageToDevice(m_page, 0, 0, devW, devH, 0, l, b, &x0, &y0);
-        FPDF_PageToDevice(m_page, 0, 0, devW, devH, 0, r, t, &x1, &y1);
         out.userSpaceLeft = static_cast<float>(std::min(l, r));
         out.userSpaceRight = static_cast<float>(std::max(l, r));
         out.userSpaceBottom = static_cast<float>(std::min(b, t));
         out.userSpaceTop = static_cast<float>(std::max(b, t));
         out.hasUserSpaceBox = out.userSpaceRight > out.userSpaceLeft && out.userSpaceTop > out.userSpaceBottom;
-        out.left = std::min(x0, x1) * sx;
-        out.right = std::max(x0, x1) * sx;
-        out.top = std::min(y0, y1) * sy;
-        out.bottom = std::max(y0, y1) * sy;
-        return true;
+        PageRect display;
+        if (!userToDisplay(m_geometry, PageRect{out.userSpaceLeft, out.userSpaceBottom,
+                                                 out.userSpaceRight, out.userSpaceTop}, display)) {
+            return false;
+        }
+        out.left = display.left;
+        out.right = display.right;
+        out.top = display.top;
+        out.bottom = display.bottom;
+        return out.isValid();
     };
 
     for (int i = 0; i < count; ++i) {
