@@ -489,6 +489,15 @@ target_link_libraries(test_page_geometry PRIVATE
 )
 add_dependencies(test_page_geometry pdf_worker)
 
+# Persistent page crop/rotation geometry conversions.
+add_executable(test_page_crop
+    tests/ui/test_page_crop.cpp
+)
+target_include_directories(test_page_crop PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(test_page_crop PRIVATE Qt6::Core)
+
 # Unit tests for the redaction save guards (never overwrite the source; atomic all-or-nothing write).
 add_executable(test_redaction_file_safety
     tests/ui/test_redaction_file_safety.cpp
@@ -788,6 +797,10 @@ add_test(
 add_test(
     NAME PageGeometryTestSuite
     COMMAND test_page_geometry
+)
+add_test(
+    NAME PageCropTestSuite
+    COMMAND test_page_crop
 )
 add_test(
     NAME RedactionFileSafetyTestSuite
