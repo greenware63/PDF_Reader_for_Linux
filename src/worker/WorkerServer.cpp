@@ -44,6 +44,7 @@ bool isRequestType(uint32_t type) {
         case ipc::MessageType::SetFormFieldTextRequest:
         case ipc::MessageType::ToggleFormFieldRequest:
         case ipc::MessageType::SetFormFieldChoiceRequest:
+        case ipc::MessageType::SetPageGeometryRequest:
         case ipc::MessageType::HitTestAnnotationRequest:
         case ipc::MessageType::AddAnnotationRequest:
         case ipc::MessageType::RemoveAnnotationRequest:
@@ -754,6 +755,23 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
             } else {
                 onFormFieldChoiceFailed(req.documentId, req.pageIndex, req.fieldName, req.controlIndex, QStringLiteral("Malformed SetFormFieldChoiceRequest"));
             }
+            break;
+        }
+
+        case ipc::MessageType::SetPageGeometryRequest: {
+            ipc::SetPageGeometryRequest req;
+            if (!ipc::deserialize(payload, req)) {
+                ipc::SetPageGeometryResponse failed;
+                failed.pageIndex = -1;
+                failed.errorMessage = QStringLiteral("Malformed SetPageGeometryRequest");
+                sendPacket(ipc::MessageType::SetPageGeometryResponse, ipc::serialize(failed));
+                break;
+            }
+            ipc::SetPageGeometryResponse response =
+                m_engineWorker.setPageGeometrySync(req.documentId, req.pageIndex,
+                                                   req.action, req.rotationDegrees,
+                                                   req.cropBox);
+            sendPacket(ipc::MessageType::SetPageGeometryResponse, ipc::serialize(response));
             break;
         }
 

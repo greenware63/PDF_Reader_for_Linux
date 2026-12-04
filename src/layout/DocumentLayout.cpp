@@ -33,6 +33,19 @@ void DocumentLayout::setPageGeometries(const std::vector<pdf::PageGeometry>& pag
     updateLayout(m_scale, m_dpr, m_viewportWidth, m_pageGap, m_horizontalMargin);
 }
 
+bool DocumentLayout::setPageGeometry(int pageIndex, const pdf::PageGeometry& geometry) {
+    if (pageIndex < 0 || static_cast<size_t>(pageIndex) >= m_pages.size() ||
+        !geometry.isValid()) {
+        return false;
+    }
+    PageLayout& page = m_pages[static_cast<size_t>(pageIndex)];
+    page.geometry = geometry;
+    page.widthPoints = geometry.displayWidthPoints();
+    page.heightPoints = geometry.displayHeightPoints();
+    updateLayout(m_scale, m_dpr, m_viewportWidth, m_pageGap, m_horizontalMargin);
+    return true;
+}
+
 void DocumentLayout::updateLayout(double scale, double dpr, int64_t viewportWidth,
                                   int64_t pageGapPixels, int64_t horizontalMarginPixels) {
     m_scale = (scale > 0.0) ? scale : 1.0;

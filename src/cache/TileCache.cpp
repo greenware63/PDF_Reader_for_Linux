@@ -183,38 +183,60 @@ bool TileCache::isPinned(const TileKey& key) const {
     return m_pinnedSet.find(key) != m_pinnedSet.end();
 }
 
-void TileCache::invalidateDocument(int64_t documentId) {
-    auto it = m_lruList.begin();
-    while (it != m_lruList.end()) {
-        if (it->documentId == documentId) {
-            auto mapIt = m_cacheMap.find(*it);
-            if (mapIt != m_cacheMap.end()) {
-                m_currentBytes -= mapIt->second.entry.bytesUsed;
-                m_cacheMap.erase(mapIt);
+namespace {
+
+template <typename CacheMap, typename Predicate>
+void evictCacheWhere(std::list<TileKey>& lruList,
+                     CacheMap& cacheMap,
+                     size_t& currentBytes,
+                     std::unordered_set<TileKey, TileKeyHash>& pinnedSet,
+                     std::unordered_map<TileKey, int, TileKeyHash>& failHistory,
+                     Predicate matches) {
+    auto it = lruList.begin();
+    while (it != lruList.end()) {
+        if (matches(*it)) {
+            auto mapIt = cacheMap.find(*it);
+            if (mapIt != cacheMap.end()) {
+                currentBytes -= mapIt->second.entry.bytesUsed;
+                cacheMap.erase(mapIt);
             }
-            it = m_lruList.erase(it);
+            it = lruList.erase(it);
         } else {
             ++it;
         }
     }
 
-    // Drop any pins associated with documentId
-    for (auto pinIt = m_pinnedSet.begin(); pinIt != m_pinnedSet.end(); ) {
-        if (pinIt->documentId == documentId) {
-            pinIt = m_pinnedSet.erase(pinIt);
+    for (auto pinIt = pinnedSet.begin(); pinIt != pinnedSet.end(); ) {
+        if (matches(*pinIt)) {
+            pinIt = pinnedSet.erase(pinIt);
         } else {
             ++pinIt;
         }
     }
 
-    // Drop failure history associated with documentId
-    for (auto failIt = m_failHistory.begin(); failIt != m_failHistory.end(); ) {
-        if (failIt->first.documentId == documentId) {
-            failIt = m_failHistory.erase(failIt);
+    for (auto failIt = failHistory.begin(); failIt != failHistory.end(); ) {
+        if (matches(failIt->first)) {
+            failIt = failHistory.erase(failIt);
         } else {
             ++failIt;
         }
     }
+}
+
+} // namespace
+
+void TileCache::invalidateDocument(int64_t documentId) {
+    evictCacheWhere(m_lruList, m_cacheMap, m_currentBytes, m_pinnedSet, m_failHistory,
+                    [documentId](const TileKey& key) {
+                        return key.documentId == documentId;
+                    });
+}
+
+void TileCache::invalidatePage(int64_t documentId, int pageIndex) {
+    evictCacheWhere(m_lruList, m_cacheMap, m_currentBytes, m_pinnedSet, m_failHistory,
+                    [documentId, pageIndex](const TileKey& key) {
+                        return key.documentId == documentId && key.pageIndex == pageIndex;
+                    });
 }
 
 void TileCache::setByteBudget(size_t maxBytes) {

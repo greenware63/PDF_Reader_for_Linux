@@ -4,6 +4,7 @@
 #include <vector>
 #include <cstdint>
 #include "engine/AnnotationTypes.h"
+#include "engine/PageGeometry.h"
 
 namespace pdf::ipc {
 class WorkerClient;
@@ -17,7 +18,9 @@ enum class EditCommandType {
     ModifyAnnotation,
     SetFormFieldText,
     ToggleFormField,
-    SetFormFieldChoice
+    SetFormFieldChoice,
+    RotatePage,
+    SetPageCrop
 };
 
 struct EditCommand {
@@ -41,6 +44,12 @@ struct EditCommand {
     int priorCheckedControlIndex{-1};
     std::vector<int> choiceBefore;
     std::vector<int> choiceAfter;
+    int rotationBefore{0};
+    int rotationAfter{0};
+    PageRect cropBefore;
+    PageRect cropAfter;
+    bool hadExplicitCropBefore{false};
+    bool hadExplicitCropAfter{false};
 };
 
 /// One operation to apply to a worker document so that it matches the log's current state.
@@ -50,7 +59,9 @@ struct EditOp {
         RemoveAnnotation,
         SetFormFieldText,
         ToggleFormField,
-        SetFormFieldChoice
+        SetFormFieldChoice,
+        SetPageRotation,
+        SetPageCrop
     };
     Kind kind{Kind::AddAnnotation};
     bool add{true};          // backward-compat: true for add annotation, false for remove
@@ -66,6 +77,9 @@ struct EditOp {
     bool checked{false};
     std::vector<int> selectedIndices;
     int priorCheckedControlIndex{-1};
+    int rotation{0};
+    PageRect cropBox;
+    bool resetCrop{false};
 };
 
 class EditLog : public QObject {
@@ -87,6 +101,9 @@ public:
                                    bool before, bool after, int priorCheckedControlIndex = -1);
     uint64_t recordSetFormFieldChoice(int pageIndex, const QString& fieldName, int controlIndex,
                                       const std::vector<int>& before, const std::vector<int>& after);
+    uint64_t recordRotatePage(int pageIndex, int before, int after);
+    uint64_t recordSetPageCrop(int pageIndex, const PageRect& before, const PageRect& after,
+                               bool hadExplicitCropBefore, bool hadExplicitCropAfter);
 
     bool canUndo() const;
     bool canRedo() const;

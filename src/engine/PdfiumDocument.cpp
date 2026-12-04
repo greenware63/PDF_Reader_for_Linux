@@ -1,4 +1,6 @@
 #include "PdfiumDocument.h"
+#include "PdfiumPageGeometry.h"
+#include "engine/PageCrop.h"
 #include <fpdf_doc.h>
 #include <fpdf_annot.h>
 #include <fpdf_edit.h>
@@ -434,30 +436,75 @@ PageGeometry PdfiumDocument::pageGeometry(int pageIndex) const {
             : placeholderPageGeometry();
     }
 
-    FS_RECTF visible{};
     PageGeometry geometry;
-    float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
-    const bool valid = FPDF_GetPageBoundingBox(page, &visible) &&
-                       FPDFPage_GetMediaBox(page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop);
-    if (valid) {
-        geometry.left = visible.left;
-        geometry.bottom = visible.bottom;
-        geometry.right = visible.right;
-        geometry.top = visible.top;
-        geometry.mediaLeft = mediaLeft;
-        geometry.mediaBottom = mediaBottom;
-        geometry.mediaRight = mediaRight;
-        geometry.mediaTop = mediaTop;
-        geometry.rotation = FPDFPage_GetRotation(page);
-    }
+    const bool valid = readPdfiumPageGeometry(page, geometry, m_doc.get(), pageIndex, true);
     FPDF_ClosePage(page);
-    if (valid && geometry.isValid()) {
+    if (valid) {
         return geometry;
     }
     FS_SIZEF size{0.0f, 0.0f};
     return FPDF_GetPageSizeByIndexF(m_doc.get(), pageIndex, &size)
         ? placeholderPageGeometry(size.width, size.height)
         : placeholderPageGeometry();
+}
+
+bool PdfiumDocument::setPageRotation(int pageIndex, int rotationDegrees) {
+    if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
+        return false;
+    }
+    int quarterTurn = -1;
+    switch (rotationDegrees) {
+        case 0: quarterTurn = 0; break;
+        case 90: quarterTurn = 1; break;
+        case 180: quarterTurn = 2; break;
+        case 270: quarterTurn = 3; break;
+        default: return false;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
+    if (m_form && m_form->handle) {
+        FORM_ForceToKillFocus(m_form->handle);
+    }
+    FPDF_PAGE page = FPDF_LoadPage(m_doc.get(), pageIndex);
+    if (!page) {
+        return false;
+    }
+    const PageGeometry geometry = pageGeometry(pageIndex);
+    if (!geometry.isValid() || geometry.isPlaceholder) {
+        FPDF_ClosePage(page);
+        return false;
+    }
+    FPDFPage_SetRotation(page, quarterTurn);
+    FPDF_ClosePage(page);
+    return pageGeometry(pageIndex).isValid();
+}
+
+bool PdfiumDocument::setPageCropBox(int pageIndex, const PageRect& cropBox) {
+    if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
+    if (m_form && m_form->handle) {
+        FORM_ForceToKillFocus(m_form->handle);
+    }
+    FPDF_PAGE page = FPDF_LoadPage(m_doc.get(), pageIndex);
+    if (!page) {
+        return false;
+    }
+    const PageGeometry geometry = pageGeometry(pageIndex);
+    const float fLeft = static_cast<float>(cropBox.left);
+    const float fBottom = static_cast<float>(cropBox.bottom);
+    const float fRight = static_cast<float>(cropBox.right);
+    const float fTop = static_cast<float>(cropBox.top);
+    const PageRect floatCropBox{fLeft, fBottom, fRight, fTop};
+    if (!validateCropBoxInMediaBox(cropBox, geometry) ||
+        !validateCropBoxInMediaBox(floatCropBox, geometry)) {
+        FPDF_ClosePage(page);
+        return false;
+    }
+    FPDFPage_SetCropBox(page, fLeft, fBottom, fRight, fTop);
+    FPDF_ClosePage(page);
+    return pageGeometry(pageIndex).isValid();
 }
 
 std::unique_ptr<IPage> PdfiumDocument::getPage(int pageIndex) {
@@ -498,23 +545,9 @@ static bool getDisplayedYFraction(FPDF_DOCUMENT doc, int pageIndex, bool hasX, b
         }
 
         pdf::PageGeometry geometry;
-        float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
-        FS_RECTF visible{};
-        bool valid = FPDF_GetPageBoundingBox(page, &visible) &&
-                     FPDFPage_GetMediaBox(page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop);
-        if (valid) {
-            geometry.left = visible.left;
-            geometry.bottom = visible.bottom;
-            geometry.right = visible.right;
-            geometry.top = visible.top;
-            geometry.mediaLeft = mediaLeft;
-            geometry.mediaBottom = mediaBottom;
-            geometry.mediaRight = mediaRight;
-            geometry.mediaTop = mediaTop;
-            geometry.rotation = FPDFPage_GetRotation(page);
-        }
+        const bool valid = pdf::readPdfiumPageGeometry(page, geometry, doc, pageIndex, false);
         FPDF_ClosePage(page);
-        if (!valid || !geometry.isValid()) {
+        if (!valid) {
             return false;
         }
         geometryIt = state.pageGeometry.emplace(pageIndex, geometry).first;

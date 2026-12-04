@@ -27,6 +27,11 @@
 #include "cache/TileCache.h"
 #include "ipc/IpcProtocol.h"
 
+namespace pdf::ipc {
+struct SetPageGeometryResponse;
+enum class SetPageGeometryAction : uint32_t;
+}
+
 namespace pdf {
 
 namespace ipc {
@@ -178,6 +183,12 @@ public:
      */
     void requestSetFormFieldChoice(int64_t documentId, int pageIndex, const QString& fieldName, int controlIndex,
                                    const std::vector<int>& selectedIndices);
+
+    ipc::SetPageGeometryResponse setPageGeometrySync(int64_t documentId, int pageIndex,
+                                                ipc::SetPageGeometryAction action,
+                                                int rotationDegrees,
+                                                const PageRect& cropBox,
+                                                int timeoutMs = 10000);
 
     /**
      * @brief Requests hit-testing an annotation at the given coordinates on a page asynchronously.

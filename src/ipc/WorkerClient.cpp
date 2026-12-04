@@ -54,6 +54,7 @@ bool isKnownMessageType(uint32_t type) {
         case MessageType::SetFormFieldTextResponse:
         case MessageType::ToggleFormFieldResponse:
         case MessageType::SetFormFieldChoiceResponse:
+        case MessageType::SetPageGeometryResponse:
         case MessageType::HitTestAnnotationResponse:
         case MessageType::AddAnnotationResponse:
         case MessageType::RemoveAnnotationResponse:
@@ -795,6 +796,56 @@ SetFormFieldChoiceResponse WorkerClient::setFormFieldChoiceSync(int64_t document
     disconnect(setConn);
     disconnect(failConn);
     disconnect(workerFailConn);
+    return result;
+}
+
+SetPageGeometryResponse WorkerClient::setPageGeometrySync(
+    int64_t documentId, int pageIndex, SetPageGeometryAction action,
+    int rotationDegrees, const PageRect& cropBox, int timeoutMs) {
+    if (!ensureConnected()) {
+        SetPageGeometryResponse failed;
+        failed.documentId = documentId;
+        failed.pageIndex = pageIndex;
+        failed.errorMessage = QStringLiteral("Not connected");
+        return failed;
+    }
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    SetPageGeometryResponse result;
+    result.documentId = documentId;
+    result.pageIndex = pageIndex;
+
+    const auto setConn = connect(this, &WorkerClient::pageGeometrySet, &loop,
+        [&](int64_t docId, int pIdx, const PageGeometry& geometry) {
+            if (docId == documentId && pIdx == pageIndex) {
+                result.success = true;
+                result.geometry = geometry;
+                loop.quit();
+            }
+        });
+    const auto failConn = connect(this, &WorkerClient::pageGeometrySetFailed, &loop,
+        [&](int64_t docId, int pIdx, const QString& error) {
+            if ((docId == documentId && pIdx == pageIndex) || (docId == 0 && pIdx == -1)) {
+                result.success = false;
+                result.errorMessage = error;
+                loop.quit();
+            }
+        });
+    const auto workerFailConn = connect(this, &WorkerClient::workerFailed, &loop, &QEventLoop::quit);
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+
+    SetPageGeometryRequest request{documentId, pageIndex, action, rotationDegrees, cropBox};
+    sendMessage(MessageType::SetPageGeometryRequest, serialize(request));
+    timeout.start(timeoutMs);
+    loop.exec();
+
+    disconnect(setConn);
+    disconnect(failConn);
+    disconnect(workerFailConn);
+    if (!result.success && result.errorMessage.isEmpty()) {
+        result.errorMessage = QStringLiteral("Timed out waiting for page geometry response");
+    }
     return result;
 }
 
@@ -1872,6 +1923,20 @@ void WorkerClient::dispatchMessage(MessageType type, const QByteArray& payload) 
                 }
             } else {
                 Q_EMIT formFieldChoiceFailed(0, 0, QString(), 0, QStringLiteral("Malformed SetFormFieldChoiceResponse"));
+            }
+            break;
+        }
+
+        case MessageType::SetPageGeometryResponse: {
+            SetPageGeometryResponse response;
+            if (deserialize(payload, response)) {
+                if (response.success) {
+                    Q_EMIT pageGeometrySet(response.documentId, response.pageIndex, response.geometry);
+                } else {
+                    Q_EMIT pageGeometrySetFailed(response.documentId, response.pageIndex, response.errorMessage);
+                }
+            } else {
+                Q_EMIT pageGeometrySetFailed(0, -1, QStringLiteral("Malformed SetPageGeometryResponse"));
             }
             break;
         }

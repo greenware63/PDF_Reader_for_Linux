@@ -30,6 +30,8 @@ public:
     int pageCount() const override;
     std::pair<double, double> pageSizePoints(int pageIndex) const override;
     PageGeometry pageGeometry(int pageIndex) const override;
+    bool setPageRotation(int pageIndex, int rotationDegrees) override;
+    bool setPageCropBox(int pageIndex, const PageRect& cropBox) override;
     std::unique_ptr<IPage> getPage(int pageIndex) override;
     std::vector<OutlineItem> getOutline() const override;
     std::string getPageLabel(int pageIndex) const override;

@@ -256,6 +256,12 @@ public:
     void invalidateDocument(int64_t documentId);
 
     /**
+     * @brief Invalidates and evicts all tiles belonging to a single page of a document.
+     * Also drops pins and failure backoff history for that page.
+     */
+    void invalidatePage(int64_t documentId, int pageIndex);
+
+    /**
      * @brief Updates the maximum memory budget in bytes, evicting unpinned tiles if necessary.
      */
     void setByteBudget(size_t maxBytes);

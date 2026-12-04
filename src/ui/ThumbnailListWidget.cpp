@@ -81,6 +81,19 @@ void ThumbnailListWidget::setViewer(PdfViewerWidget* viewer) {
                 requestVisibleThumbnails();
             }
         });
+        connect(m_viewer, &PdfViewerWidget::pageGeometryChanged, this,
+                [this](int pageIndex, const pdf::PageGeometry&) {
+            m_loadedPages.erase(pageIndex);
+            m_requestedPages.erase(pageIndex);
+            if (pageIndex >= 0 && pageIndex < count()) {
+                if (QListWidgetItem* item = this->item(pageIndex)) {
+                    item->setIcon(QIcon(createPlaceholderPixmap(130, 170, pageIndex + 1)));
+                }
+            }
+            if (isVisible()) {
+                requestVisibleThumbnails();
+            }
+        });
     }
 }
 

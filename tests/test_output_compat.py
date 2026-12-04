@@ -229,6 +229,7 @@ def main():
         ("compat_organized_signed.pdf", "Organized Signed Document (Invalidated Signature)"),
         ("compat_merged_2docs.pdf", "Cross-Document Merge (PrimaryScratch, 2 docs)"),
         ("compat_merged_3docs_fresh.pdf", "Cross-Document Merge (FreshCreate, 3 docs)"),
+        ("compat_cropped_rotated.pdf", "Incremental Persistent Crop + 90-deg Rotate (T53b)"),
     ]
 
     failures = []
@@ -236,6 +237,7 @@ def main():
     redaction_pixel_verified_mupdf = False
     form_value_assertions = 0
     merge_compat_verified = 0
+    crop_rotate_compat_verified = False
 
     with tempfile.TemporaryDirectory() as scratch_dir:
         # Step B: Run external tools and deepened assertions on each output
@@ -336,6 +338,8 @@ def main():
             pdfinfo_cmd = [pdfinfo_exe, fpath]
             if fname in merged_specs:
                 pdfinfo_cmd = [pdfinfo_exe, "-f", "1", "-l", str(len(merged_specs[fname]["pages"])), fpath]
+            elif fname == "compat_cropped_rotated.pdf":
+                pdfinfo_cmd = [pdfinfo_exe, "-box", fpath]
             code, out, err = run_command(pdfinfo_cmd)
             if code != 0 or "Pages:" not in out:
                 print(f"  [FAIL] pdfinfo failed on {fname} (code {code}):\n{err}", file=sys.stderr)
@@ -363,6 +367,24 @@ def main():
                                 break
                         if size_ok:
                             print(f"  [PASS] pdfinfo: Verified {len(expected_pages)} pages with exact sizes & rotations")
+                elif fname == "compat_cropped_rotated.pdf":
+                    rot_ok = re.search(r"Page\s+rot:\s+90\b", out) is not None
+                    crop_m = re.search(
+                        r"CropBox:\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)",
+                        out,
+                    )
+                    crop_ok = (
+                        crop_m is not None
+                        and abs(float(crop_m.group(1)) - 50.0) < 0.01
+                        and abs(float(crop_m.group(2)) - 100.0) < 0.01
+                        and abs(float(crop_m.group(3)) - 350.0) < 0.01
+                        and abs(float(crop_m.group(4)) - 500.0) < 0.01
+                    )
+                    if not (rot_ok and crop_ok):
+                        print(f"  [FAIL] pdfinfo -box: CropBox/rot mismatch in {fname}:\n{out}", file=sys.stderr)
+                        failures.append(f"{fname}: pdfinfo -box CropBox/rot mismatch")
+                    else:
+                        print("  [PASS] pdfinfo -box: CropBox [50 100 350 500] and Page rot 90 verified")
                 else:
                     print(f"  [PASS] pdfinfo: Readable by Poppler ({pages_line[0].strip() if pages_line else 'Pages verified'})")
 
@@ -379,6 +401,19 @@ def main():
                 else:
                     print(f"  [FAIL] pdftoppm: Page 1 rendered completely blank!", file=sys.stderr)
                     failures.append(f"{fname}: pdftoppm rendered blank page")
+                if fname == "compat_cropped_rotated.pdf":
+                    ppm72_base = os.path.join(scratch_dir, f"{fname}_ppm72")
+                    c72, _, err72 = run_command([pdftoppm_exe, "-cropbox", "-r", "72", "-f", "1", "-l", "1", fpath, ppm72_base])
+                    ppm72_file = f"{ppm72_base}-1.ppm"
+                    _, pw72, ph72 = read_ppm(ppm72_file) if c72 == 0 else (None, 0, 0)
+                    # Crop [50 100 350 500] (300x400) rotated 90 => display 400 x 300 at 72 dpi
+                    if abs(pw72 - 400) > 2 or abs(ph72 - 300) > 2:
+                        print(f"  [FAIL] pdftoppm -r 72: expected 400x300 rotated+cropped render, got {pw72}x{ph72} ({err72})",
+                              file=sys.stderr)
+                        failures.append(f"{fname}: pdftoppm rendered dimensions {pw72}x{ph72} != 400x300")
+                    else:
+                        crop_rotate_compat_verified = True
+                        print(f"  [PASS] pdftoppm -r 72: Rendered size {pw72}x{ph72} matches rotated CropBox")
 
             # 5. pdftotext (Text assertions)
             code, out, err = run_command([pdftotext_exe, fpath, "-"])
@@ -565,6 +600,11 @@ def main():
             failures.append(f"merge_compat_verified mismatch: expected 2, ran {merge_compat_verified}")
         else:
             print(f"  [PASS] Vacuity guard: {merge_compat_verified}/2 cross-document merge outputs verified")
+        if not crop_rotate_compat_verified:
+            print("  [FAIL] Regression guard: compat_cropped_rotated.pdf verification did not run!", file=sys.stderr)
+            failures.append("compat_cropped_rotated.pdf verification did not run")
+        else:
+            print("  [PASS] Vacuity guard: cropped + rotated compat output verified")
 
         if failures:
             print("\n====================================================")

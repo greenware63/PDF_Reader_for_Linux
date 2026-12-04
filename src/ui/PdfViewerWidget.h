@@ -22,6 +22,7 @@
 #include "ViewerSelectionController.h"
 #include "ViewerSearchController.h"
 #include "ViewerRedactionController.h"
+#include "ViewerCropController.h"
 #include "ViewerInkController.h"
 #include "cache/TileCache.h"
 #include "ipc/WorkerClient.h"
@@ -275,6 +276,21 @@ public:
     int stagedRedactionCount() const noexcept { return m_redactionController.count(); }
     const std::map<int, std::vector<pdf::ipc::RedactRect>>& stagedRedactions() const noexcept { return m_redactionController.marks(); }
     void addStagedRedaction(int pageIndex, const pdf::ipc::RedactRect& rect);
+
+    // Persistent per-page crop and rotation APIs (T53b)
+    bool isCropMode() const noexcept { return m_cropController.isMode(); }
+    bool hasPendingCrop() const noexcept { return m_cropController.hasPendingCrop(); }
+    int pendingCropPage() const noexcept { return m_cropController.pendingPage(); }
+    pdf::PageRect pendingCropDisplayRect() const noexcept { return m_cropController.pendingDisplayRect(); }
+    void setCropMode(bool enabled);
+    void toggleCropMode() { setCropMode(!m_cropController.isMode()); }
+    bool applyPendingCrop();
+    void cancelCropMode();
+    bool rotatePageClockwise(int pageIndex = -1);
+    bool rotatePageCounterClockwise(int pageIndex = -1);
+    bool setPageRotationPersistent(int pageIndex, int rotationDegrees);
+    bool cropPage(int pageIndex, const pdf::PageRect& displayRect);
+    bool resetPageCrop(int pageIndex = -1);
     /// Stages canonical-page-space marks for the current selection. Returns false (staging nothing)
     /// if the text of any selected page could not be obtained: redaction is never silently partial.
     bool markSelectionForRedaction();
@@ -314,6 +330,9 @@ Q_SIGNALS:
     void redactionModeChanged(bool enabled);
     void redactionMarksChanged();
     void inkDrawingModeChanged(bool enabled);
+    void cropModeChanged(bool enabled);
+    void cropPendingChanged(bool hasPending);
+    void pageGeometryChanged(int pageIndex, const pdf::PageGeometry& geometry);
     void formFieldsLoaded(int pageIndex);
     void formFieldEdited(int pageIndex, const QString& fieldName, int controlIndex);
 
@@ -397,6 +416,7 @@ private:
     ViewerSelectionController m_selectionController;
     ViewerSearchController m_searchController;
     ViewerRedactionController m_redactionController;
+    ViewerCropController m_cropController;
 
     std::vector<pdf::OutlineItem> m_outline;
     QString m_workerErrorMessage;
@@ -426,6 +446,9 @@ private:
     mutable std::unordered_map<int, PageFormFieldCache> m_formFieldsCache;
 
     void updateActiveFormFieldEditorGeometry();
+    bool preparePageGeometryMutation(int& pageIndex);
+    void applyPageGeometryUpdate(int pageIndex, const pdf::PageGeometry& geometry);
+    bool applyGeometryHistoryCommand(bool undo, const pdf::EditCommand& cmd);
 
     QPointer<QWidget> m_activeFormEditor;
     int m_activeEditorPage{-1};

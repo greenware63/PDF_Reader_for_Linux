@@ -27,6 +27,7 @@
 #include "engine/SearchTypes.h"
 #include "engine/SearchText.h"
 #include "engine/EditLog.h"
+#include "engine/PageCrop.h"
 #include "redact/Redaction.h"
 #include <QTemporaryDir>
 #include <QFile>
@@ -879,6 +880,41 @@ static int dumpCompatOutputs(const std::string& outDir, const std::string& sampl
 
         std::cout << "  -> Generated: compat_organized_pages.pdf, compat_organized_signed.pdf, "
                      "compat_merged_2docs.pdf, and compat_merged_3docs_fresh.pdf" << std::endl;
+    }
+
+    // 5. Persistent Single-Page Crop + Rotate Incremental Save (T53b)
+    {
+        const std::string cropSrc = wDir.filePath(QStringLiteral("compat_cropped_rotated_src.pdf")).toStdString();
+        generateTextPdfFixture(cropSrc, "Crop Rotate Visible Content Outside Stays In File");
+        auto docCrop = pdf::createDocument();
+        if (docCrop->loadFromFile(cropSrc) != pdf::DocumentError::None ||
+            !docCrop->setPageCropBox(0, pdf::PageRect{50.0, 100.0, 350.0, 500.0}) ||
+            !docCrop->setPageRotation(0, 90)) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to crop/rotate compat fixture" << std::endl;
+            return 1;
+        }
+        const std::string cropOut = dir.filePath(QStringLiteral("compat_cropped_rotated.pdf")).toStdString();
+#ifdef _WIN32
+        int cfd = ::_open(cropOut.c_str(), _O_CREAT | _O_WRONLY | _O_BINARY | _O_TRUNC, _S_IREAD | _S_IWRITE);
+#else
+        int cfd = ::open(cropOut.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+#endif
+        if (cfd < 0) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to open compat_cropped_rotated.pdf" << std::endl;
+            return 1;
+        }
+        uint64_t cw = 0;
+        const bool saved = docCrop->saveAsCopy(cfd, true, cw);
+#ifdef _WIN32
+        ::_close(cfd);
+#else
+        ::close(cfd);
+#endif
+        if (!saved || cw == 0) {
+            std::cerr << "[FAIL] dumpCompatOutputs: Failed to save compat_cropped_rotated.pdf" << std::endl;
+            return 1;
+        }
+        std::cout << "  -> Generated: " << cropOut << " (" << cw << " bytes)" << std::endl;
     }
 
     std::cout << "[COMPAT-DUMP] All compatibility outputs successfully produced." << std::endl;
@@ -7023,6 +7059,139 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "  -> Passed: cross-doc guards, caps, invalid specs, zero-byte failures, and hostile secondaries verified." << std::endl;
+    }
+
+    // --- TEST 54: Persistent Single-Page Rotate/Crop Validation, Inherited Attributes & Incremental Save (T53b) ---
+    std::cout << "[TEST 54] Testing setPageRotation/setPageCropBox, inherited boxes, and incremental prefix..." << std::endl;
+    {
+        QTemporaryDir tdir;
+        if (!tdir.isValid()) return 1;
+
+        // Build PDF with inherited /MediaBox, /CropBox, /Rotate on /Pages parent node + Outline, Form, Annot.
+        auto writeInheritedPdf = [](const QString& path) -> bool {
+            std::vector<QByteArray> objs(9);
+            objs[1] = "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /AcroForm << /Fields [6 0 R] >> >>";
+            objs[2] = "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] /CropBox [40 50 540 700] /Rotate 90 >>";
+            objs[3] = "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> /Contents 8 0 R /Annots [6 0 R] >>";
+            objs[4] = "<< /Title (Page 1 Bookmark) /Parent 5 0 R /Dest [3 0 R /Fit] >>";
+            objs[5] = "<< /Type /Outlines /First 4 0 R /Last 4 0 R /Count 1 >>";
+            objs[6] = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (City) /V (Original) /Rect [100 200 300 240] /P 3 0 R >>";
+            objs[7] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+            const QByteArray stream = "BT /F1 18 Tf 120 300 Td (Inherited Box Content) Tj ET";
+            objs[8] = "<< /Length " + QByteArray::number(stream.size()) + " >>\nstream\n" + stream + "\nendstream";
+
+            QByteArray pdf("%PDF-1.4\n");
+            std::vector<qint64> offs(objs.size(), 0);
+            for (size_t i = 1; i < objs.size(); ++i) {
+                offs[i] = pdf.size();
+                pdf += QByteArray::number(static_cast<qint64>(i)) + " 0 obj\n" + objs[i] + "\nendobj\n";
+            }
+            const qint64 xref = pdf.size();
+            pdf += "xref\n0 " + QByteArray::number(static_cast<qint64>(objs.size())) + "\n0000000000 65535 f \n";
+            for (size_t i = 1; i < offs.size(); ++i) {
+                pdf += QByteArray::number(offs[i]).rightJustified(10, '0') + " 00000 n \n";
+            }
+            pdf += "trailer\n<< /Size " + QByteArray::number(static_cast<qint64>(objs.size())) +
+                   " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n";
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(pdf) == pdf.size();
+        };
+
+        const QString inheritedPath = tdir.filePath(QStringLiteral("inherited.pdf"));
+        if (!writeInheritedPdf(inheritedPath)) return 1;
+        QByteArray origBytes;
+        {
+            QFile sf(inheritedPath);
+            if (!sf.open(QIODevice::ReadOnly)) return 1;
+            origBytes = sf.readAll();
+        }
+
+        auto d = pdf::createDocument();
+        if (d->loadFromFile(inheritedPath.toStdString()) != pdf::DocumentError::None) return 1;
+        const auto g0 = d->pageGeometry(0);
+        if (!g0.isValid() || g0.rotation != 1 || !g0.hasExplicitCrop ||
+            std::abs(g0.left - 40.0) > 1e-3 || std::abs(g0.top - 700.0) > 1e-3 ||
+            std::abs(g0.mediaRight - 612.0) > 1e-3) {
+            std::cerr << "[FAIL] Test 54: inherited geometry /Rotate /CropBox /MediaBox not detected properly" << std::endl;
+            return 1;
+        }
+        // Fail-closed engine checks
+        if (d->setPageRotation(-1, 90) || d->setPageRotation(1, 90) || d->setPageRotation(0, 45) ||
+            d->setPageCropBox(0, {std::numeric_limits<double>::quiet_NaN(), 10, 200, 200}) ||
+            d->setPageCropBox(0, {10, 10, std::numeric_limits<double>::infinity(), 200}) ||
+            d->setPageCropBox(0, {100, 100, 50, 200}) ||
+            d->setPageCropBox(0, {100, 100, 100.5, 200}) ||
+            d->setPageCropBox(0, {-1, 10, 200, 200}) ||
+            d->setPageCropBox(0, {10, 10, 613, 200})) {
+            std::cerr << "[FAIL] Test 54: PdfiumDocument accepted invalid rotation or crop box" << std::endl;
+            return 1;
+        }
+
+        // Explicitly setting rotation to 0 must write /Rotate 0 on incremental save, and new crop overrides inherited box
+        if (!d->setPageRotation(0, 0) || !d->setPageCropBox(0, {100.0, 120.0, 400.0, 580.0})) {
+            std::cerr << "[FAIL] Test 54: valid rotation/crop rejected on inherited page" << std::endl;
+            return 1;
+        }
+        const QString outPath = tdir.filePath(QStringLiteral("inherited_saved.pdf"));
+        QFile outF(outPath);
+        if (!outF.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 1;
+        uint64_t written = 0;
+        if (!d->saveAsCopy(outF.handle(), true, written) || written == 0) {
+            outF.close();
+            std::cerr << "[FAIL] Test 54: incremental save failed" << std::endl;
+            return 1;
+        }
+        outF.close();
+
+        QByteArray savedBytes;
+        {
+            QFile sf(outPath);
+            if (!sf.open(QIODevice::ReadOnly)) return 1;
+            savedBytes = sf.readAll();
+        }
+        if (!savedBytes.startsWith(origBytes)) {
+            std::cerr << "[FAIL] Test 54: incremental prefix broken" << std::endl;
+            return 1;
+        }
+        if (!savedBytes.mid(origBytes.size()).contains("/Rotate 0")) {
+            std::cerr << "[FAIL] Test 54: explicit /Rotate 0 missing from incremental update" << std::endl;
+            return 1;
+        }
+
+        auto reopened = pdf::createDocument();
+        if (reopened->loadFromFile(outPath.toStdString()) != pdf::DocumentError::None) return 1;
+        const auto gAfter = reopened->pageGeometry(0);
+        if (gAfter.rotation != 0 || !gAfter.hasExplicitCrop ||
+            std::abs(gAfter.left - 100.0) > 1e-3 || std::abs(gAfter.top - 580.0) > 1e-3 ||
+            reopened->getOutline().empty()) {
+            std::cerr << "[FAIL] Test 54: reopened geometry or outlines not preserved" << std::endl;
+            return 1;
+        }
+        if (auto p0 = reopened->getPage(0); !p0 || p0->listAnnotations().empty() || p0->listFormFields().empty()) {
+            std::cerr << "[FAIL] Test 54: reopened annotations or forms lost" << std::endl;
+            return 1;
+        }
+
+        // RenderWorker wrong-docId & placeholder checks
+        pdf::RenderWorker worker;
+        if (worker.setPageGeometrySync(999, 0, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}).success) {
+            std::cerr << "[FAIL] Test 54: RenderWorker accepted wrong documentId" << std::endl;
+            return 1;
+        }
+        if (worker.openDocumentSync(540, outPath.toStdString()).error != pdf::DocumentError::None) return 1;
+        if (worker.setPageGeometrySync(541, 0, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}).success ||
+            worker.setPageGeometrySync(540, -1, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}).success ||
+            worker.setPageGeometrySync(540, 1, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}).success ||
+            worker.setPageGeometrySync(540, 0, pdf::ipc::SetPageGeometryAction::Rotate, 135, {}).success ||
+            worker.setPageGeometrySync(540, 0, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                                           {0, 0, 0.5, 50}).success) {
+            std::cerr << "[FAIL] Test 54: RenderWorker accepted hostile geometry request" << std::endl;
+            return 1;
+        }
+        worker.closeDocumentSync();
+        worker.stop();
+
+        std::cout << "  -> Passed: persistent rotate/crop engine validation, inherited attrs, and incremental save verified." << std::endl;
     }
 
     std::cout << "========================================" << std::endl;

@@ -265,6 +265,8 @@ add_executable(pdf-reader
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -363,6 +365,8 @@ add_executable(test_widget
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -419,6 +423,8 @@ add_executable(test_redaction_rotation
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -471,6 +477,8 @@ add_executable(test_page_geometry
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -497,6 +505,64 @@ target_include_directories(test_page_crop PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_link_libraries(test_page_crop PRIVATE Qt6::Core)
+
+# End-to-end UI, real-worker, search alignment, conflicting state, and replay suite (BRIEF T53b)
+add_executable(test_persistent_crop_rotation
+    tests/ui/test_persistent_crop_rotation.cpp
+    src/ui/ColorMode.h
+    src/ui/ImageUtils.h
+    src/ui/FindBar.h
+    src/ui/FindBar.cpp
+    src/ui/ThumbnailListWidget.h
+    src/ui/ThumbnailListWidget.cpp
+    src/ui/SearchResultsWidget.h
+    src/ui/SearchResultsWidget.cpp
+    src/ui/PageOrganizePlan.h
+    src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
+    src/ui/OrganizePagesDialog.h
+    src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
+    src/ui/FreeTextLayout.h
+    src/ui/FreeTextLayout.cpp
+    src/ui/ViewerLayoutController.h
+    src/ui/ViewerLayoutController.cpp
+    src/ui/ViewerTileController.h
+    src/ui/ViewerTileController.cpp
+    src/ui/ViewerSelectionController.h
+    src/ui/ViewerSelectionController.cpp
+    src/ui/ViewerSearchController.h
+    src/ui/ViewerSearchController.cpp
+    src/ui/ViewerRedactionController.h
+    src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
+    src/ui/ViewerInkController.cpp
+    src/ui/ViewerAnnotationBuilder.h
+    src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/PdfViewerWidget.cpp
+)
+target_include_directories(test_persistent_crop_rotation PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+)
+target_link_libraries(test_persistent_crop_rotation PRIVATE
+    Qt6::Widgets
+    Qt6::PrintSupport
+    pdf_engine
+    pdf_ipc
+)
+if(ENABLE_TEST_HOOKS)
+    target_compile_definitions(test_persistent_crop_rotation PRIVATE PDF_WORKER_TEST_HOOKS=1)
+endif()
+add_dependencies(test_persistent_crop_rotation pdf_worker)
 
 # Unit tests for the redaction save guards (never overwrite the source; atomic all-or-nothing write).
 add_executable(test_redaction_file_safety
@@ -542,6 +608,8 @@ add_executable(test_organize_pages
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -598,6 +666,8 @@ add_executable(test_viewer_characterization
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -652,6 +722,8 @@ add_executable(test_password_prompt
     src/ui/ViewerSearchController.cpp
     src/ui/ViewerRedactionController.h
     src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
@@ -803,6 +875,10 @@ add_test(
     COMMAND test_page_crop
 )
 add_test(
+    NAME PersistentCropRotationTestSuite
+    COMMAND test_persistent_crop_rotation "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
+)
+add_test(
     NAME RedactionFileSafetyTestSuite
     COMMAND test_redaction_file_safety
 )
@@ -854,6 +930,9 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
     )
     set_tests_properties(PageGeometryTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
+    )
+    set_tests_properties(PersistentCropRotationTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
     )
     set_tests_properties(RedactionFileSafetyTestSuite PROPERTIES

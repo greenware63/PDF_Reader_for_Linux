@@ -122,6 +122,8 @@ public:
     LayoutChangeResult setRotation(int degrees, const ViewportGeometry& vp);
     LayoutChangeResult rotateClockwise(const ViewportGeometry& vp);
     LayoutChangeResult rotateCounterClockwise(const ViewportGeometry& vp);
+    LayoutChangeResult setPageGeometry(int pageIndex, const pdf::PageGeometry& geometry,
+                                       const ViewportGeometry& vp);
 
     // Scroll & layout geometry
     void setDocScrollPosition(int64_t docX, int64_t docY, const ViewportGeometry& vp, LayoutChangeResult& result);

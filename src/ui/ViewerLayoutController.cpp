@@ -369,6 +369,47 @@ LayoutChangeResult ViewerLayoutController::rotateCounterClockwise(const Viewport
     return setRotation(m_rotation - 90, vp);
 }
 
+LayoutChangeResult ViewerLayoutController::setPageGeometry(
+    int pageIndex, const pdf::PageGeometry& geometry, const ViewportGeometry& vp) {
+    LayoutChangeResult result;
+    if (m_pageCount <= 0 || pageIndex < 0 || pageIndex >= m_pageCount || !geometry.isValid()) {
+        return result;
+    }
+
+    const int64_t centreDocX = m_docScrollX + vp.widthDevice / 2;
+    const int64_t centreDocY = m_docScrollY + vp.heightDevice / 2;
+    const int anchorPage = m_layout.getPageAt(centreDocX, centreDocY);
+    double anchorPageX = 0.0;
+    double anchorPageY = 0.0;
+    const bool haveAnchor = anchorPage >= 0 &&
+        m_layout.documentToPagePoints(anchorPage, centreDocX, centreDocY, anchorPageX, anchorPageY);
+
+    if (!m_layout.setPageGeometry(pageIndex, geometry)) {
+        return result;
+    }
+    m_layout.updateLayout(pdf::quantizeScale(m_scale), vp.dpr, vp.widthDevice);
+    updateScrollBars(vp, result);
+
+    int64_t newDocX = m_docScrollX;
+    int64_t newDocY = m_docScrollY;
+    if (haveAnchor) {
+        int64_t anchorDocX = 0;
+        int64_t anchorDocY = 0;
+        if (m_layout.pagePointsToDocument(anchorPage, anchorPageX, anchorPageY, anchorDocX, anchorDocY)) {
+            newDocX = anchorDocX - vp.widthDevice / 2;
+            newDocY = anchorDocY - vp.heightDevice / 2;
+        }
+    }
+    setDocScrollPosition(newDocX, newDocY, vp, result);
+
+    result.hasChanges = true;
+    result.generationIncremented = true;
+    result.clearTransformedPixmaps = true;
+    result.updateFormEditorGeometry = true;
+    result.needsRepaint = true;
+    return result;
+}
+
 void ViewerLayoutController::setDocScrollPosition(int64_t docX, int64_t docY, const ViewportGeometry& vp, LayoutChangeResult& result) {
     const int64_t maxX = std::max<int64_t>(0, m_layout.maxDocumentWidth() - vp.widthDevice);
     const int64_t maxY = std::max<int64_t>(0, m_layout.totalDocumentHeight() - vp.heightDevice);
