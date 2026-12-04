@@ -1,4 +1,5 @@
 #include "PdfViewerWidget.h"
+#include "engine/PageCrop.h"
 #include "ImageUtils.h"
 #include "FreeTextLayout.h"
 #include "ViewerAnnotationBuilder.h"
@@ -216,6 +217,7 @@ void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& file
         m_inkController.resetStroke();
         clearStagedRedactions();
         m_redactionController.resetDrag();
+        setCropMode(false);
     }
     clearSelection();
     clearSearch();
@@ -375,6 +377,7 @@ void PdfViewerWidget::closeDocument() {
     QScopedValueRollback<bool> closeGuard(m_editInProgress, true);
     clearStagedRedactions();
     m_redactionController.resetDrag();
+    setCropMode(false);
     m_inkController.resetStroke();
     m_workerErrorMessage.clear();
     cancelPendingOpen();
@@ -1140,6 +1143,19 @@ void PdfViewerWidget::mousePressEvent(QMouseEvent* event) {
                 return;
             }
         }
+        if (m_cropController.isMode()) {
+            int page = layout().getPageAt(docX, docY);
+            if (page >= 0) {
+                const bool hadPending = m_cropController.hasPendingCrop();
+                m_cropController.beginDrag(page, QPointF(static_cast<qreal>(docX), static_cast<qreal>(docY)));
+                if (hadPending) {
+                    Q_EMIT cropPendingChanged(false);
+                }
+                viewport()->update();
+                event->accept();
+                return;
+            }
+        }
         if (m_activeFormEditor) {
             const QPoint vpPt = event->position().toPoint();
             if (!m_activeFormEditor->geometry().contains(vpPt)) {
@@ -1215,6 +1231,15 @@ void PdfViewerWidget::mouseMoveEvent(QMouseEvent* event) {
         const int64_t docX = currentDocScrollX() + static_cast<int64_t>(std::round(event->position().x() * dpr));
         const int64_t docY = currentDocScrollY() + static_cast<int64_t>(std::round(event->position().y() * dpr));
         m_redactionController.updateDrag(QPointF(static_cast<qreal>(docX), static_cast<qreal>(docY)));
+        viewport()->update();
+        event->accept();
+        return;
+    }
+    if (m_cropController.isDragging() && isDocumentOpen()) {
+        const double dpr = effectiveDpr();
+        const int64_t docX = currentDocScrollX() + static_cast<int64_t>(std::round(event->position().x() * dpr));
+        const int64_t docY = currentDocScrollY() + static_cast<int64_t>(std::round(event->position().y() * dpr));
+        m_cropController.updateDrag(QPointF(static_cast<qreal>(docX), static_cast<qreal>(docY)));
         viewport()->update();
         event->accept();
         return;
@@ -1324,6 +1349,17 @@ void PdfViewerWidget::mouseReleaseEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (event->button() == Qt::LeftButton && m_cropController.isDragging()) {
+        bool tooSmall = false;
+        const bool ok = m_cropController.finishDrag(layout(), isDocumentOpen(), &tooSmall);
+        if (!ok && tooSmall) {
+            Q_EMIT loadError(tr("Crop area must be at least 10 x 10 pt."));
+        }
+        Q_EMIT cropPendingChanged(m_cropController.hasPendingCrop());
+        viewport()->update();
+        event->accept();
+        return;
+    }
     bool cleared = false;
     if (event->button() == Qt::LeftButton && m_selectionController.finishSelection(cleared)) {
         if (cleared) {
@@ -1362,6 +1398,16 @@ void PdfViewerWidget::keyPressEvent(QKeyEvent* event) {
         }
     } else if (key == Qt::Key_Escape && m_activeFormEditor) {
         cancelActiveFormFieldEditor();
+        event->accept();
+        return;
+    } else if (key == Qt::Key_Escape &&
+               (m_cropController.isMode() || m_cropController.hasPendingCrop() || m_cropController.isDragging())) {
+        cancelCropMode();
+        event->accept();
+        return;
+    } else if ((key == Qt::Key_Return || key == Qt::Key_Enter) &&
+               m_cropController.isMode() && m_cropController.hasPendingCrop()) {
+        applyPendingCrop();
         event->accept();
         return;
     }
@@ -1670,6 +1716,7 @@ void PdfViewerWidget::paintEvent(QPaintEvent* /*event*/) {
     if (visPages.isValid()) {
         const double effScale = qScale * qDpr;
         m_redactionController.drawOverlays(painter, layout(), visPages, scrollDocX, scrollDocY, effScale);
+        m_cropController.drawOverlays(painter, layout(), visPages, scrollDocX, scrollDocY);
     }
 
     // 8. Draw active ink drawing stroke
@@ -1685,6 +1732,9 @@ void PdfViewerWidget::setRedactionMode(bool enabled) {
         return;
     }
     if (m_redactionController.isMode()) {
+        if (m_cropController.isMode()) {
+            setCropMode(false);
+        }
         if (m_inkController.isMode()) {
             setInkDrawingMode(false);
         }
@@ -1700,6 +1750,9 @@ void PdfViewerWidget::setInkDrawingMode(bool enabled) {
         return;
     }
     if (m_inkController.isMode()) {
+        if (m_cropController.isMode()) {
+            setCropMode(false);
+        }
         if (m_redactionController.isMode()) {
             setRedactionMode(false);
         }
@@ -1708,6 +1761,269 @@ void PdfViewerWidget::setInkDrawingMode(bool enabled) {
     viewport()->setCursor(m_inkController.isMode() ? Qt::CrossCursor : Qt::IBeamCursor);
     viewport()->update();
     Q_EMIT inkDrawingModeChanged(m_inkController.isMode());
+}
+
+void PdfViewerWidget::setCropMode(bool enabled) {
+    if (enabled && (!m_hasDocument || m_pageCount <= 0)) {
+        return;
+    }
+    if (enabled && hasStagedRedactions()) {
+        Q_EMIT loadError(tr("Clear staged redaction marks before cropping a page."));
+        return;
+    }
+    const bool hadPending = m_cropController.hasPendingCrop();
+    if (enabled) {
+        if (m_redactionController.isMode()) {
+            setRedactionMode(false);
+        }
+        m_inkController.resetStroke();
+        if (m_inkController.isMode()) {
+            setInkDrawingMode(false);
+        }
+        if (m_activeFormEditor) {
+            if (!commitActiveFormFieldEditor()) {
+                cancelActiveFormFieldEditor();
+            }
+        }
+        clearSelection();
+    }
+    if (!m_cropController.setMode(enabled)) {
+        return;
+    }
+    if (!enabled) {
+        viewport()->setCursor(
+            (m_redactionController.isMode() || m_inkController.isMode()) ? Qt::CrossCursor : Qt::IBeamCursor);
+    } else {
+        viewport()->setCursor(Qt::CrossCursor);
+    }
+    viewport()->update();
+    if (hadPending || !enabled) {
+        Q_EMIT cropPendingChanged(false);
+    }
+    Q_EMIT cropModeChanged(m_cropController.isMode());
+}
+
+void PdfViewerWidget::cancelCropMode() {
+    setCropMode(false);
+}
+
+bool PdfViewerWidget::applyPendingCrop() {
+    if (!m_cropController.isMode() || !m_cropController.hasPendingCrop()) {
+        return false;
+    }
+    const int page = m_cropController.pendingPage();
+    const pdf::PageRect rect = m_cropController.pendingDisplayRect();
+    if (!cropPage(page, rect)) {
+        return false;
+    }
+    setCropMode(false);
+    return true;
+}
+
+bool PdfViewerWidget::ensurePageMediaBoxResolved(int pageIndex) {
+    if (pageIndex < 0 || pageIndex >= m_pageCount) {
+        return false;
+    }
+    const pdf::PageGeometry current = layout().getPageLayout(pageIndex).geometry;
+    if (!current.isValid() || current.isPlaceholder) {
+        return false;
+    }
+    if (!current.mediaBoxUnresolved) {
+        return true;
+    }
+    const auto response = m_renderWorker.setPageGeometrySync(
+        m_currentDocumentId, pageIndex,
+        pdf::ipc::SetPageGeometryAction::Resolve, 0, {});
+    if (!response.success || !response.geometry.isValid() || response.geometry.isPlaceholder ||
+        response.geometry.mediaBoxUnresolved) {
+        Q_EMIT loadError(tr("Could not resolve page bounds: %1").arg(response.errorMessage));
+        return false;
+    }
+    const auto layoutResult =
+        m_layoutController.setPageGeometry(pageIndex, response.geometry, currentViewportGeometry());
+    applyLayoutResult(layoutResult);
+    return true;
+}
+
+bool PdfViewerWidget::preparePageGeometryMutation(int& pageIndex) {
+    if (!m_hasDocument || m_saveInProgress || m_editInProgress || m_loading || m_recovering) {
+        return false;
+    }
+    if (pageIndex < 0) {
+        pageIndex = currentPage();
+    }
+    if (pageIndex < 0 || pageIndex >= m_pageCount) {
+        return false;
+    }
+    if (hasStagedRedactions()) {
+        Q_EMIT loadError(tr("Clear staged redaction marks before rotating or cropping a page."));
+        return false;
+    }
+    m_inkController.resetStroke();
+    if (m_activeFormEditor) {
+        if (!commitActiveFormFieldEditor()) {
+            cancelActiveFormFieldEditor();
+        }
+    }
+    if (m_cropController.hasPendingCrop() || m_cropController.isDragging()) {
+        m_cropController.resetDrag();
+        m_cropController.clearPending();
+        Q_EMIT cropPendingChanged(false);
+    }
+    return ensurePageMediaBoxResolved(pageIndex);
+}
+
+void PdfViewerWidget::applyPageGeometryUpdate(int pageIndex, const pdf::PageGeometry& geometry) {
+    if (!geometry.isValid() || geometry.isPlaceholder) {
+        return;
+    }
+    const auto layoutResult =
+        m_layoutController.setPageGeometry(pageIndex, geometry, currentViewportGeometry());
+    applyLayoutResult(layoutResult);
+    m_cache.invalidatePage(m_currentDocumentId, pageIndex);
+    m_transformedPixmapCache.clear();
+    m_tileController.clearInFlight();
+    m_selectionController.invalidatePageText(pageIndex);
+    clearSelection();
+    m_formFieldsCache.erase(pageIndex);
+
+    const QString activeQuery = m_searchController.searchQuery();
+    if (!activeQuery.trimmed().isEmpty()) {
+        findText(activeQuery, m_searchController.matchCase());
+    }
+    viewport()->update();
+    Q_EMIT pageGeometryChanged(pageIndex, geometry);
+}
+
+bool PdfViewerWidget::rotatePageClockwise(int pageIndex) {
+    if (!preparePageGeometryMutation(pageIndex)) {
+        return false;
+    }
+    const pdf::PageGeometry before = layout().getPageLayout(pageIndex).geometry;
+    if (!before.isValid() || before.isPlaceholder) {
+        return false;
+    }
+    const int beforeDeg = ((before.rotation % 4) + 4) % 4 * 90;
+    return setPageRotationPersistent(pageIndex, (beforeDeg + 90) % 360);
+}
+
+bool PdfViewerWidget::rotatePageCounterClockwise(int pageIndex) {
+    if (!preparePageGeometryMutation(pageIndex)) {
+        return false;
+    }
+    const pdf::PageGeometry before = layout().getPageLayout(pageIndex).geometry;
+    if (!before.isValid() || before.isPlaceholder) {
+        return false;
+    }
+    const int beforeDeg = ((before.rotation % 4) + 4) % 4 * 90;
+    return setPageRotationPersistent(pageIndex, (beforeDeg + 270) % 360);
+}
+
+bool PdfViewerWidget::setPageRotationPersistent(int pageIndex, int rotationDegrees) {
+    if (!preparePageGeometryMutation(pageIndex)) {
+        return false;
+    }
+    if (rotationDegrees != 0 && rotationDegrees != 90 &&
+        rotationDegrees != 180 && rotationDegrees != 270) {
+        Q_EMIT loadError(tr("Invalid page rotation angle."));
+        return false;
+    }
+    const pdf::PageGeometry before = layout().getPageLayout(pageIndex).geometry;
+    if (!before.isValid() || before.isPlaceholder) {
+        return false;
+    }
+    QScopedValueRollback<bool> editGuard(m_editInProgress, true);
+    const int beforeDeg = ((before.rotation % 4) + 4) % 4 * 90;
+    const auto response = m_renderWorker.setPageGeometrySync(
+        m_currentDocumentId, pageIndex,
+        pdf::ipc::SetPageGeometryAction::Rotate, rotationDegrees, {});
+    if (!response.success) {
+        Q_EMIT loadError(tr("Could not rotate page: %1").arg(response.errorMessage));
+        return false;
+    }
+    const int afterDeg = ((response.geometry.rotation % 4) + 4) % 4 * 90;
+    m_editLog.recordRotatePage(pageIndex, beforeDeg, afterDeg);
+    applyPageGeometryUpdate(pageIndex, response.geometry);
+    return true;
+}
+
+bool PdfViewerWidget::cropPage(int pageIndex, const pdf::PageRect& displayRect) {
+    if (!preparePageGeometryMutation(pageIndex)) {
+        return false;
+    }
+    const pdf::PageGeometry before = layout().getPageLayout(pageIndex).geometry;
+    pdf::PageRect cropBox;
+    if (!pdf::displayRectToCropBox(before, displayRect, cropBox)) {
+        Q_EMIT loadError(tr("Selected crop box is invalid or out of bounds."));
+        return false;
+    }
+    QScopedValueRollback<bool> editGuard(m_editInProgress, true);
+    const auto response = m_renderWorker.setPageGeometrySync(
+        m_currentDocumentId, pageIndex,
+        pdf::ipc::SetPageGeometryAction::Crop, 0, cropBox);
+    if (!response.success) {
+        Q_EMIT loadError(tr("Could not crop page: %1").arg(response.errorMessage));
+        return false;
+    }
+    const pdf::PageRect cropBefore{before.left, before.bottom, before.right, before.top};
+    const pdf::PageRect cropAfter{response.geometry.left, response.geometry.bottom,
+                                  response.geometry.right, response.geometry.top};
+    m_editLog.recordSetPageCrop(pageIndex, cropBefore, cropAfter,
+                                before.hasExplicitCrop, response.geometry.hasExplicitCrop);
+    applyPageGeometryUpdate(pageIndex, response.geometry);
+    return true;
+}
+
+bool PdfViewerWidget::resetPageCrop(int pageIndex) {
+    if (!preparePageGeometryMutation(pageIndex)) {
+        return false;
+    }
+    const pdf::PageGeometry before = layout().getPageLayout(pageIndex).geometry;
+    if (!before.isValid() || before.isPlaceholder) {
+        return false;
+    }
+    QScopedValueRollback<bool> editGuard(m_editInProgress, true);
+    const auto response = m_renderWorker.setPageGeometrySync(
+        m_currentDocumentId, pageIndex,
+        pdf::ipc::SetPageGeometryAction::ResetCrop, 0, {});
+    if (!response.success) {
+        Q_EMIT loadError(tr("Could not reset page crop: %1").arg(response.errorMessage));
+        return false;
+    }
+    const pdf::PageRect cropBefore{before.left, before.bottom, before.right, before.top};
+    const pdf::PageRect mediaRect{before.mediaLeft, before.mediaBottom,
+                                  before.mediaRight, before.mediaTop};
+    m_editLog.recordSetPageCrop(pageIndex, cropBefore, mediaRect,
+                                before.hasExplicitCrop, false);
+    applyPageGeometryUpdate(pageIndex, response.geometry);
+    return true;
+}
+
+bool PdfViewerWidget::applyGeometryHistoryCommand(bool undo, const pdf::EditCommand& cmd) {
+    pdf::ipc::SetPageGeometryResponse response;
+    if (cmd.type == pdf::EditCommandType::RotatePage) {
+        const int targetRotation = undo ? cmd.rotationBefore : cmd.rotationAfter;
+        response = m_renderWorker.setPageGeometrySync(
+            m_currentDocumentId, cmd.pageIndex,
+            pdf::ipc::SetPageGeometryAction::Rotate, targetRotation, {});
+    } else if (cmd.type == pdf::EditCommandType::SetPageCrop) {
+        const bool explicitTarget = undo ? cmd.hadExplicitCropBefore : cmd.hadExplicitCropAfter;
+        const pdf::PageRect targetBox = undo ? cmd.cropBefore : cmd.cropAfter;
+        response = m_renderWorker.setPageGeometrySync(
+            m_currentDocumentId, cmd.pageIndex,
+            explicitTarget ? pdf::ipc::SetPageGeometryAction::Crop
+                           : pdf::ipc::SetPageGeometryAction::ResetCrop,
+            0, targetBox);
+    } else {
+        return false;
+    }
+    if (!response.success) {
+        Q_EMIT loadError(tr("Could not %1 page geometry: %2")
+                             .arg(undo ? tr("undo") : tr("redo"), response.errorMessage));
+        return false;
+    }
+    applyPageGeometryUpdate(cmd.pageIndex, response.geometry);
+    return true;
 }
 
 void PdfViewerWidget::clearStagedRedactions() {
@@ -2554,6 +2870,14 @@ bool PdfViewerWidget::undoEdit() {
                 }
             }
         }
+    } else if (cmd.type == pdf::EditCommandType::RotatePage ||
+               cmd.type == pdf::EditCommandType::SetPageCrop) {
+        if (!applyGeometryHistoryCommand(true, cmd)) {
+            pdf::EditCommand restored;
+            m_editLog.redo(restored);
+            return false;
+        }
+        return true;
     }
     refreshAfterEdit();
     return true;
@@ -2660,6 +2984,14 @@ bool PdfViewerWidget::redoEdit() {
                 }
             }
         }
+    } else if (cmd.type == pdf::EditCommandType::RotatePage ||
+               cmd.type == pdf::EditCommandType::SetPageCrop) {
+        if (!applyGeometryHistoryCommand(false, cmd)) {
+            pdf::EditCommand restored;
+            m_editLog.undo(restored);
+            return false;
+        }
+        return true;
     }
     refreshAfterEdit();
     return true;
@@ -2706,6 +3038,28 @@ void PdfViewerWidget::recoverAfterWorkerFailure() {
             case pdf::EditOp::Kind::SetFormFieldChoice:
                 done = m_renderWorker.setFormFieldChoiceSync(m_currentDocumentId, op.pageIndex, op.fieldName, op.controlIndex, op.selectedIndices).success;
                 break;
+            case pdf::EditOp::Kind::SetPageRotation: {
+                const auto response = m_renderWorker.setPageGeometrySync(
+                    m_currentDocumentId, op.pageIndex,
+                    pdf::ipc::SetPageGeometryAction::Rotate, op.rotation, {});
+                done = response.success;
+                if (done) {
+                    applyPageGeometryUpdate(op.pageIndex, response.geometry);
+                }
+                break;
+            }
+            case pdf::EditOp::Kind::SetPageCrop: {
+                const auto response = m_renderWorker.setPageGeometrySync(
+                    m_currentDocumentId, op.pageIndex,
+                    op.resetCrop ? pdf::ipc::SetPageGeometryAction::ResetCrop
+                                 : pdf::ipc::SetPageGeometryAction::Crop,
+                    0, op.cropBox);
+                done = response.success;
+                if (done) {
+                    applyPageGeometryUpdate(op.pageIndex, response.geometry);
+                }
+                break;
+            }
         }
         if (!done) {
             ok = false;

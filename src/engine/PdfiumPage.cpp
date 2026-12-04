@@ -1,5 +1,6 @@
 #include "PdfiumPage.h"
 #include "PdfiumMutex.h"
+#include "PdfiumPageGeometry.h"
 #include "layout/DocumentLayout.h"
 #include <fpdf_text.h>
 #include <fpdf_annot.h>
@@ -179,21 +180,7 @@ PdfiumPage::PdfiumPage(DocumentHandle doc, int pageIndex, std::shared_ptr<FormEn
             FORM_OnAfterLoadPage(m_page, m_form->handle);
         }
         if (m_page) {
-            FS_RECTF visible{};
-            float mediaLeft = 0.0f, mediaBottom = 0.0f, mediaRight = 0.0f, mediaTop = 0.0f;
-            if (FPDF_GetPageBoundingBox(m_page, &visible) &&
-                FPDFPage_GetMediaBox(m_page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop)) {
-                m_geometry.left = visible.left;
-                m_geometry.bottom = visible.bottom;
-                m_geometry.right = visible.right;
-                m_geometry.top = visible.top;
-                m_geometry.mediaLeft = mediaLeft;
-                m_geometry.mediaBottom = mediaBottom;
-                m_geometry.mediaRight = mediaRight;
-                m_geometry.mediaTop = mediaTop;
-                m_geometry.rotation = FPDFPage_GetRotation(m_page);
-            }
-            if (m_geometry.isValid()) {
+            if (readPdfiumPageGeometry(m_page, m_geometry, m_doc.get(), m_pageIndex, false)) {
                 m_width = m_geometry.displayWidthPoints();
                 m_height = m_geometry.displayHeightPoints();
             } else {

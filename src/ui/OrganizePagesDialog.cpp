@@ -119,6 +119,22 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
                 this, &OrganizePagesDialog::onThumbnailReady);
         connect(m_viewer, &PdfViewerWidget::organizeThumbnailFailed,
                 this, &OrganizePagesDialog::onThumbnailFailed);
+        connect(m_viewer, &PdfViewerWidget::pageGeometryChanged,
+                this, [this](int pageIndex, const pdf::PageGeometry&) {
+            if (auto it = m_rawThumbnails.find(pageIndex); it != m_rawThumbnails.end()) {
+                m_thumbnailLru.erase(it->second.second);
+                m_rawThumbnails.erase(it);
+            }
+            m_requestedThumbnails.erase(pageIndex);
+            const auto& specs = m_plan.pageSpecs();
+            for (int i = 0; i < m_listWidget->count() && i < static_cast<int>(specs.size()); ++i) {
+                if (specs[static_cast<size_t>(i)].sourceId == 0 &&
+                    specs[static_cast<size_t>(i)].sourceIndex == pageIndex) {
+                    m_listWidget->item(i)->setIcon(m_placeholderIcon);
+                }
+            }
+            requestVisibleThumbnails();
+        });
     }
 
     rebuildListFromPlan();

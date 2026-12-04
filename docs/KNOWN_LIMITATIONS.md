@@ -74,7 +74,9 @@ To prevent memory exhaustion and denial-of-service from malformed or hostile PDF
 - If an individual page has invalid, non-finite, or unreasonable box geometry, the document still
   opens; that page uses a bounded placeholder size and displays a page-error placeholder while other
   valid pages remain available.
-- Cropping or rotating pages on disk is still not supported by the viewer.
+- Persistent single-page rotation (CW/CCW) and crop operate on one page at a time and save incrementally (`FPDF_INCREMENTAL`). View menu rotation remains display-only.
+- **Cropping changes the visible box only**: setting a `/CropBox` does not remove or redact text, images, vector paths, or annotations outside the crop rectangle; hidden content remains in the PDF file bytes (use Burn-in Redaction to purge sensitive content).
+- **Undo of crop on uncropped pages**: `EditLog` records whether a page initially had an explicit or differing `/CropBox`; undoing the first crop on a page with no explicit crop restores `/CropBox` equal to `/MediaBox` via `ResetCrop` (`FPDFPage_SetCropBox`) rather than deleting the `/CropBox` entry. Inherited `/Rotate` overridden to `0` writes an explicit `/Rotate 0` value so the override persists across incremental save and reopen.
 - Newly added file attachments currently have no generated appearance stream and may not be visible
   on the page, although their attachment data and annotation geometry are saved.
 

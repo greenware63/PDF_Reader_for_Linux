@@ -17,7 +17,16 @@
 #include "ipc/IpcMessages.h"
 #include "ipc/WorkerClient.h"
 #include "engine/EditLog.h"
+#include "engine/PageCrop.h"
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 #include <QTcpServer>
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <QLocalServer>
 #include <QFile>
 #include <QTemporaryDir>
@@ -4314,11 +4323,11 @@ int main(int argc, char* argv[]) {
     std::cout << "  -> Skipped (requires ENABLE_TEST_HOOKS=ON)" << std::endl;
 #endif
 
-    // --- TEST 44: Page Organization over IPC (protocol v19) ---
+    // --- TEST 44: Page Organization over IPC (protocol v20) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 19) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 19" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 21) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 21" << std::endl;
             return 1;
         }
 
@@ -5809,6 +5818,390 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "  -> Passed: Cross-document OrganizePages over IPC v17 verified." << std::endl;
+    }
+
+    // --- TEST 46: SetPageGeometry over IPC, hostile inputs, placeholder refusal, incremental save, EditLog replay ---
+    std::cout << "[TEST 46] Testing SetPageGeometry over IPC, hostile payloads, placeholder refusal, and crash replay..." << std::endl;
+    {
+        QTemporaryDir tdir;
+        if (!tdir.isValid()) {
+            std::cerr << "[FAIL] 46: failed to create temp dir" << std::endl;
+            return 1;
+        }
+        auto openWriteFd46 = [](const QString& path) -> int {
+#ifdef Q_OS_UNIX
+            return ::open(path.toUtf8().constData(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+#else
+            Q_UNUSED(path);
+            return -1;
+#endif
+        };
+
+        auto writeSimplePdf46 = [](const QString& path, const QByteArray& page1Media = "0 0 612 792") -> bool {
+            std::vector<QByteArray> objs(7);
+            objs[1] = "<< /Type /Catalog /Pages 2 0 R >>";
+            objs[2] = "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>";
+            objs[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>";
+            objs[4] = QByteArray("<< /Type /Page /Parent 2 0 R /MediaBox [") + page1Media + "] /Resources << >> >>";
+            objs[5] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+            const QByteArray stream = "BT /F1 20 Tf 100 700 Td (IPC_GEOMETRY_TOKEN) Tj ET";
+            objs[6] = "<< /Length " + QByteArray::number(stream.size()) + " >>\nstream\n" + stream + "\nendstream";
+            QByteArray pdf("%PDF-1.4\n");
+            std::vector<qint64> offs(objs.size(), 0);
+            for (size_t i = 1; i < objs.size(); ++i) {
+                offs[i] = pdf.size();
+                pdf += QByteArray::number(static_cast<qint64>(i)) + " 0 obj\n" + objs[i] + "\nendobj\n";
+            }
+            const qint64 xref = pdf.size();
+            pdf += "xref\n0 " + QByteArray::number(static_cast<qint64>(objs.size())) + "\n0000000000 65535 f \n";
+            for (size_t i = 1; i < offs.size(); ++i) {
+                pdf += QByteArray::number(offs[i]).rightJustified(10, '0') + " 00000 n \n";
+            }
+            pdf += "trailer\n<< /Size " + QByteArray::number(static_cast<qint64>(objs.size())) +
+                   " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n";
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(pdf) == pdf.size();
+        };
+
+        const QString srcPath = tdir.filePath(QStringLiteral("geom_src.pdf"));
+        if (!writeSimplePdf46(srcPath)) {
+            std::cerr << "[FAIL] 46: failed to write geom_src.pdf" << std::endl;
+            return 1;
+        }
+        QByteArray origBytes;
+        {
+            QFile sf(srcPath);
+            if (!sf.open(QIODevice::ReadOnly)) return 1;
+            origBytes = sf.readAll();
+        }
+
+        pdf::ipc::WorkerClient client;
+        client.setWatchdogEnabled(false);
+        const auto opened = client.openDocumentSync(4601, srcPath.toStdString());
+        if (opened.error != pdf::DocumentError::None || opened.pageCount != 2 || opened.pageGeometries.size() != 2) {
+            std::cerr << "[FAIL] 46: failed to open geom_src.pdf" << std::endl;
+            return 1;
+        }
+
+        // 46a. Valid Rotate + Crop + ResetCrop + Save Incremental + Reopen + Text extraction update
+        const auto rotRes = client.setPageGeometrySync(4601, 0, pdf::ipc::SetPageGeometryAction::Rotate, 90, {});
+        if (!rotRes.success || rotRes.geometry.rotation != 1) {
+            std::cerr << "[FAIL] 46a: Rotate 90 failed: " << rotRes.errorMessage.toStdString() << std::endl;
+            return 1;
+        }
+        const auto cropRes = client.setPageGeometrySync(4601, 0, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                                                        pdf::PageRect{50.0, 100.0, 450.0, 750.0});
+        if (!cropRes.success || cropRes.geometry.rotation != 1 ||
+            std::abs(cropRes.geometry.left - 50.0) > 1e-3 ||
+            std::abs(cropRes.geometry.top - 750.0) > 1e-3 ||
+            std::abs(cropRes.geometry.displayWidthPoints() - 650.0) > 1e-3 ||
+            std::abs(cropRes.geometry.displayHeightPoints() - 400.0) > 1e-3) {
+            std::cerr << "[FAIL] 46a: Crop failed or returned wrong geometry" << std::endl;
+            return 1;
+        }
+        const auto rendered = client.renderPageForPrintSync(4601, 0, 1.0, 1.0, 0);
+        if (!rendered.isValid() || std::abs(rendered.width() - 650) > 2 || std::abs(rendered.height() - 400) > 2) {
+            std::cerr << "[FAIL] 46a: worker render size after crop/rotate did not update ("
+                      << rendered.width() << "x" << rendered.height() << ")" << std::endl;
+            return 1;
+        }
+        const auto pageText = client.getPageTextSync(4601, 0);
+        if (!pageText || pageText->empty()) {
+            std::cerr << "[FAIL] 46a: text extraction after crop/rotate returned empty" << std::endl;
+            return 1;
+        }
+
+        const QString savedPath = tdir.filePath(QStringLiteral("geom_saved.pdf"));
+#ifdef Q_OS_UNIX
+        const auto saveRes = client.saveDocumentSync(4601, openWriteFd46(savedPath), true, "");
+#else
+        const auto saveRes = client.saveDocumentSync(4601, -1, true, savedPath);
+#endif
+        if (!saveRes.success) {
+            std::cerr << "[FAIL] 46a: incremental save failed: " << saveRes.errorMessage.toStdString() << std::endl;
+            return 1;
+        }
+        QByteArray savedBytes;
+        {
+            QFile sf(savedPath);
+            if (!sf.open(QIODevice::ReadOnly)) return 1;
+            savedBytes = sf.readAll();
+        }
+        if (!savedBytes.startsWith(origBytes)) {
+            std::cerr << "[FAIL] 46a: incremental save did not preserve original bytes prefix" << std::endl;
+            return 1;
+        }
+        client.closeDocumentSync();
+
+        const auto reopened = client.openDocumentSync(4602, savedPath.toStdString());
+        if (reopened.error != pdf::DocumentError::None || reopened.pageGeometries.size() != 2 ||
+            reopened.pageGeometries[0].rotation != 1 ||
+            std::abs(reopened.pageGeometries[0].left - 50.0) > 1e-3 ||
+            std::abs(reopened.pageGeometries[0].top - 750.0) > 1e-3) {
+            std::cerr << "[FAIL] 46a: reopened saved PDF did not preserve geometry" << std::endl;
+            return 1;
+        }
+        client.closeDocumentSync();
+
+        // 46b. Hostile inputs must fail closed fast (never hang!)
+        if (client.openDocumentSync(4603, srcPath.toStdString()).error != pdf::DocumentError::None) {
+            return 1;
+        }
+        QElapsedTimer hostileTimer;
+        hostileTimer.start();
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        const double infVal = std::numeric_limits<double>::infinity();
+        for (const double badCoord : {nanVal, infVal, -infVal}) {
+            pdf::ipc::SetPageGeometryRequest badReq;
+            badReq.documentId = 4603;
+            badReq.pageIndex = 0;
+            badReq.action = pdf::ipc::SetPageGeometryAction::Crop;
+            badReq.cropBox = {10.0, 10.0, badCoord, 200.0};
+            const QByteArray raw = pdf::ipc::serialize(badReq);
+            pdf::ipc::SetPageGeometryRequest parsed;
+            if (pdf::ipc::deserialize(raw, parsed)) {
+                std::cerr << "[FAIL] 46b: SetPageGeometryRequest deserializer accepted non-finite coordinate"
+                          << std::endl;
+                return 1;
+            }
+        }
+        struct HostileCase {
+            const char* label;
+            int64_t docId;
+            int pageIndex;
+            pdf::ipc::SetPageGeometryAction action;
+            int rot;
+            pdf::PageRect box;
+        };
+        const HostileCase hostileCases[] = {
+            {"wrong docId", 999999, 0, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}},
+            {"negative page index", 4603, -1, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}},
+            {"oob page index", 4603, 2, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}},
+            {"bad angle 45", 4603, 0, pdf::ipc::SetPageGeometryAction::Rotate, 45, {}},
+            {"bad angle -90", 4603, 0, pdf::ipc::SetPageGeometryAction::Rotate, -90, {}},
+            {"bad angle 360", 4603, 0, pdf::ipc::SetPageGeometryAction::Rotate, 360, {}},
+            {"NaN left", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {nanVal, 10.0, 200.0, 200.0}},
+            {"+Inf right", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, 10.0, infVal, 200.0}},
+            {"-Inf bottom", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, -infVal, 200.0, 200.0}},
+            {"huge coords", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, 10.0, 1e9, 1e9}},
+            {"negative outside media", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {-10.0, 10.0, 200.0, 200.0}},
+            {"inverted X", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {200.0, 10.0, 100.0, 200.0}},
+            {"inverted Y", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, 200.0, 200.0, 100.0}},
+            {"zero width", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {100.0, 100.0, 100.0, 200.0}},
+            {"sub-1pt width", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {100.0, 100.0, 100.5, 200.0}},
+            {"sub-1pt height", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {100.0, 100.0, 200.0, 100.5}},
+            {"outside MediaBox right", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, 10.0, 596.0, 700.0}},
+            {"outside MediaBox top", 4603, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, {10.0, 10.0, 500.0, 843.0}},
+        };
+        for (const auto& hc : hostileCases) {
+            const auto r = client.setPageGeometrySync(hc.docId, hc.pageIndex, hc.action, hc.rot, hc.box, 3000);
+            if (r.success) {
+                std::cerr << "[FAIL] 46b: hostile case accepted: " << hc.label << std::endl;
+                return 1;
+            }
+        }
+        if (hostileTimer.elapsed() > 2500) {
+            std::cerr << "[FAIL] 46b: hostile cases stalled (" << hostileTimer.elapsed() << " ms)" << std::endl;
+            return 1;
+        }
+        client.closeDocumentSync();
+
+        // 46c. Placeholder page must be rejected fail-closed
+        const QString badPagePath = tdir.filePath(QStringLiteral("bad_placeholder.pdf"));
+        if (!writeSimplePdf46(badPagePath, "0 0 2000000 2000000")) {
+            return 1;
+        }
+        const auto badOpened = client.openDocumentSync(4604, badPagePath.toStdString());
+        if (badOpened.error != pdf::DocumentError::None || badOpened.pageGeometries.size() != 2 ||
+            !badOpened.pageGeometries[1].isPlaceholder) {
+            std::cerr << "[FAIL] 46c: expected page 1 placeholder geometry" << std::endl;
+            return 1;
+        }
+        if (client.setPageGeometrySync(4604, 1, pdf::ipc::SetPageGeometryAction::Rotate, 90, {}, 3000).success ||
+            client.setPageGeometrySync(4604, 1, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                                         pdf::PageRect{10, 10, 100, 100}, 3000).success) {
+            std::cerr << "[FAIL] 46c: placeholder page unexpectedly allowed geometry edit" << std::endl;
+            return 1;
+        }
+        client.closeDocumentSync();
+        client.stop();
+
+        // 46d. Truncated raw SetPageGeometryRequest packet must return error without crashing worker
+        {
+            const QString rawSocketName = QStringLiteral("pdf_test46_trunc_%1").arg(QCoreApplication::applicationPid());
+            QProcess rawWorker;
+            rawWorker.start(workerExe, QStringList() << QStringLiteral("--socket") << rawSocketName);
+            if (!rawWorker.waitForStarted(5000)) return 1;
+            QLocalSocket sock;
+            sock.setSocketOptions(QLocalSocket::AbstractNamespaceOption);
+            if (!waitFor([&]() {
+                    if (sock.state() != QLocalSocket::ConnectedState && sock.state() != QLocalSocket::ConnectingState) {
+                        sock.connectToServer(rawSocketName);
+                    }
+                    return sock.state() == QLocalSocket::ConnectedState;
+                }, 5000)) {
+                rawWorker.kill();
+                return 1;
+            }
+            QByteArray rawIn;
+            QObject::connect(&sock, &QLocalSocket::readyRead, [&]() { rawIn.append(sock.readAll()); });
+            QByteArray fullReq = pdf::ipc::serialize(pdf::ipc::SetPageGeometryRequest{
+                1, 0, pdf::ipc::SetPageGeometryAction::Crop, 0, pdf::PageRect{10, 10, 200, 200}
+            });
+            fullReq.truncate(10); // truncated mid-packet!
+            sock.write(pdf::ipc::buildPacket(pdf::ipc::MessageType::SetPageGeometryRequest, fullReq));
+            sock.flush();
+            if (!waitFor([&]() {
+                    if (static_cast<size_t>(rawIn.size()) < sizeof(pdf::ipc::PacketHeader)) return false;
+                    pdf::ipc::PacketHeader hdr{};
+                    std::memcpy(&hdr, rawIn.constData(), sizeof(hdr));
+                    return rawIn.size() >= static_cast<qsizetype>(sizeof(hdr) + hdr.payloadSize);
+                }, 3000)) {
+                std::cerr << "[FAIL] 46d: truncated SetPageGeometryRequest received no reply" << std::endl;
+                rawWorker.kill();
+                return 1;
+            }
+            pdf::ipc::PacketHeader hdr{};
+            std::memcpy(&hdr, rawIn.constData(), sizeof(hdr));
+            const QByteArray replyPayload = rawIn.mid(static_cast<qsizetype>(sizeof(hdr)),
+                                                      static_cast<qsizetype>(hdr.payloadSize));
+            pdf::ipc::SetPageGeometryResponse resp;
+            if (static_cast<pdf::ipc::MessageType>(hdr.type) != pdf::ipc::MessageType::SetPageGeometryResponse ||
+                !pdf::ipc::deserialize(replyPayload, resp) || resp.success) {
+                std::cerr << "[FAIL] 46d: invalid response to truncated SetPageGeometryRequest" << std::endl;
+                rawWorker.kill();
+                return 1;
+            }
+            rawWorker.kill();
+            rawWorker.waitForFinished(3000);
+        }
+
+        // 46e. EditLog::opsSinceSave & EditLog::replay across worker restart (including undo back to saved state)
+        {
+            pdf::EditLog log;
+            const pdf::PageRect crop1{40.0, 60.0, 500.0, 700.0};
+            const pdf::PageRect crop2{80.0, 120.0, 420.0, 620.0};
+            const pdf::PageRect media{0.0, 0.0, 595.0, 842.0};
+            log.recordRotatePage(0, 0, 90);
+            log.recordSetPageCrop(0, media, crop1, false, true);
+
+            pdf::ipc::WorkerClient c1;
+            c1.setWatchdogEnabled(false);
+            if (c1.openDocumentSync(4605, srcPath.toStdString()).error != pdf::DocumentError::None) return 1;
+            if (!log.replay(&c1, 4605)) {
+                std::cerr << "[FAIL] 46e: initial EditLog::replay failed" << std::endl;
+                return 1;
+            }
+            const QString midSavedPath = tdir.filePath(QStringLiteral("geom_mid_saved.pdf"));
+#ifdef Q_OS_UNIX
+            if (!c1.saveDocumentSync(4605, openWriteFd46(midSavedPath), true, "").success) return 1;
+#else
+            if (!c1.saveDocumentSync(4605, -1, true, midSavedPath).success) return 1;
+#endif
+            log.markSaved();
+
+            // Apply second crop then undo back to saved crop1; opsSinceSave must be empty and worker stays at crop1
+            log.recordSetPageCrop(0, crop1, crop2, true, true);
+            pdf::EditCommand undone;
+            if (!log.undo(undone) || !log.opsSinceSave().empty()) {
+                std::cerr << "[FAIL] 46e: undo back to saved crop did not produce empty opsSinceSave()" << std::endl;
+                return 1;
+            }
+            // Now redo crop2 AND rotate 180 before worker crash
+            pdf::EditCommand redone;
+            if (!log.redo(redone)) return 1;
+            log.recordRotatePage(0, 90, 180);
+            c1.killWorkerForTesting();
+
+            pdf::ipc::WorkerClient c2;
+            c2.setWatchdogEnabled(false);
+            if (c2.openDocumentSync(4606, midSavedPath.toStdString()).error != pdf::DocumentError::None) return 1;
+            if (!log.replay(&c2, 4606)) {
+                std::cerr << "[FAIL] 46e: EditLog::replay after crash failed" << std::endl;
+                return 1;
+            }
+            // Simulate crash while back at saved state: reopen midSavedPath in fresh worker and replay empty opsSinceSave()
+            if (!log.undo(undone) || !log.undo(undone) || !log.opsSinceSave().empty()) return 1;
+            c2.killWorkerForTesting();
+
+            pdf::ipc::WorkerClient c3;
+            c3.setWatchdogEnabled(false);
+            if (c3.openDocumentSync(4607, midSavedPath.toStdString()).error != pdf::DocumentError::None) return 1;
+            if (!log.replay(&c3, 4607)) {
+                std::cerr << "[FAIL] 46e: EditLog::replay after undo-to-saved failed" << std::endl;
+                return 1;
+            }
+            const auto bufSaved = c3.renderPageForPrintSync(4607, 0, 1.0, 1.0, 0);
+            if (!bufSaved.isValid() || std::abs(bufSaved.width() - 640) > 2 || std::abs(bufSaved.height() - 460) > 2) {
+                std::cerr << "[FAIL] 46e: replayed geometry after undo-to-saved mismatch ("
+                          << bufSaved.width() << "x" << bufSaved.height() << ")" << std::endl;
+                return 1;
+            }
+
+            // Also test undo PAST saved state before crash: undo SetPageCrop (back to uncropped media 595x842 rot=90 -> 842x595)
+            if (!log.undo(undone)) return 1;
+            c3.killWorkerForTesting();
+            pdf::ipc::WorkerClient c4;
+            c4.setWatchdogEnabled(false);
+            if (c4.openDocumentSync(4608, midSavedPath.toStdString()).error != pdf::DocumentError::None) return 1;
+            if (!log.replay(&c4, 4608)) {
+                std::cerr << "[FAIL] 46e: EditLog::replay undo-past-save ResetCrop failed" << std::endl;
+                return 1;
+            }
+            const auto bufPastSave = c4.renderPageForPrintSync(4608, 0, 1.0, 1.0, 0);
+            if (!bufPastSave.isValid() || std::abs(bufPastSave.width() - 842) > 2 || std::abs(bufPastSave.height() - 595) > 2) {
+                std::cerr << "[FAIL] 46e: replayed geometry after undo-past-save mismatch ("
+                          << bufPastSave.width() << "x" << bufPastSave.height() << ")" << std::endl;
+                return 1;
+            }
+            c4.closeDocumentSync();
+            c4.stop();
+        }
+
+        // 46f. 1,000-page inherited-MediaBox fixture stays lazy over OpenDocument and resolves single page over SetPageGeometry
+        {
+            const QString largeFixture =
+                QFileInfo(samplePdf).dir().filePath(QStringLiteral("tests/fixtures/inherited_mediabox_1000p.pdf"));
+            if (!QFileInfo::exists(largeFixture)) {
+                std::cerr << "[FAIL] 46f: missing fixture " << largeFixture.toStdString() << std::endl;
+                return 1;
+            }
+            pdf::ipc::WorkerClient cLarge;
+            cLarge.setWatchdogEnabled(false);
+            const auto openedLarge = cLarge.openDocumentSync(4609, largeFixture.toStdString());
+            if (openedLarge.error != pdf::DocumentError::None || openedLarge.pageCount != 1000 ||
+                openedLarge.pageGeometries.size() != 1000 ||
+                !openedLarge.pageGeometries[0].mediaBoxUnresolved ||
+                !openedLarge.pageGeometries[999].mediaBoxUnresolved ||
+                std::abs(openedLarge.pageGeometries[500].mediaRight - 540.0) > 1e-3) {
+                std::cerr << "[FAIL] 46f: OpenResult eagerly resolved or misread 1000p inherited MediaBox" << std::endl;
+                return 1;
+            }
+            const auto resolved500 = cLarge.setPageGeometrySync(
+                4609, 500, pdf::ipc::SetPageGeometryAction::Resolve, 0, {});
+            if (!resolved500.success || resolved500.geometry.mediaBoxUnresolved ||
+                !resolved500.geometry.hasExplicitCrop ||
+                std::abs(resolved500.geometry.mediaRight - 612.0) > 1e-3) {
+                std::cerr << "[FAIL] 46f: SetPageGeometryAction::Resolve did not return true inherited MediaBox" << std::endl;
+                return 1;
+            }
+            // Directly cropping page 600 without prior Resolve must resolve lazily and validate against true [0 0 612 792].
+            const auto cropOk = cLarge.setPageGeometrySync(
+                4609, 600, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                pdf::PageRect{10.0, 10.0, 590.0, 750.0});
+            const auto cropBad = cLarge.setPageGeometrySync(
+                4609, 601, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                pdf::PageRect{10.0, 10.0, 613.0, 750.0});
+            if (!cropOk.success || cropOk.geometry.mediaBoxUnresolved ||
+                std::abs(cropOk.geometry.mediaRight - 612.0) > 1e-3 || cropBad.success) {
+                std::cerr << "[FAIL] 46f: lazy MediaBox crop validation failed over IPC" << std::endl;
+                return 1;
+            }
+            cLarge.closeDocumentSync();
+            cLarge.stop();
+        }
+
+        std::cout << "  -> Passed: SetPageGeometry IPC, hostile rejection, placeholder guard, and replay verified." << std::endl;
     }
 
     std::cout << "========================================" << std::endl;

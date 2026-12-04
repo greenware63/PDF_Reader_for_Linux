@@ -218,6 +218,14 @@ void testPayloadWithAllTypes(const uint8_t* data, size_t size) {
         OrganizePagesResponse msg;
         deserialize(payload, msg);
     }
+    {
+        SetPageGeometryRequest msg;
+        deserialize(payload, msg);
+    }
+    {
+        SetPageGeometryResponse msg;
+        deserialize(payload, msg);
+    }
 }
 
 bool rejectsInvalidPageGeometry(const pdf::PageGeometry& geometry) {
@@ -527,6 +535,66 @@ int main(int argc, char* argv[]) {
             true,
             pdf::OrganizeOutputPath::PrimaryScratch,
         };
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryRequest req{
+            42,
+            0,
+            SetPageGeometryAction::Crop,
+            90,
+            pdf::PageRect{50.0, 60.0, 500.0, 700.0},
+        };
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryResponse res;
+        res.documentId = 42;
+        res.pageIndex = 0;
+        res.success = true;
+        res.geometry = pdf::PageGeometry{50.0, 60.0, 500.0, 700.0, 0.0, 0.0, 612.0, 792.0, 1, false, true};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryRequest req{
+            42,
+            0,
+            SetPageGeometryAction::ResetCrop,
+            0,
+            pdf::PageRect{},
+        };
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryRequest req{
+            42,
+            0,
+            SetPageGeometryAction::Resolve,
+            0,
+            pdf::PageRect{},
+        };
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryResponse res;
+        res.documentId = 42;
+        res.pageIndex = 0;
+        res.success = true;
+        res.geometry = pdf::PageGeometry{40.0, 50.0, 540.0, 700.0, 40.0, 50.0, 540.0, 700.0, 0, false, false, true};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryResponse res;
+        res.documentId = 0;
+        res.pageIndex = -1;
+        res.success = false;
+        res.errorMessage = QStringLiteral("Malformed SetPageGeometryRequest");
         QByteArray b = serialize(res);
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }

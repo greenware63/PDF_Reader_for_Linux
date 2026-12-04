@@ -142,6 +142,11 @@ public:
     void setPageGeometries(const std::vector<pdf::PageGeometry>& pageGeometries);
 
     /**
+     * @brief Updates the geometry of a single page and recomputes layout.
+     */
+    bool setPageGeometry(int pageIndex, const pdf::PageGeometry& geometry);
+
+    /**
      * @brief Recomputes 64-bit pixel layout when scale, device pixel ratio, or viewport width changes.
      */
     void updateLayout(double scale, double dpr, int64_t viewportWidth = 0,

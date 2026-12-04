@@ -458,6 +458,29 @@ struct SetFormFieldChoiceResponse {
     QString errorMessage;
 };
 
+enum class SetPageGeometryAction : uint32_t {
+    Rotate = 0,
+    Crop = 1,
+    ResetCrop = 2,
+    Resolve = 3
+};
+
+struct SetPageGeometryRequest {
+    int64_t documentId{0};
+    int pageIndex{0};
+    SetPageGeometryAction action{SetPageGeometryAction::Rotate};
+    int rotationDegrees{0};
+    pdf::PageRect cropBox;
+};
+
+struct SetPageGeometryResponse {
+    int64_t documentId{0};
+    int pageIndex{0};
+    bool success{false};
+    QString errorMessage;
+    pdf::PageGeometry geometry;
+};
+
 
 // Message stream operators
 QDataStream& operator<<(QDataStream& out, const ExtractPagesRequest& req);
@@ -619,6 +642,10 @@ QDataStream& operator<<(QDataStream& out, const SetFormFieldChoiceRequest& req);
 QDataStream& operator>>(QDataStream& in, SetFormFieldChoiceRequest& req);
 QDataStream& operator<<(QDataStream& out, const SetFormFieldChoiceResponse& res);
 QDataStream& operator>>(QDataStream& in, SetFormFieldChoiceResponse& res);
+QDataStream& operator<<(QDataStream& out, const SetPageGeometryRequest& req);
+QDataStream& operator>>(QDataStream& in, SetPageGeometryRequest& req);
+QDataStream& operator<<(QDataStream& out, const SetPageGeometryResponse& res);
+QDataStream& operator>>(QDataStream& in, SetPageGeometryResponse& res);
 
 // --- Serialization Templates ---
 

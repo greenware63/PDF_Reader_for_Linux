@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <unordered_map>
 
 namespace pdf {
 
@@ -30,6 +31,9 @@ public:
     int pageCount() const override;
     std::pair<double, double> pageSizePoints(int pageIndex) const override;
     PageGeometry pageGeometry(int pageIndex) const override;
+    PageGeometry resolvePageGeometry(int pageIndex) override;
+    bool setPageRotation(int pageIndex, int rotationDegrees) override;
+    bool setPageCropBox(int pageIndex, const PageRect& cropBox) override;
     std::unique_ptr<IPage> getPage(int pageIndex) override;
     std::vector<OutlineItem> getOutline() const override;
     std::string getPageLabel(int pageIndex) const override;
@@ -61,6 +65,7 @@ private:
     std::string m_sourcePassword;
     bool m_isStreamedSource{false};
     DocumentError m_lastError{DocumentError::None};
+    mutable std::unordered_map<int, PageRect> m_resolvedInheritedMediaBoxes;
 };
 
 } // namespace pdf

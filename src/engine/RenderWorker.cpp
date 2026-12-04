@@ -1,4 +1,5 @@
 #include "engine/RenderWorker.h"
+#include "engine/PageCrop.h"
 #include "engine/SearchText.h"
 #include "redact/Redaction.h"
 #include "ipc/IpcMessages.h"
@@ -231,6 +232,112 @@ void RenderWorker::stop() {
     if (m_thread.joinable()) {
         m_thread.join();
     }
+}
+
+ipc::SetPageGeometryResponse RenderWorker::setPageGeometrySync(
+    int64_t documentId, int pageIndex, ipc::SetPageGeometryAction action,
+    int rotationDegrees, const PageRect& cropBox, int timeoutMs) {
+    (void)timeoutMs;
+    ipc::SetPageGeometryResponse failed;
+    failed.documentId = documentId;
+    failed.pageIndex = pageIndex;
+    failed.success = false;
+
+    auto promise = std::make_shared<std::promise<ipc::SetPageGeometryResponse>>();
+    auto future = promise->get_future();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_running.load()) {
+            failed.errorMessage = QStringLiteral("Worker not running");
+            return failed;
+        }
+        if (documentId != m_activeDocumentId.load()) {
+            failed.errorMessage = QStringLiteral("Document ID mismatch");
+            return failed;
+        }
+
+        m_controlQueue.push_back({[this, documentId, pageIndex, action, rotationDegrees, cropBox, promise]() {
+        ipc::SetPageGeometryResponse result;
+        result.documentId = documentId;
+        result.pageIndex = pageIndex;
+        if (!m_workerDocument || documentId != m_activeDocumentId.load()) {
+            result.errorMessage = QStringLiteral("Document is not open or document ID mismatch");
+            promise->set_value(std::move(result));
+            return;
+        }
+        if (pageIndex < 0 || pageIndex >= m_workerDocument->pageCount()) {
+            result.errorMessage = QStringLiteral("Page index out of range");
+            promise->set_value(std::move(result));
+            return;
+        }
+        const PageGeometry before = m_workerDocument->resolvePageGeometry(pageIndex);
+        if (!before.isValid() || before.isPlaceholder) {
+            result.errorMessage = QStringLiteral("Page geometry is unavailable");
+            promise->set_value(std::move(result));
+            return;
+        }
+        if (action == ipc::SetPageGeometryAction::Resolve) {
+            result.geometry = before;
+            result.success = !before.mediaBoxUnresolved;
+            if (!result.success) {
+                result.errorMessage = QStringLiteral("Failed to resolve inherited MediaBox");
+            }
+            promise->set_value(std::move(result));
+            return;
+        }
+
+        noteProgress(ipc::WorkerOp::Annotate);
+        struct GeometryGuard {
+            RenderWorker* w;
+            ~GeometryGuard() { w->noteProgress(ipc::WorkerOp::Idle); }
+        } guard{this};
+
+        bool applied = false;
+        auto evictCachedPage = [&]() {
+            if (auto cacheIt = m_workerPageCache.find(pageIndex); cacheIt != m_workerPageCache.end()) {
+                m_workerPageLru.erase(cacheIt->second.second);
+                m_workerPageCache.erase(cacheIt);
+                m_cachedPageCount.store(m_workerPageCache.size(), std::memory_order_relaxed);
+            }
+        };
+        if (action == ipc::SetPageGeometryAction::Rotate) {
+            if (rotationDegrees != 0 && rotationDegrees != 90 &&
+                rotationDegrees != 180 && rotationDegrees != 270) {
+                result.errorMessage = QStringLiteral("Invalid rotation angle");
+                promise->set_value(std::move(result));
+                return;
+            }
+            evictCachedPage();
+            applied = m_workerDocument->setPageRotation(pageIndex, rotationDegrees);
+        } else if (action == ipc::SetPageGeometryAction::Crop) {
+            if (!validateCropBoxInMediaBox(cropBox, before)) {
+                result.errorMessage = QStringLiteral("Invalid or out-of-bounds crop box");
+                promise->set_value(std::move(result));
+                return;
+            }
+            evictCachedPage();
+            applied = m_workerDocument->setPageCropBox(pageIndex, cropBox);
+        } else if (action == ipc::SetPageGeometryAction::ResetCrop) {
+            PageRect reset{before.mediaLeft, before.mediaBottom,
+                           before.mediaRight, before.mediaTop};
+            evictCachedPage();
+            applied = m_workerDocument->setPageCropBox(pageIndex, reset);
+        }
+        if (!applied) {
+            result.errorMessage = QStringLiteral("Rejected invalid page geometry operation");
+            promise->set_value(std::move(result));
+            return;
+        }
+        result.geometry = m_workerDocument->pageGeometry(pageIndex);
+        result.success = result.geometry.isValid() && !result.geometry.isPlaceholder;
+        if (!result.success) {
+            result.errorMessage = QStringLiteral("Page geometry became invalid");
+        }
+        promise->set_value(std::move(result));
+    }});
+        m_cv.notify_one();
+    }
+    return future.get();
 }
 
 OpenResult RenderWorker::openDocumentSync(int64_t documentId, const std::string& filePath, const std::string& password, int fd) {

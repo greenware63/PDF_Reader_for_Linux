@@ -1,12 +1,13 @@
 #include "ipc/IpcMessages.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace pdf {
 namespace {
 
 constexpr quint32 MAX_PAGE_COUNT = 100000;
-constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 69;
+constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 71;
 constexpr quint32 MAX_OUTLINE_ITEMS = 10000;
 constexpr quint32 MAX_PAGE_CHARACTERS = 4000000;
 constexpr quint32 IPC_MAX_SEARCH_MATCHES = 10000;
@@ -35,6 +36,35 @@ bool validateCollection(QDataStream& stream, quint32 count, quint32 limit,
     return true;
 }
 
+void writePageGeometry(QDataStream& out, const PageGeometry& geometry) {
+    out << geometry.left << geometry.bottom << geometry.right << geometry.top
+        << geometry.mediaLeft << geometry.mediaBottom << geometry.mediaRight << geometry.mediaTop
+        << static_cast<qint32>(geometry.rotation)
+        << static_cast<quint8>(geometry.isPlaceholder ? 1 : 0)
+        << static_cast<quint8>(geometry.hasExplicitCrop ? 1 : 0)
+        << static_cast<quint8>(geometry.mediaBoxUnresolved ? 1 : 0);
+}
+
+bool readPageGeometry(QDataStream& in, PageGeometry& geometry) {
+    qint32 rotation = 0;
+    quint8 isPlaceholder = 0;
+    quint8 hasExplicitCrop = 0;
+    quint8 mediaBoxUnresolved = 0;
+    in >> geometry.left >> geometry.bottom >> geometry.right >> geometry.top
+       >> geometry.mediaLeft >> geometry.mediaBottom >> geometry.mediaRight >> geometry.mediaTop
+       >> rotation >> isPlaceholder >> hasExplicitCrop >> mediaBoxUnresolved;
+    if (in.status() != QDataStream::Ok || isPlaceholder > 1 || hasExplicitCrop > 1 ||
+        mediaBoxUnresolved > 1) {
+        in.setStatus(QDataStream::ReadCorruptData);
+        return false;
+    }
+    geometry.rotation = rotation;
+    geometry.isPlaceholder = isPlaceholder != 0;
+    geometry.hasExplicitCrop = hasExplicitCrop != 0;
+    geometry.mediaBoxUnresolved = mediaBoxUnresolved != 0;
+    return true;
+}
+
 } // namespace
 
 // DocumentError
@@ -56,10 +86,7 @@ QDataStream& operator<<(QDataStream& out, const OpenResult& res) {
     out << static_cast<qint32>(res.pageCount);
     out << static_cast<quint32>(res.pageGeometries.size());
     for (const auto& geometry : res.pageGeometries) {
-        out << geometry.left << geometry.bottom << geometry.right << geometry.top
-            << geometry.mediaLeft << geometry.mediaBottom << geometry.mediaRight << geometry.mediaTop;
-        out << static_cast<qint32>(geometry.rotation)
-            << static_cast<quint8>(geometry.isPlaceholder ? 1 : 0);
+        writePageGeometry(out, geometry);
     }
     out << static_cast<quint32>(res.pageLabels.size());
     for (const auto& label : res.pageLabels) {
@@ -90,21 +117,7 @@ QDataStream& operator>>(QDataStream& in, OpenResult& res) {
     res.pageGeometries.reserve(sizeCount);
     for (quint32 i = 0; i < sizeCount; ++i) {
         PageGeometry geometry;
-        qint32 rotation = 0;
-        quint8 isPlaceholder = 0;
-        in >> geometry.left >> geometry.bottom >> geometry.right >> geometry.top
-           >> geometry.mediaLeft >> geometry.mediaBottom >> geometry.mediaRight >> geometry.mediaTop
-           >> rotation >> isPlaceholder;
-        if (in.status() != QDataStream::Ok) {
-            return in;
-        }
-        if (isPlaceholder > 1) {
-            in.setStatus(QDataStream::ReadCorruptData);
-            return in;
-        }
-        geometry.rotation = rotation;
-        geometry.isPlaceholder = isPlaceholder != 0;
-        if (!geometry.isValid()) {
+        if (!readPageGeometry(in, geometry) || !geometry.isValid()) {
             in.setStatus(QDataStream::ReadCorruptData);
             return in;
         }
@@ -1977,6 +1990,64 @@ QDataStream& operator>>(QDataStream& in, SetFormFieldChoiceResponse& res) {
     if (pageIdx < 0 || controlIdx < 0 ||
         res.fieldName.size() > static_cast<qsizetype>(kMaxFormFieldNameChars) ||
         res.errorMessage.size() > 4096) {
+        in.setStatus(QDataStream::ReadCorruptData);
+    }
+    return in;
+}
+
+// SetPageGeometryRequest
+QDataStream& operator<<(QDataStream& out, const SetPageGeometryRequest& req) {
+    out << static_cast<qint64>(req.documentId)
+        << static_cast<qint32>(req.pageIndex)
+        << static_cast<quint32>(req.action)
+        << static_cast<qint32>(req.rotationDegrees)
+        << req.cropBox.left << req.cropBox.bottom
+        << req.cropBox.right << req.cropBox.top;
+    return out;
+}
+
+QDataStream& operator>>(QDataStream& in, SetPageGeometryRequest& req) {
+    qint64 documentId = 0;
+    qint32 pageIndex = 0;
+    quint32 action = 0;
+    qint32 rotation = 0;
+    in >> documentId >> pageIndex >> action >> rotation
+       >> req.cropBox.left >> req.cropBox.bottom
+       >> req.cropBox.right >> req.cropBox.top;
+    req.documentId = documentId;
+    req.pageIndex = pageIndex;
+    req.rotationDegrees = rotation;
+    if (action > static_cast<quint32>(SetPageGeometryAction::Resolve)) {
+        in.setStatus(QDataStream::ReadCorruptData);
+        return in;
+    }
+    req.action = static_cast<SetPageGeometryAction>(action);
+    if (pageIndex < 0 || !std::isfinite(req.cropBox.left) ||
+        !std::isfinite(req.cropBox.bottom) || !std::isfinite(req.cropBox.right) ||
+        !std::isfinite(req.cropBox.top)) {
+        in.setStatus(QDataStream::ReadCorruptData);
+    }
+    return in;
+}
+
+// SetPageGeometryResponse
+QDataStream& operator<<(QDataStream& out, const SetPageGeometryResponse& res) {
+    out << static_cast<qint64>(res.documentId)
+        << static_cast<qint32>(res.pageIndex)
+        << res.success << res.errorMessage;
+    writePageGeometry(out, res.geometry);
+    return out;
+}
+
+QDataStream& operator>>(QDataStream& in, SetPageGeometryResponse& res) {
+    qint64 documentId = 0;
+    qint32 pageIndex = 0;
+    in >> documentId >> pageIndex >> res.success >> res.errorMessage;
+    res.documentId = documentId;
+    res.pageIndex = pageIndex;
+    if (!readPageGeometry(in, res.geometry) || pageIndex < -1 ||
+        (res.success && pageIndex < 0) || res.errorMessage.size() > 4096 ||
+        (res.success && !res.geometry.isValid())) {
         in.setStatus(QDataStream::ReadCorruptData);
     }
     return in;

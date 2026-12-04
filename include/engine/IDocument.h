@@ -96,6 +96,15 @@ public:
      */
     virtual PageGeometry pageGeometry(int pageIndex) const = 0;
 
+    /// Returns page geometry with any inherited MediaBox resolved from parent /Pages nodes.
+    virtual PageGeometry resolvePageGeometry(int pageIndex) = 0;
+
+    /// Applies a persistent intrinsic clockwise rotation to one page.
+    virtual bool setPageRotation(int pageIndex, int rotationDegrees) = 0;
+
+    /// Applies a persistent visible CropBox to one page in PDF user space.
+    virtual bool setPageCropBox(int pageIndex, const PageRect& cropBox) = 0;
+
     /**
      * @brief Loads and returns a page object. Keeps document alive via shared ownership.
      * @param pageIndex 0-based page index.

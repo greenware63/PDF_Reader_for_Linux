@@ -89,7 +89,10 @@ cmake -B "${BUILD_DIR_TSAN}" -S "${REPO_ROOT}" -G Ninja \
 
 cmake --build "${BUILD_DIR_TSAN}"
 
-export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=${REPO_ROOT}/ci/tsan_suppressions.txt"
+TSAN_SUPP_TMP="$(mktemp /tmp/pdf_tsan_supp.XXXXXX)"
+trap 'rm -f "${TSAN_SUPP_TMP}"' EXIT
+cp "${REPO_ROOT}/ci/tsan_suppressions.txt" "${TSAN_SUPP_TMP}"
+export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=${TSAN_SUPP_TMP}"
 
 # Modern kernels (Linux 6.6+, e.g. WSL2/Docker kernel 6.18) use high-entropy ASLR
 # which conflicts with ThreadSanitizer's static virtual memory map.

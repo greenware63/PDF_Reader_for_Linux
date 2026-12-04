@@ -196,6 +196,67 @@ uint64_t EditLog::recordSetFormFieldChoice(int pageIndex, const QString& fieldNa
     return cmd.id;
 }
 
+uint64_t EditLog::recordRotatePage(int pageIndex, int before, int after) {
+    if (m_cursor < m_commands.size()) {
+        const size_t savedBase = m_savedValid ? m_savedCursor : m_savedPrefix;
+        if (savedBase > m_cursor) {
+            for (size_t i = m_cursor; i < savedBase && i < m_commands.size(); ++i) {
+                m_savedExtra.push_back(m_commands[i]);
+            }
+            m_savedPrefix = m_cursor;
+            m_savedValid = false;
+        }
+        m_commands.erase(m_commands.begin() + static_cast<std::ptrdiff_t>(m_cursor), m_commands.end());
+    }
+
+    EditCommand cmd;
+    cmd.id = m_nextCommandId++;
+    cmd.pageIndex = pageIndex;
+    cmd.type = EditCommandType::RotatePage;
+    cmd.rotationBefore = before;
+    cmd.rotationAfter = after;
+
+    m_commands.push_back(std::move(cmd));
+    m_cursor = m_commands.size();
+
+    Q_EMIT stateChanged();
+    Q_EMIT dirtyChanged(isDirty());
+
+    return cmd.id;
+}
+
+uint64_t EditLog::recordSetPageCrop(int pageIndex, const PageRect& before, const PageRect& after,
+                                    bool hadExplicitCropBefore, bool hadExplicitCropAfter) {
+    if (m_cursor < m_commands.size()) {
+        const size_t savedBase = m_savedValid ? m_savedCursor : m_savedPrefix;
+        if (savedBase > m_cursor) {
+            for (size_t i = m_cursor; i < savedBase && i < m_commands.size(); ++i) {
+                m_savedExtra.push_back(m_commands[i]);
+            }
+            m_savedPrefix = m_cursor;
+            m_savedValid = false;
+        }
+        m_commands.erase(m_commands.begin() + static_cast<std::ptrdiff_t>(m_cursor), m_commands.end());
+    }
+
+    EditCommand cmd;
+    cmd.id = m_nextCommandId++;
+    cmd.pageIndex = pageIndex;
+    cmd.type = EditCommandType::SetPageCrop;
+    cmd.cropBefore = before;
+    cmd.cropAfter = after;
+    cmd.hadExplicitCropBefore = hadExplicitCropBefore;
+    cmd.hadExplicitCropAfter = hadExplicitCropAfter;
+
+    m_commands.push_back(std::move(cmd));
+    m_cursor = m_commands.size();
+
+    Q_EMIT stateChanged();
+    Q_EMIT dirtyChanged(isDirty());
+
+    return cmd.id;
+}
+
 bool EditLog::canUndo() const {
     return m_cursor > 0;
 }
@@ -262,17 +323,32 @@ std::vector<EditCommand> EditLog::activeCommands() const {
                                     m_commands.begin() + static_cast<std::ptrdiff_t>(m_cursor));
 }
 
+namespace {
+
+EditOp makeAnnotationOp(EditOp::Kind kind, bool add, int pageIndex,
+                        const AnnotationItem& item, const QString& name) {
+    EditOp op;
+    op.kind = kind;
+    op.add = add;
+    op.pageIndex = pageIndex;
+    op.item = item;
+    op.name = name;
+    return op;
+}
+
+} // namespace
+
 std::vector<EditOp> EditLog::opsSinceSave() const {
     std::vector<EditOp> ops;
     // Saved items that are no longer part of the log.
     for (auto it = m_savedExtra.rbegin(); it != m_savedExtra.rend(); ++it) {
         if (it->type == EditCommandType::AddAnnotation) {
-            ops.push_back({EditOp::Kind::RemoveAnnotation, false, it->pageIndex, {}, it->after.name, {}, 0, {}, {}, false, {}, -1});
+            ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, it->pageIndex, {}, it->after.name));
         } else if (it->type == EditCommandType::DeleteAnnotation) {
-            ops.push_back({EditOp::Kind::AddAnnotation, true, it->pageIndex, it->before, it->before.name, {}, 0, {}, {}, false, {}, -1});
+            ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, it->pageIndex, it->before, it->before.name));
         } else if (it->type == EditCommandType::ModifyAnnotation) {
-            ops.push_back({EditOp::Kind::RemoveAnnotation, false, it->pageIndex, {}, it->after.name, {}, 0, {}, {}, false, {}, -1});
-            ops.push_back({EditOp::Kind::AddAnnotation, true, it->pageIndex, it->before, it->before.name, {}, 0, {}, {}, false, {}, -1});
+            ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, it->pageIndex, {}, it->after.name));
+            ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, it->pageIndex, it->before, it->before.name));
         } else if (it->type == EditCommandType::SetFormFieldText) {
             EditOp op; op.kind = EditOp::Kind::SetFormFieldText; op.pageIndex = it->pageIndex; op.fieldName = it->fieldName;
             op.controlIndex = it->controlIndex; op.text = it->textBefore; op.vectorOutlines = it->vectorOutlinesBefore;
@@ -285,6 +361,14 @@ std::vector<EditOp> EditLog::opsSinceSave() const {
             EditOp op; op.kind = EditOp::Kind::SetFormFieldChoice; op.pageIndex = it->pageIndex; op.fieldName = it->fieldName;
             op.controlIndex = it->controlIndex; op.selectedIndices = it->choiceBefore;
             ops.push_back(std::move(op));
+        } else if (it->type == EditCommandType::RotatePage) {
+            EditOp op; op.kind = EditOp::Kind::SetPageRotation; op.pageIndex = it->pageIndex;
+            op.rotation = it->rotationBefore;
+            ops.push_back(std::move(op));
+        } else if (it->type == EditCommandType::SetPageCrop) {
+            EditOp op; op.kind = EditOp::Kind::SetPageCrop; op.pageIndex = it->pageIndex;
+            op.cropBox = it->cropBefore; op.resetCrop = !it->hadExplicitCropBefore;
+            ops.push_back(std::move(op));
         }
     }
     const size_t base = m_savedValid ? m_savedCursor : m_savedPrefix;
@@ -292,12 +376,12 @@ std::vector<EditOp> EditLog::opsSinceSave() const {
         for (size_t i = base; i < m_cursor && i < m_commands.size(); ++i) {
             const auto& cmd = m_commands[i];
             if (cmd.type == EditCommandType::AddAnnotation) {
-                ops.push_back({EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.after, cmd.after.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.after, cmd.after.name));
             } else if (cmd.type == EditCommandType::DeleteAnnotation) {
-                ops.push_back({EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.before.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.before.name));
             } else if (cmd.type == EditCommandType::ModifyAnnotation) {
-                ops.push_back({EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.before.name, {}, 0, {}, {}, false, {}, -1});
-                ops.push_back({EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.after, cmd.after.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.before.name));
+                ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.after, cmd.after.name));
             } else if (cmd.type == EditCommandType::SetFormFieldText) {
                 EditOp op; op.kind = EditOp::Kind::SetFormFieldText; op.pageIndex = cmd.pageIndex; op.fieldName = cmd.fieldName;
                 op.controlIndex = cmd.controlIndex; op.text = cmd.textAfter; op.vectorOutlines = cmd.vectorOutlines;
@@ -310,18 +394,26 @@ std::vector<EditOp> EditLog::opsSinceSave() const {
                 EditOp op; op.kind = EditOp::Kind::SetFormFieldChoice; op.pageIndex = cmd.pageIndex; op.fieldName = cmd.fieldName;
                 op.controlIndex = cmd.controlIndex; op.selectedIndices = cmd.choiceAfter;
                 ops.push_back(std::move(op));
+            } else if (cmd.type == EditCommandType::RotatePage) {
+                EditOp op; op.kind = EditOp::Kind::SetPageRotation; op.pageIndex = cmd.pageIndex;
+                op.rotation = cmd.rotationAfter;
+                ops.push_back(std::move(op));
+            } else if (cmd.type == EditCommandType::SetPageCrop) {
+                EditOp op; op.kind = EditOp::Kind::SetPageCrop; op.pageIndex = cmd.pageIndex;
+                op.cropBox = cmd.cropAfter; op.resetCrop = !cmd.hadExplicitCropAfter;
+                ops.push_back(std::move(op));
             }
         }
     } else if (m_cursor < base) {
         for (size_t i = std::min(base, m_commands.size()); i > m_cursor; --i) {
             const auto& cmd = m_commands[i - 1];
             if (cmd.type == EditCommandType::AddAnnotation) {
-                ops.push_back({EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.after.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.after.name));
             } else if (cmd.type == EditCommandType::DeleteAnnotation) {
-                ops.push_back({EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.before, cmd.before.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.before, cmd.before.name));
             } else if (cmd.type == EditCommandType::ModifyAnnotation) {
-                ops.push_back({EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.after.name, {}, 0, {}, {}, false, {}, -1});
-                ops.push_back({EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.before, cmd.before.name, {}, 0, {}, {}, false, {}, -1});
+                ops.push_back(makeAnnotationOp(EditOp::Kind::RemoveAnnotation, false, cmd.pageIndex, {}, cmd.after.name));
+                ops.push_back(makeAnnotationOp(EditOp::Kind::AddAnnotation, true, cmd.pageIndex, cmd.before, cmd.before.name));
             } else if (cmd.type == EditCommandType::SetFormFieldText) {
                 EditOp op; op.kind = EditOp::Kind::SetFormFieldText; op.pageIndex = cmd.pageIndex; op.fieldName = cmd.fieldName;
                 op.controlIndex = cmd.controlIndex; op.text = cmd.textBefore; op.vectorOutlines = cmd.vectorOutlinesBefore;
@@ -339,6 +431,14 @@ std::vector<EditOp> EditLog::opsSinceSave() const {
             } else if (cmd.type == EditCommandType::SetFormFieldChoice) {
                 EditOp op; op.kind = EditOp::Kind::SetFormFieldChoice; op.pageIndex = cmd.pageIndex; op.fieldName = cmd.fieldName;
                 op.controlIndex = cmd.controlIndex; op.selectedIndices = cmd.choiceBefore;
+                ops.push_back(std::move(op));
+            } else if (cmd.type == EditCommandType::RotatePage) {
+                EditOp op; op.kind = EditOp::Kind::SetPageRotation; op.pageIndex = cmd.pageIndex;
+                op.rotation = cmd.rotationBefore;
+                ops.push_back(std::move(op));
+            } else if (cmd.type == EditCommandType::SetPageCrop) {
+                EditOp op; op.kind = EditOp::Kind::SetPageCrop; op.pageIndex = cmd.pageIndex;
+                op.cropBox = cmd.cropBefore; op.resetCrop = !cmd.hadExplicitCropBefore;
                 ops.push_back(std::move(op));
             }
         }
@@ -374,6 +474,21 @@ bool EditLog::replay(ipc::WorkerClient* client, int64_t documentId) {
                 break;
             case EditOp::Kind::SetFormFieldChoice:
                 if (!client->setFormFieldChoiceSync(documentId, op.pageIndex, op.fieldName, op.controlIndex, op.selectedIndices).success) {
+                    return false;
+                }
+                break;
+            case EditOp::Kind::SetPageRotation:
+                if (!client->setPageGeometrySync(documentId, op.pageIndex,
+                                                 ipc::SetPageGeometryAction::Rotate,
+                                                 op.rotation, {}).success) {
+                    return false;
+                }
+                break;
+            case EditOp::Kind::SetPageCrop:
+                if (!client->setPageGeometrySync(documentId, op.pageIndex,
+                                                 op.resetCrop ? ipc::SetPageGeometryAction::ResetCrop
+                                                              : ipc::SetPageGeometryAction::Crop,
+                                                 0, op.cropBox).success) {
                     return false;
                 }
                 break;

@@ -56,6 +56,7 @@ public:
     }
 
     void clearTextCache() noexcept { m_pageTextCache.clear(); }
+    void invalidatePageText(int pageIndex) { m_pageTextCache.erase(pageIndex); }
     void trimPageTextCache(int currentPage);
     void ensurePageTextRequested(int pageIndex, bool hasDocument, int64_t currentDocumentId,
                                  pdf::ipc::WorkerClient& worker);

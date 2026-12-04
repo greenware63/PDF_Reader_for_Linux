@@ -767,6 +767,16 @@ void MainWindow::connectViewer(PdfViewerWidget* viewer) {
             onRedactionMarksChanged();
         }
     });
+    connect(viewer, &PdfViewerWidget::cropModeChanged, this, [this, viewer](bool enabled) {
+        if (viewer == currentViewer()) {
+            onCropModeChanged(enabled);
+        }
+    });
+    connect(viewer, &PdfViewerWidget::cropPendingChanged, this, [this, viewer](bool hasPending) {
+        if (viewer == currentViewer()) {
+            onCropPendingChanged(hasPending);
+        }
+    });
     connect(&viewer->editLog(), &pdf::EditLog::dirtyChanged, this, [this, viewer](bool dirty) {
         if (viewer == currentViewer()) {
             onEditLogDirtyChanged(dirty);
@@ -890,6 +900,48 @@ void MainWindow::setupActions() {
     m_addAttachmentAction = editMenu->addAction(tr("Attach &File..."), this, &MainWindow::addFileAttachment);
     m_addAttachmentAction->setObjectName(QStringLiteral("addAttachmentAction"));
     m_addAttachmentAction->setEnabled(false);
+
+    editMenu->addSeparator();
+    m_rotatePageCwAction = editMenu->addAction(
+        tr("Rotate Page &Clockwise (Persistent)"), this, &MainWindow::rotateCurrentPageClockwise);
+    m_rotatePageCwAction->setObjectName(QStringLiteral("rotatePageCwAction"));
+    m_rotatePageCwAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Right));
+    m_rotatePageCwAction->setEnabled(false);
+
+    m_rotatePageCcwAction = editMenu->addAction(
+        tr("Rotate Page Counter-C&lockwise (Persistent)"), this, &MainWindow::rotateCurrentPageCounterClockwise);
+    m_rotatePageCcwAction->setObjectName(QStringLiteral("rotatePageCcwAction"));
+    m_rotatePageCcwAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Left));
+    m_rotatePageCcwAction->setEnabled(false);
+
+    m_cropPageAction = editMenu->addAction(
+        tr("Cr&op Page..."), this, &MainWindow::toggleCropMode);
+    m_cropPageAction->setObjectName(QStringLiteral("cropPageAction"));
+    m_cropPageAction->setCheckable(true);
+    m_cropPageAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
+    m_cropPageAction->setToolTip(
+        tr("Crop the current page box (changes the visible box only; content outside remains in the file and is not removed)."));
+    m_cropPageAction->setEnabled(false);
+
+    m_resetPageCropAction = editMenu->addAction(
+        tr("Reset Page Cro&p"), this, &MainWindow::resetCurrentPageCrop);
+    m_resetPageCropAction->setObjectName(QStringLiteral("resetPageCropAction"));
+    m_resetPageCropAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_0));
+    m_resetPageCropAction->setToolTip(
+        tr("Reset the current page CropBox to its MediaBox."));
+    m_resetPageCropAction->setEnabled(false);
+
+    m_applyCropAction = new QAction(tr("&Apply Crop"), this);
+    m_applyCropAction->setObjectName(QStringLiteral("applyCropAction"));
+    m_applyCropAction->setToolTip(
+        tr("Apply crop rectangle (changes the visible box only; content outside stays in the file)."));
+    m_applyCropAction->setEnabled(false);
+    connect(m_applyCropAction, &QAction::triggered, this, &MainWindow::applyPendingCrop);
+
+    m_cancelCropAction = new QAction(tr("Cancel Crop"), this);
+    m_cancelCropAction->setObjectName(QStringLiteral("cancelCropAction"));
+    m_cancelCropAction->setEnabled(false);
+    connect(m_cancelCropAction, &QAction::triggered, this, &MainWindow::cancelCropMode);
 
     editMenu->addSeparator();
     QAction* copyAction = editMenu->addAction(tr("&Copy"), this, [this]() {
@@ -1081,6 +1133,20 @@ void MainWindow::setupActions() {
     m_redactToolBar->addSeparator();
     m_redactToolBar->addAction(m_applyRedactionsAction);
     m_redactToolBar->hide();
+
+    // Contextual Crop Toolbar
+    m_cropToolBar = addToolBar(tr("Page Crop"));
+    m_cropToolBar->setObjectName(QStringLiteral("cropToolBar"));
+    m_cropToolBar->setMovable(false);
+    m_cropStatusLabel = new QLabel(
+        tr(" Crop Mode: Drag rectangle to crop (visible box only; content outside stays in file and is not removed) "),
+        this);
+    m_cropToolBar->addWidget(m_cropStatusLabel);
+    m_cropToolBar->addAction(m_applyCropAction);
+    m_cropToolBar->addAction(m_cancelCropAction);
+    m_cropToolBar->addSeparator();
+    m_cropToolBar->addAction(m_resetPageCropAction);
+    m_cropToolBar->hide();
 
     toolbar->addSeparator();
     auto* themeButton = new QToolButton(toolbar);
@@ -1405,6 +1471,8 @@ void MainWindow::onCurrentTabChanged(int index) {
         onOutlineReady(m_viewer->outline());
         onRedactionModeChanged(m_viewer->isRedactionMode());
         onRedactionMarksChanged();
+        onCropModeChanged(m_viewer->isCropMode());
+        onCropPendingChanged(m_viewer->hasPendingCrop());
     } else {
         setWindowTitle(tr("PDF Reader - Linux Prototype"));
         if (m_pageStatusLabel) {
@@ -1876,6 +1944,23 @@ void MainWindow::updateStickyNoteAction() {
     if (m_addAttachmentAction) {
         m_addAttachmentAction->setEnabled(open);
     }
+    if (m_rotatePageCwAction) {
+        m_rotatePageCwAction->setEnabled(open);
+    }
+    if (m_rotatePageCcwAction) {
+        m_rotatePageCcwAction->setEnabled(open);
+    }
+    if (m_cropPageAction) {
+        m_cropPageAction->setEnabled(open);
+        m_cropPageAction->setChecked(viewer && viewer->isCropMode());
+    }
+    if (m_resetPageCropAction) {
+        m_resetPageCropAction->setEnabled(open);
+    }
+    if (!open) {
+        onCropModeChanged(false);
+        onCropPendingChanged(false);
+    }
 }
 
 void MainWindow::onDocumentOpenFailed(const QString& filePath, pdf::DocumentError error) {
@@ -2025,6 +2110,99 @@ void MainWindow::onRedactionModeChanged(bool enabled) {
         m_redactToolBar->setVisible(enabled);
     }
     onRedactionMarksChanged();
+}
+
+void MainWindow::rotateCurrentPageClockwise() {
+    auto* v = currentViewer();
+    if (!v || !v->isDocumentOpen()) {
+        return;
+    }
+    v->rotatePageClockwise();
+}
+
+void MainWindow::rotateCurrentPageCounterClockwise() {
+    auto* v = currentViewer();
+    if (!v || !v->isDocumentOpen()) {
+        return;
+    }
+    v->rotatePageCounterClockwise();
+}
+
+void MainWindow::toggleCropMode() {
+    auto* v = currentViewer();
+    if (!v || !v->isDocumentOpen()) {
+        if (m_cropPageAction) {
+            m_cropPageAction->setChecked(false);
+        }
+        return;
+    }
+    v->toggleCropMode();
+    if (m_cropPageAction) {
+        m_cropPageAction->setChecked(v->isCropMode());
+    }
+}
+
+void MainWindow::applyPendingCrop() {
+    auto* v = currentViewer();
+    if (!v || !v->isDocumentOpen()) {
+        return;
+    }
+    v->applyPendingCrop();
+}
+
+void MainWindow::cancelCropMode() {
+    auto* v = currentViewer();
+    if (v) {
+        v->cancelCropMode();
+    } else {
+        onCropModeChanged(false);
+        onCropPendingChanged(false);
+    }
+}
+
+void MainWindow::resetCurrentPageCrop() {
+    auto* v = currentViewer();
+    if (!v || !v->isDocumentOpen()) {
+        return;
+    }
+    v->resetPageCrop();
+}
+
+void MainWindow::onCropModeChanged(bool enabled) {
+    if (m_cropPageAction) {
+        m_cropPageAction->setChecked(enabled);
+    }
+    if (m_cropToolBar) {
+        m_cropToolBar->setVisible(enabled);
+    }
+    if (m_cancelCropAction) {
+        m_cancelCropAction->setEnabled(enabled);
+    }
+    onCropPendingChanged(currentViewer() && currentViewer()->hasPendingCrop());
+}
+
+void MainWindow::onCropPendingChanged(bool hasPending) {
+    const auto* v = currentViewer();
+    const bool active = v && v->isDocumentOpen() && v->isCropMode();
+    if (m_applyCropAction) {
+        m_applyCropAction->setEnabled(active && hasPending);
+    }
+    if (m_cropStatusLabel) {
+        if (!active) {
+            m_cropStatusLabel->setText(
+                tr(" Crop Mode: Drag rectangle to crop (visible box only; content outside stays in file and is not removed) "));
+        } else if (hasPending) {
+            const pdf::PageRect r = v->pendingCropDisplayRect();
+            const double w = std::max(0.0, r.right - r.left);
+            const double h = std::max(0.0, r.bottom - r.top);
+            m_cropStatusLabel->setText(
+                tr(" Crop Preview (%1 x %2 pt) - visible box only; content outside stays in file. Click Apply Crop or Esc to cancel. ")
+                    .arg(QString::number(w, 'f', 1), QString::number(h, 'f', 1)));
+        } else {
+            m_cropStatusLabel->setText(
+                tr(" Crop Mode: Drag a >= 10 pt rectangle on a page (visible box only; content outside stays in file). "));
+        }
+    }
 }
 
 void MainWindow::onRedactionMarksChanged() {

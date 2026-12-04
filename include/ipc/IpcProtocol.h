@@ -19,9 +19,11 @@ constexpr uint32_t IPC_MAGIC = 0x50444657; // 'PDFW'
 // v17 added PageSpec::sourceId, OrganizePagesRequest::secondaryCount, OrganizePagesResponse::outputPath and
 //     secondaryCatalogDropped, and OrganizeStatus::SecondaryTooLarge for cross-document merge IPC.
 // v18 added validated PageGeometry records; v19 marks page-local error placeholders.
+// v20 adds persistent per-page rotate/crop mutations.
+// v21 carries mediaBoxUnresolved on PageGeometry and adds SetPageGeometryAction::Resolve.
 // Bump this whenever a serialised layout changes: the frame-level version check is the only thing
 // that turns a wire mismatch into a clean rejection instead of silent garbage.
-constexpr uint32_t IPC_PROTOCOL_VERSION = 19;
+constexpr uint32_t IPC_PROTOCOL_VERSION = 21;
 constexpr uint32_t MAX_IPC_PAYLOAD_SIZE = 64 * 1024 * 1024;
 
 enum class WorkerOp : uint32_t {
@@ -112,6 +114,8 @@ enum class MessageType : uint32_t {
     ToggleFormFieldResponse = 115,
     SetFormFieldChoiceRequest = 116,
     SetFormFieldChoiceResponse = 117,
+    SetPageGeometryRequest = 118,
+    SetPageGeometryResponse = 119,
 
     // Page Organization (M6)
     OrganizePagesRequest = 120,

@@ -196,6 +196,12 @@ public Q_SLOTS:
     void markSelectionForRedaction();
     void clearRedactionMarks();
     void applyAndSaveRedactions();
+    void rotateCurrentPageClockwise();
+    void rotateCurrentPageCounterClockwise();
+    void toggleCropMode();
+    void applyPendingCrop();
+    void cancelCropMode();
+    void resetCurrentPageCrop();
     void saveDocument();
     void saveDocumentAs();
     void highlightSelection();
@@ -227,6 +233,8 @@ private Q_SLOTS:
     void onCurrentTabChanged(int index);
     void onRedactionModeChanged(bool enabled);
     void onRedactionMarksChanged();
+    void onCropModeChanged(bool enabled);
+    void onCropPendingChanged(bool hasPending);
     void onEditLogDirtyChanged(bool dirty);
 
 private:
@@ -309,6 +317,15 @@ private:
     QAction* m_addFreeTextAction{nullptr};
     QAction* m_addStampAction{nullptr};
     QAction* m_addAttachmentAction{nullptr};
+
+    QAction* m_rotatePageCwAction{nullptr};
+    QAction* m_rotatePageCcwAction{nullptr};
+    QAction* m_cropPageAction{nullptr};
+    QAction* m_resetPageCropAction{nullptr};
+    QAction* m_applyCropAction{nullptr};
+    QAction* m_cancelCropAction{nullptr};
+    QToolBar* m_cropToolBar{nullptr};
+    QLabel* m_cropStatusLabel{nullptr};
 };
 
 } // namespace ui
