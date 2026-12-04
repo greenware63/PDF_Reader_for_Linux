@@ -276,6 +276,7 @@ DocumentError PdfiumDocument::loadFromBuffer(std::shared_ptr<const std::vector<u
     // Tie memory buffer lifetime directly to DocumentHandle deleter.
     // Keeps memory valid as long as either PdfiumDocument or any PdfiumPage exists!
     auto env = makeFormEnv(newDoc);
+    m_resolvedInheritedMediaBoxes.clear();
     m_sourceBuffer = bufferCopy;
     m_sourcePassword = password;
     m_isStreamedSource = false;
@@ -398,6 +399,7 @@ DocumentError PdfiumDocument::loadFromDescriptor(int fd, const std::string& pass
             FPDF_CloseDocument(d);
         }
     });
+    m_resolvedInheritedMediaBoxes.clear();
     m_sourceBuffer.reset();
     m_sourcePassword = password;
     m_isStreamedSource = true;
@@ -436,8 +438,48 @@ PageGeometry PdfiumDocument::pageGeometry(int pageIndex) const {
             : placeholderPageGeometry();
     }
 
+    const auto cachedIt = m_resolvedInheritedMediaBoxes.find(pageIndex);
+    const PageRect* cachedMediaBox =
+        (cachedIt != m_resolvedInheritedMediaBoxes.end()) ? &cachedIt->second : nullptr;
+
     PageGeometry geometry;
-    const bool valid = readPdfiumPageGeometry(page, geometry, m_doc.get(), pageIndex, true);
+    const bool valid =
+        readPdfiumPageGeometry(page, geometry, m_doc.get(), pageIndex, false, cachedMediaBox);
+    FPDF_ClosePage(page);
+    if (valid) {
+        return geometry;
+    }
+    FS_SIZEF size{0.0f, 0.0f};
+    return FPDF_GetPageSizeByIndexF(m_doc.get(), pageIndex, &size)
+        ? placeholderPageGeometry(size.width, size.height)
+        : placeholderPageGeometry();
+}
+
+PageGeometry PdfiumDocument::resolvePageGeometry(int pageIndex) {
+    if (!m_doc || pageIndex < 0 || pageIndex >= pageCount()) {
+        return placeholderPageGeometry();
+    }
+    std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
+    FPDF_PAGE page = FPDF_LoadPage(m_doc.get(), pageIndex);
+    if (!page) {
+        FS_SIZEF size{0.0f, 0.0f};
+        return FPDF_GetPageSizeByIndexF(m_doc.get(), pageIndex, &size)
+            ? placeholderPageGeometry(size.width, size.height)
+            : placeholderPageGeometry();
+    }
+
+    const auto cachedIt = m_resolvedInheritedMediaBoxes.find(pageIndex);
+    const PageRect* cachedMediaBox =
+        (cachedIt != m_resolvedInheritedMediaBoxes.end()) ? &cachedIt->second : nullptr;
+
+    PageGeometry geometry;
+    bool resolvedInherited = false;
+    const bool valid = readPdfiumPageGeometry(page, geometry, m_doc.get(), pageIndex,
+                                              true, cachedMediaBox, &resolvedInherited);
+    if (valid && resolvedInherited && !geometry.isPlaceholder && !geometry.mediaBoxUnresolved) {
+        m_resolvedInheritedMediaBoxes[pageIndex] = PageRect{
+            geometry.mediaLeft, geometry.mediaBottom, geometry.mediaRight, geometry.mediaTop};
+    }
     FPDF_ClosePage(page);
     if (valid) {
         return geometry;
@@ -469,7 +511,7 @@ bool PdfiumDocument::setPageRotation(int pageIndex, int rotationDegrees) {
     if (!page) {
         return false;
     }
-    const PageGeometry geometry = pageGeometry(pageIndex);
+    const PageGeometry geometry = resolvePageGeometry(pageIndex);
     if (!geometry.isValid() || geometry.isPlaceholder) {
         FPDF_ClosePage(page);
         return false;
@@ -491,7 +533,7 @@ bool PdfiumDocument::setPageCropBox(int pageIndex, const PageRect& cropBox) {
     if (!page) {
         return false;
     }
-    const PageGeometry geometry = pageGeometry(pageIndex);
+    const PageGeometry geometry = resolvePageGeometry(pageIndex);
     const float fLeft = static_cast<float>(cropBox.left);
     const float fBottom = static_cast<float>(cropBox.bottom);
     const float fRight = static_cast<float>(cropBox.right);
@@ -689,6 +731,7 @@ PixelBuffer PdfiumDocument::renderThumbnail(int pageIndex, int targetWidth) {
 void PdfiumDocument::close() {
     m_form.reset();
     m_doc.reset();
+    m_resolvedInheritedMediaBoxes.clear();
     m_sourceBuffer.reset();
     m_sourcePassword.clear();
     m_isStreamedSource = false;

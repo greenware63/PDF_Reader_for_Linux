@@ -180,7 +180,7 @@ PdfiumPage::PdfiumPage(DocumentHandle doc, int pageIndex, std::shared_ptr<FormEn
             FORM_OnAfterLoadPage(m_page, m_form->handle);
         }
         if (m_page) {
-            if (readPdfiumPageGeometry(m_page, m_geometry, m_doc.get(), m_pageIndex, true)) {
+            if (readPdfiumPageGeometry(m_page, m_geometry, m_doc.get(), m_pageIndex, false)) {
                 m_width = m_geometry.displayWidthPoints();
                 m_height = m_geometry.displayHeightPoints();
             } else {

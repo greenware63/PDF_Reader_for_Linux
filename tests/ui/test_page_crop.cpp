@@ -171,6 +171,19 @@ bool testResetAndValidation() {
         std::cerr << "[FAIL] MediaBox reset vs visible-box crop validation semantics mismatch\n";
         return false;
     }
+
+    // Unresolved inherited-MediaBox records allow UI visible preview but fail closed for persisted MediaBox checks & ResetCrop.
+    const pdf::PageGeometry unresolvedGeom{
+        40.0, 50.0, 540.0, 700.0, 40.0, 50.0, 540.0, 700.0, 0, false, false, true};
+    pdf::PageRect previewCrop;
+    pdf::PageRect resetOut;
+    if (!pdf::displayRectToCropBox(unresolvedGeom, pdf::PageRect{10.0, 110.0, 110.0, 10.0}, previewCrop) ||
+        !pdf::validateCropBox(pdf::PageRect{50.0, 60.0, 200.0, 200.0}, unresolvedGeom) ||
+        pdf::validateCropBoxInMediaBox(pdf::PageRect{50.0, 60.0, 200.0, 200.0}, unresolvedGeom) ||
+        pdf::resetCropToMediaBox(unresolvedGeom, resetOut)) {
+        std::cerr << "[FAIL] unresolved MediaBox guard behaved unexpectedly\n";
+        return false;
+    }
     return true;
 }
 

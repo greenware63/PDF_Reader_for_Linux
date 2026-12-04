@@ -461,7 +461,8 @@ struct SetFormFieldChoiceResponse {
 enum class SetPageGeometryAction : uint32_t {
     Rotate = 0,
     Crop = 1,
-    ResetCrop = 2
+    ResetCrop = 2,
+    Resolve = 3
 };
 
 struct SetPageGeometryRequest {

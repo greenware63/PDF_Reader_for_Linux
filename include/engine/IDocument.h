@@ -96,6 +96,9 @@ public:
      */
     virtual PageGeometry pageGeometry(int pageIndex) const = 0;
 
+    /// Returns page geometry with any inherited MediaBox resolved from parent /Pages nodes.
+    virtual PageGeometry resolvePageGeometry(int pageIndex) = 0;
+
     /// Applies a persistent intrinsic clockwise rotation to one page.
     virtual bool setPageRotation(int pageIndex, int rotationDegrees) = 0;
 

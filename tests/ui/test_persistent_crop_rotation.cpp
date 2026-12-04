@@ -430,14 +430,21 @@ bool testInheritedAttributesAndUndoDifference() {
     viewer.resize(900, 900);
     if (viewer.openDocument(inhPath) != pdf::DocumentError::None) return false;
     const auto gStart = viewer.layout().getPageLayout(0).geometry;
-    if (gStart.rotation != 1 || !gStart.hasExplicitCrop ||
-        std::abs(gStart.left - 40.0) > 0.1 || std::abs(gStart.top - 700.0) > 0.1) {
-        std::cerr << "[FAIL] viewer did not read inherited /Rotate 90 and /CropBox [40 50 540 700]\n";
+    if (gStart.rotation != 1 || !gStart.mediaBoxUnresolved ||
+        std::abs(gStart.left - 40.0) > 0.1 || std::abs(gStart.top - 700.0) > 0.1 ||
+        std::abs(gStart.mediaRight - 540.0) > 0.1) {
+        std::cerr << "[FAIL] viewer did not open inherited page with unresolved visible-box MediaBox fallback\n";
         return false;
     }
 
-    // Setting rotation to 0 must write explicit /Rotate 0; crop overrides inherited CropBox; undo restores inherited CropBox
+    // Setting rotation to 0 resolves inherited MediaBox lazily and keeps explicit /CropBox flag for undo
     if (!viewer.setPageRotationPersistent(0, 0)) return false;
+    const auto gResolved = viewer.layout().getPageLayout(0).geometry;
+    if (gResolved.mediaBoxUnresolved || !gResolved.hasExplicitCrop ||
+        std::abs(gResolved.mediaRight - 612.0) > 0.1) {
+        std::cerr << "[FAIL] rotating page did not resolve inherited /MediaBox and /CropBox state\n";
+        return false;
+    }
     if (!viewer.cropPage(0, pdf::PageRect{50.0, 350.0, 350.0, 50.0})) return false;
     if (!viewer.undoEdit()) {
         std::cerr << "[FAIL] undo of crop over inherited box failed\n";
@@ -956,6 +963,95 @@ bool testEncryptedAndSignedIncrementalPersistence(const QString& srcPdf) {
     return true;
 }
 
+bool testLargeInheritedMediaBoxFixture(const QString& srcPdf) {
+    const QDir rootDir = QFileInfo(srcPdf).dir();
+    const QString largePath = rootDir.filePath(QStringLiteral("tests/fixtures/inherited_mediabox_1000p.pdf"));
+    if (!QFileInfo::exists(largePath)) {
+        std::cerr << "[FAIL] missing 1,000-page inherited MediaBox fixture: " << largePath.toStdString() << "\n";
+        return false;
+    }
+
+    ui::PdfViewerWidget viewer;
+    viewer.resize(900, 900);
+    if (viewer.openDocument(largePath) != pdf::DocumentError::None || viewer.pageCount() != 1000) {
+        std::cerr << "[FAIL] viewer failed to open 1,000-page inherited MediaBox fixture\n";
+        return false;
+    }
+    const auto g0 = viewer.layout().getPageLayout(0).geometry;
+    const auto g999 = viewer.layout().getPageLayout(999).geometry;
+    if (!g0.mediaBoxUnresolved || !g999.mediaBoxUnresolved ||
+        std::abs(g0.mediaRight - 540.0) > 0.1 || std::abs(g999.mediaRight - 540.0) > 0.1) {
+        std::cerr << "[FAIL] 1,000-page fixture resolved inherited MediaBoxes eagerly at open\n";
+        return false;
+    }
+
+    // Interactive Crop Mode drag must work on unresolved pages using the visible box before apply.
+    viewer.goToPage(499);
+    pump(60);
+    viewer.setCropMode(true);
+    const QPoint pStart = viewportPointForPage(viewer, 499, QPointF(60.0, 80.0));
+    const QPoint pEnd = viewportPointForPage(viewer, 499, QPointF(300.0, 340.0));
+    QMouseEvent pressEv(QEvent::MouseButtonPress, QPointF(pStart), QPointF(pStart),
+                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewer.viewport(), &pressEv);
+    QMouseEvent moveEv(QEvent::MouseMove, QPointF(pEnd), QPointF(pEnd),
+                       Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewer.viewport(), &moveEv);
+    QMouseEvent relEv(QEvent::MouseButtonRelease, QPointF(pEnd), QPointF(pEnd),
+                      Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(viewer.viewport(), &relEv);
+    if (!viewer.hasPendingCrop() || viewer.pendingCropPage() != 499) {
+        std::cerr << "[FAIL] Crop Mode drag failed on unresolved inherited MediaBox page\n";
+        return false;
+    }
+    if (!viewer.applyPendingCrop()) {
+        std::cerr << "[FAIL] applying pending crop on unresolved inherited MediaBox page failed\n";
+        return false;
+    }
+    const auto g499After = viewer.layout().getPageLayout(499).geometry;
+    if (g499After.mediaBoxUnresolved || std::abs(g499After.mediaRight - 612.0) > 0.1 ||
+        !viewer.layout().getPageLayout(0).geometry.mediaBoxUnresolved) {
+        std::cerr << "[FAIL] applying crop on page 499 failed per-page lazy MediaBox resolution\n";
+        return false;
+    }
+    if (!viewer.undoEdit()) {
+        std::cerr << "[FAIL] undo of lazy-resolved crop failed\n";
+        return false;
+    }
+    const auto g499Undone = viewer.layout().getPageLayout(499).geometry;
+    if (std::abs(g499Undone.left - 40.0) > 0.5 || std::abs(g499Undone.top - 700.0) > 0.5) {
+        std::cerr << "[FAIL] undo did not restore inherited CropBox [40 50 540 700] on 1000p fixture\n";
+        return false;
+    }
+
+    // ResetCrop on unresolved page 500 must resolve true MediaBox [0 0 612 792] and expand to it,
+    // after which a wider crop [10, 10, 590, 750] (display {10, 782, 590, 42}) validates & succeeds.
+    if (!viewer.resetPageCrop(500)) {
+        std::cerr << "[FAIL] resetPageCrop failed on unresolved 1000p page 500\n";
+        return false;
+    }
+    const auto g500Reset = viewer.layout().getPageLayout(500).geometry;
+    if (g500Reset.mediaBoxUnresolved || std::abs(g500Reset.left - 0.0) > 0.1 ||
+        std::abs(g500Reset.right - 612.0) > 0.1 || std::abs(g500Reset.top - 792.0) > 0.1) {
+        std::cerr << "[FAIL] resetPageCrop on 1000p page 500 did not expand to true inherited MediaBox [0 0 612 792]\n";
+        return false;
+    }
+    if (!viewer.cropPage(500, pdf::PageRect{10.0, 782.0, 590.0, 42.0}) ||
+        viewer.cropPage(500, pdf::PageRect{-5.0, 782.0, 590.0, 42.0})) {
+        std::cerr << "[FAIL] cropPage validation against true inherited MediaBox failed on 1000p page 500\n";
+        return false;
+    }
+    const auto g500Wide = viewer.layout().getPageLayout(500).geometry;
+    if (std::abs(g500Wide.left - 10.0) > 0.1 || std::abs(g500Wide.right - 590.0) > 0.1 ||
+        std::abs(g500Wide.top - 750.0) > 0.1) {
+        std::cerr << "[FAIL] expanded crop outside initial CropBox was not applied\n";
+        return false;
+    }
+
+    std::cout << "[ok] 1,000-page inherited MediaBox lazy open + per-page validation verified\n";
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -971,7 +1067,8 @@ int main(int argc, char* argv[]) {
         !testSearchAndSelectionAlignmentAfterCropAndRotation() ||
         !testThumbnailsAndTileCacheInvalidation() ||
         !testConflictingStateGuards() ||
-        !testEncryptedAndSignedIncrementalPersistence(srcPdf)) {
+        !testEncryptedAndSignedIncrementalPersistence(srcPdf) ||
+        !testLargeInheritedMediaBoxFixture(srcPdf)) {
         return 1;
     }
 

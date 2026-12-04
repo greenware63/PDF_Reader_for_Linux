@@ -7,7 +7,7 @@ namespace pdf {
 namespace {
 
 constexpr quint32 MAX_PAGE_COUNT = 100000;
-constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 70;
+constexpr quint32 MIN_PAGE_GEOMETRY_BYTES = 71;
 constexpr quint32 MAX_OUTLINE_ITEMS = 10000;
 constexpr quint32 MAX_PAGE_CHARACTERS = 4000000;
 constexpr quint32 IPC_MAX_SEARCH_MATCHES = 10000;
@@ -41,23 +41,27 @@ void writePageGeometry(QDataStream& out, const PageGeometry& geometry) {
         << geometry.mediaLeft << geometry.mediaBottom << geometry.mediaRight << geometry.mediaTop
         << static_cast<qint32>(geometry.rotation)
         << static_cast<quint8>(geometry.isPlaceholder ? 1 : 0)
-        << static_cast<quint8>(geometry.hasExplicitCrop ? 1 : 0);
+        << static_cast<quint8>(geometry.hasExplicitCrop ? 1 : 0)
+        << static_cast<quint8>(geometry.mediaBoxUnresolved ? 1 : 0);
 }
 
 bool readPageGeometry(QDataStream& in, PageGeometry& geometry) {
     qint32 rotation = 0;
     quint8 isPlaceholder = 0;
     quint8 hasExplicitCrop = 0;
+    quint8 mediaBoxUnresolved = 0;
     in >> geometry.left >> geometry.bottom >> geometry.right >> geometry.top
        >> geometry.mediaLeft >> geometry.mediaBottom >> geometry.mediaRight >> geometry.mediaTop
-       >> rotation >> isPlaceholder >> hasExplicitCrop;
-    if (in.status() != QDataStream::Ok || isPlaceholder > 1 || hasExplicitCrop > 1) {
+       >> rotation >> isPlaceholder >> hasExplicitCrop >> mediaBoxUnresolved;
+    if (in.status() != QDataStream::Ok || isPlaceholder > 1 || hasExplicitCrop > 1 ||
+        mediaBoxUnresolved > 1) {
         in.setStatus(QDataStream::ReadCorruptData);
         return false;
     }
     geometry.rotation = rotation;
     geometry.isPlaceholder = isPlaceholder != 0;
     geometry.hasExplicitCrop = hasExplicitCrop != 0;
+    geometry.mediaBoxUnresolved = mediaBoxUnresolved != 0;
     return true;
 }
 
@@ -2013,7 +2017,7 @@ QDataStream& operator>>(QDataStream& in, SetPageGeometryRequest& req) {
     req.documentId = documentId;
     req.pageIndex = pageIndex;
     req.rotationDegrees = rotation;
-    if (action > static_cast<quint32>(SetPageGeometryAction::ResetCrop)) {
+    if (action > static_cast<quint32>(SetPageGeometryAction::Resolve)) {
         in.setStatus(QDataStream::ReadCorruptData);
         return in;
     }

@@ -7109,11 +7109,38 @@ int main(int argc, char* argv[]) {
         auto d = pdf::createDocument();
         if (d->loadFromFile(inheritedPath.toStdString()) != pdf::DocumentError::None) return 1;
         const auto g0 = d->pageGeometry(0);
-        if (!g0.isValid() || g0.rotation != 1 || !g0.hasExplicitCrop ||
+        if (!g0.isValid() || g0.rotation != 1 || !g0.mediaBoxUnresolved ||
             std::abs(g0.left - 40.0) > 1e-3 || std::abs(g0.top - 700.0) > 1e-3 ||
-            std::abs(g0.mediaRight - 612.0) > 1e-3) {
-            std::cerr << "[FAIL] Test 54: inherited geometry /Rotate /CropBox /MediaBox not detected properly" << std::endl;
+            std::abs(g0.mediaRight - 540.0) > 1e-3) {
+            std::cerr << "[FAIL] Test 54: open-path inherited geometry was not left lazy/unresolved with visible box fallback" << std::endl;
             return 1;
+        }
+        const auto gResolved = d->resolvePageGeometry(0);
+        if (!gResolved.isValid() || gResolved.mediaBoxUnresolved || !gResolved.hasExplicitCrop ||
+            std::abs(gResolved.mediaRight - 612.0) > 1e-3 ||
+            d->pageGeometry(0).mediaBoxUnresolved ||
+            std::abs(d->pageGeometry(0).mediaRight - 612.0) > 1e-3) {
+            std::cerr << "[FAIL] Test 54: resolvePageGeometry failed to resolve and cache inherited /MediaBox and /CropBox" << std::endl;
+            return 1;
+        }
+        // Fail-closed engine checks (plus direct crop without prior resolvePageGeometry validates against true MediaBox!)
+        {
+            auto dLazyCrop = pdf::createDocument();
+            if (dLazyCrop->loadFromFile(inheritedPath.toStdString()) != pdf::DocumentError::None ||
+                !dLazyCrop->pageGeometry(0).mediaBoxUnresolved) {
+                std::cerr << "[FAIL] Test 54: fresh open did not start unresolved" << std::endl;
+                return 1;
+            }
+            if (!dLazyCrop->setPageCropBox(0, {10.0, 10.0, 590.0, 750.0}) ||
+                dLazyCrop->pageGeometry(0).mediaBoxUnresolved ||
+                std::abs(dLazyCrop->pageGeometry(0).mediaRight - 612.0) > 1e-3) {
+                std::cerr << "[FAIL] Test 54: direct crop failed to resolve and validate against true inherited MediaBox" << std::endl;
+                return 1;
+            }
+            if (dLazyCrop->setPageCropBox(0, {10.0, 10.0, 613.0, 750.0})) {
+                std::cerr << "[FAIL] Test 54: crop outside resolved MediaBox was accepted" << std::endl;
+                return 1;
+            }
         }
         // Fail-closed engine checks
         if (d->setPageRotation(-1, 90) || d->setPageRotation(1, 90) || d->setPageRotation(0, 45) ||
@@ -7191,7 +7218,42 @@ int main(int argc, char* argv[]) {
         worker.closeDocumentSync();
         worker.stop();
 
-        std::cout << "  -> Passed: persistent rotate/crop engine validation, inherited attrs, and incremental save verified." << std::endl;
+        // 54b. 1,000-page inherited-MediaBox fixture sharing ~1 MB image stays unresolved at open & resolves single page on crop
+        const QDir fixtureRootDir = QFileInfo(QString::fromStdString(samplePath)).dir();
+        const QString largeFixturePath =
+            fixtureRootDir.filePath(QStringLiteral("tests/fixtures/inherited_mediabox_1000p.pdf"));
+        if (!QFileInfo::exists(largeFixturePath)) {
+            std::cerr << "[FAIL] Test 54b: missing fixture " << largeFixturePath.toStdString() << std::endl;
+            return 1;
+        }
+        auto largeDoc = pdf::createDocument();
+        if (largeDoc->loadFromFile(largeFixturePath.toStdString()) != pdf::DocumentError::None ||
+            largeDoc->pageCount() != 1000) {
+            std::cerr << "[FAIL] Test 54b: failed to open 1,000-page inherited MediaBox fixture" << std::endl;
+            return 1;
+        }
+        const auto gLarge0 = largeDoc->pageGeometry(0);
+        const auto gLarge999 = largeDoc->pageGeometry(999);
+        if (!gLarge0.mediaBoxUnresolved || !gLarge999.mediaBoxUnresolved ||
+            std::abs(gLarge0.mediaRight - 540.0) > 1e-3 ||
+            std::abs(gLarge999.mediaRight - 540.0) > 1e-3) {
+            std::cerr << "[FAIL] Test 54b: 1,000-page inherited MediaBox was eagerly resolved at open" << std::endl;
+            return 1;
+        }
+        if (!largeDoc->setPageCropBox(500, {10.0, 10.0, 590.0, 750.0}) ||
+            largeDoc->setPageCropBox(500, {10.0, 10.0, 613.0, 750.0}) ||
+            largeDoc->setPageCropBox(501, {-1.0, 10.0, 500.0, 700.0})) {
+            std::cerr << "[FAIL] Test 54b: crop validation against true inherited MediaBox failed on page 500" << std::endl;
+            return 1;
+        }
+        const auto gLarge500After = largeDoc->pageGeometry(500);
+        if (gLarge500After.mediaBoxUnresolved || std::abs(gLarge500After.mediaRight - 612.0) > 1e-3 ||
+            !largeDoc->pageGeometry(0).mediaBoxUnresolved) {
+            std::cerr << "[FAIL] Test 54b: per-page lazy resolution leaked or failed to cache page 500" << std::endl;
+            return 1;
+        }
+
+        std::cout << "  -> Passed: persistent rotate/crop engine validation, inherited attrs, lazy 1000p MediaBox, and incremental save verified." << std::endl;
     }
 
     std::cout << "========================================" << std::endl;

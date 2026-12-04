@@ -1820,6 +1820,31 @@ bool PdfViewerWidget::applyPendingCrop() {
     return true;
 }
 
+bool PdfViewerWidget::ensurePageMediaBoxResolved(int pageIndex) {
+    if (pageIndex < 0 || pageIndex >= m_pageCount) {
+        return false;
+    }
+    const pdf::PageGeometry current = layout().getPageLayout(pageIndex).geometry;
+    if (!current.isValid() || current.isPlaceholder) {
+        return false;
+    }
+    if (!current.mediaBoxUnresolved) {
+        return true;
+    }
+    const auto response = m_renderWorker.setPageGeometrySync(
+        m_currentDocumentId, pageIndex,
+        pdf::ipc::SetPageGeometryAction::Resolve, 0, {});
+    if (!response.success || !response.geometry.isValid() || response.geometry.isPlaceholder ||
+        response.geometry.mediaBoxUnresolved) {
+        Q_EMIT loadError(tr("Could not resolve page bounds: %1").arg(response.errorMessage));
+        return false;
+    }
+    const auto layoutResult =
+        m_layoutController.setPageGeometry(pageIndex, response.geometry, currentViewportGeometry());
+    applyLayoutResult(layoutResult);
+    return true;
+}
+
 bool PdfViewerWidget::preparePageGeometryMutation(int& pageIndex) {
     if (!m_hasDocument || m_saveInProgress || m_editInProgress || m_loading || m_recovering) {
         return false;
@@ -1845,7 +1870,7 @@ bool PdfViewerWidget::preparePageGeometryMutation(int& pageIndex) {
         m_cropController.clearPending();
         Q_EMIT cropPendingChanged(false);
     }
-    return true;
+    return ensurePageMediaBoxResolved(pageIndex);
 }
 
 void PdfViewerWidget::applyPageGeometryUpdate(int pageIndex, const pdf::PageGeometry& geometry) {

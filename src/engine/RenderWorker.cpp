@@ -270,9 +270,18 @@ ipc::SetPageGeometryResponse RenderWorker::setPageGeometrySync(
             promise->set_value(std::move(result));
             return;
         }
-        const PageGeometry before = m_workerDocument->pageGeometry(pageIndex);
+        const PageGeometry before = m_workerDocument->resolvePageGeometry(pageIndex);
         if (!before.isValid() || before.isPlaceholder) {
             result.errorMessage = QStringLiteral("Page geometry is unavailable");
+            promise->set_value(std::move(result));
+            return;
+        }
+        if (action == ipc::SetPageGeometryAction::Resolve) {
+            result.geometry = before;
+            result.success = !before.mediaBoxUnresolved;
+            if (!result.success) {
+                result.errorMessage = QStringLiteral("Failed to resolve inherited MediaBox");
+            }
             promise->set_value(std::move(result));
             return;
         }

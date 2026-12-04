@@ -33,6 +33,7 @@ struct PageGeometry {
     int rotation{0};
     bool isPlaceholder{false};
     bool hasExplicitCrop{false};
+    bool mediaBoxUnresolved{false};
 
     double widthPoints() const noexcept { return right - left; }
     double heightPoints() const noexcept { return top - bottom; }

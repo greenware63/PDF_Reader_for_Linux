@@ -11,7 +11,12 @@ namespace pdf {
 
 inline bool readPdfiumPageGeometry(FPDF_PAGE page, PageGeometry& geometry,
                                    FPDF_DOCUMENT doc = nullptr, int pageIndex = -1,
-                                   bool resolveInheritedMediaBox = true) {
+                                   bool resolveInheritedMediaBox = true,
+                                   const PageRect* cachedInheritedMediaBox = nullptr,
+                                   bool* outResolvedInheritedMediaBox = nullptr) {
+    if (outResolvedInheritedMediaBox) {
+        *outResolvedInheritedMediaBox = false;
+    }
     if (!page) {
         return false;
     }
@@ -26,8 +31,15 @@ inline bool readPdfiumPageGeometry(FPDF_PAGE page, PageGeometry& geometry,
     float mediaTop = 0.0f;
     bool hasMedia =
         FPDFPage_GetMediaBox(page, &mediaLeft, &mediaBottom, &mediaRight, &mediaTop) != 0;
+    bool mediaBoxUnresolved = false;
 
-    if (!hasMedia && resolveInheritedMediaBox && doc && pageIndex >= 0) {
+    if (!hasMedia && cachedInheritedMediaBox) {
+        mediaLeft = static_cast<float>(cachedInheritedMediaBox->left);
+        mediaBottom = static_cast<float>(cachedInheritedMediaBox->bottom);
+        mediaRight = static_cast<float>(cachedInheritedMediaBox->right);
+        mediaTop = static_cast<float>(cachedInheritedMediaBox->top);
+        hasMedia = true;
+    } else if (!hasMedia && resolveInheritedMediaBox && doc && pageIndex >= 0) {
         FPDF_DOCUMENT tmpDoc = FPDF_CreateNewDocument();
         if (tmpDoc) {
             int idx = pageIndex;
@@ -41,6 +53,9 @@ inline bool readPdfiumPageGeometry(FPDF_PAGE page, PageGeometry& geometry,
             }
             FPDF_CloseDocument(tmpDoc);
         }
+        if (hasMedia && outResolvedInheritedMediaBox) {
+            *outResolvedInheritedMediaBox = true;
+        }
     }
 
     if (!hasMedia) {
@@ -48,6 +63,9 @@ inline bool readPdfiumPageGeometry(FPDF_PAGE page, PageGeometry& geometry,
         mediaBottom = visible.bottom;
         mediaRight = visible.right;
         mediaTop = visible.top;
+        if (!resolveInheritedMediaBox) {
+            mediaBoxUnresolved = true;
+        }
     }
 
     geometry.left = visible.left;
@@ -73,6 +91,7 @@ inline bool readPdfiumPageGeometry(FPDF_PAGE page, PageGeometry& geometry,
         std::abs(geometry.right - geometry.mediaRight) > kEps ||
         std::abs(geometry.top - geometry.mediaTop) > kEps;
     geometry.hasExplicitCrop = hasOwnCrop || differsFromMedia;
+    geometry.mediaBoxUnresolved = mediaBoxUnresolved;
     geometry.isPlaceholder = false;
     return geometry.isValid();
 }

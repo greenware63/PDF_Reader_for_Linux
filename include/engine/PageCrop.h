@@ -6,7 +6,9 @@
 
 namespace pdf {
 
-inline bool validateCropBoxInMediaBox(const PageRect& crop, const PageGeometry& geometry) noexcept {
+namespace detail {
+
+inline bool validateCropBoxBasics(const PageRect& crop, const PageGeometry& geometry) noexcept {
     const double values[] = {crop.left, crop.bottom, crop.right, crop.top};
     for (double value : values) {
         if (!std::isfinite(value) || std::abs(value) > 1.0e7) {
@@ -17,13 +19,23 @@ inline bool validateCropBoxInMediaBox(const PageRect& crop, const PageGeometry& 
         return false;
     }
     return crop.right > crop.left && crop.top > crop.bottom &&
-           crop.right - crop.left >= 1.0 && crop.top - crop.bottom >= 1.0 &&
-           crop.left >= geometry.mediaLeft && crop.bottom >= geometry.mediaBottom &&
+           crop.right - crop.left >= 1.0 && crop.top - crop.bottom >= 1.0;
+}
+
+} // namespace detail
+
+inline bool validateCropBoxInMediaBox(const PageRect& crop, const PageGeometry& geometry) noexcept {
+    if (geometry.mediaBoxUnresolved || !detail::validateCropBoxBasics(crop, geometry)) {
+        return false;
+    }
+    return crop.left >= geometry.mediaLeft && crop.bottom >= geometry.mediaBottom &&
            crop.right <= geometry.mediaRight && crop.top <= geometry.mediaTop;
 }
 
 inline bool validateCropBox(const PageRect& crop, const PageGeometry& geometry) noexcept {
-    return validateCropBoxInMediaBox(crop, geometry) &&
+    return detail::validateCropBoxBasics(crop, geometry) &&
+           crop.left >= geometry.mediaLeft && crop.bottom >= geometry.mediaBottom &&
+           crop.right <= geometry.mediaRight && crop.top <= geometry.mediaTop &&
            crop.left >= geometry.left && crop.bottom >= geometry.bottom &&
            crop.right <= geometry.right && crop.top <= geometry.top;
 }
@@ -112,7 +124,7 @@ inline bool cropBoxToDisplayRect(const PageGeometry& geometry, const PageRect& c
 }
 
 inline bool resetCropToMediaBox(const PageGeometry& geometry, PageRect& crop) noexcept {
-    if (!geometry.isValid() || geometry.isPlaceholder) {
+    if (!geometry.isValid() || geometry.isPlaceholder || geometry.mediaBoxUnresolved) {
         return false;
     }
     crop = {geometry.mediaLeft, geometry.mediaBottom,

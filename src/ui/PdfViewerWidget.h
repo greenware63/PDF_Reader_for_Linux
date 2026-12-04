@@ -446,6 +446,7 @@ private:
     mutable std::unordered_map<int, PageFormFieldCache> m_formFieldsCache;
 
     void updateActiveFormFieldEditorGeometry();
+    bool ensurePageMediaBoxResolved(int pageIndex);
     bool preparePageGeometryMutation(int& pageIndex);
     void applyPageGeometryUpdate(int pageIndex, const pdf::PageGeometry& geometry);
     bool applyGeometryHistoryCommand(bool undo, const pdf::EditCommand& cmd);

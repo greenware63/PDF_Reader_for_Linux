@@ -570,6 +570,26 @@ int main(int argc, char* argv[]) {
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }
     {
+        SetPageGeometryRequest req{
+            42,
+            0,
+            SetPageGeometryAction::Resolve,
+            0,
+            pdf::PageRect{},
+        };
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SetPageGeometryResponse res;
+        res.documentId = 42;
+        res.pageIndex = 0;
+        res.success = true;
+        res.geometry = pdf::PageGeometry{40.0, 50.0, 540.0, 700.0, 40.0, 50.0, 540.0, 700.0, 0, false, false, true};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
         SetPageGeometryResponse res;
         res.documentId = 0;
         res.pageIndex = -1;

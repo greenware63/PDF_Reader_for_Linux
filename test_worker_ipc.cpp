@@ -4326,8 +4326,8 @@ int main(int argc, char* argv[]) {
     // --- TEST 44: Page Organization over IPC (protocol v20) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 20) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 20" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 21) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 21" << std::endl;
             return 1;
         }
 
@@ -6156,6 +6156,49 @@ int main(int argc, char* argv[]) {
             }
             c4.closeDocumentSync();
             c4.stop();
+        }
+
+        // 46f. 1,000-page inherited-MediaBox fixture stays lazy over OpenDocument and resolves single page over SetPageGeometry
+        {
+            const QString largeFixture =
+                QFileInfo(samplePdf).dir().filePath(QStringLiteral("tests/fixtures/inherited_mediabox_1000p.pdf"));
+            if (!QFileInfo::exists(largeFixture)) {
+                std::cerr << "[FAIL] 46f: missing fixture " << largeFixture.toStdString() << std::endl;
+                return 1;
+            }
+            pdf::ipc::WorkerClient cLarge;
+            cLarge.setWatchdogEnabled(false);
+            const auto openedLarge = cLarge.openDocumentSync(4609, largeFixture.toStdString());
+            if (openedLarge.error != pdf::DocumentError::None || openedLarge.pageCount != 1000 ||
+                openedLarge.pageGeometries.size() != 1000 ||
+                !openedLarge.pageGeometries[0].mediaBoxUnresolved ||
+                !openedLarge.pageGeometries[999].mediaBoxUnresolved ||
+                std::abs(openedLarge.pageGeometries[500].mediaRight - 540.0) > 1e-3) {
+                std::cerr << "[FAIL] 46f: OpenResult eagerly resolved or misread 1000p inherited MediaBox" << std::endl;
+                return 1;
+            }
+            const auto resolved500 = cLarge.setPageGeometrySync(
+                4609, 500, pdf::ipc::SetPageGeometryAction::Resolve, 0, {});
+            if (!resolved500.success || resolved500.geometry.mediaBoxUnresolved ||
+                !resolved500.geometry.hasExplicitCrop ||
+                std::abs(resolved500.geometry.mediaRight - 612.0) > 1e-3) {
+                std::cerr << "[FAIL] 46f: SetPageGeometryAction::Resolve did not return true inherited MediaBox" << std::endl;
+                return 1;
+            }
+            // Directly cropping page 600 without prior Resolve must resolve lazily and validate against true [0 0 612 792].
+            const auto cropOk = cLarge.setPageGeometrySync(
+                4609, 600, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                pdf::PageRect{10.0, 10.0, 590.0, 750.0});
+            const auto cropBad = cLarge.setPageGeometrySync(
+                4609, 601, pdf::ipc::SetPageGeometryAction::Crop, 0,
+                pdf::PageRect{10.0, 10.0, 613.0, 750.0});
+            if (!cropOk.success || cropOk.geometry.mediaBoxUnresolved ||
+                std::abs(cropOk.geometry.mediaRight - 612.0) > 1e-3 || cropBad.success) {
+                std::cerr << "[FAIL] 46f: lazy MediaBox crop validation failed over IPC" << std::endl;
+                return 1;
+            }
+            cLarge.closeDocumentSync();
+            cLarge.stop();
         }
 
         std::cout << "  -> Passed: SetPageGeometry IPC, hostile rejection, placeholder guard, and replay verified." << std::endl;
