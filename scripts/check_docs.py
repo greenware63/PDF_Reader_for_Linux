@@ -48,10 +48,10 @@ KNOWN_ROOT_FILES = {
     'README.md',
     'CMakeLists.txt',
     'LICENSE',
+    'CHANGELOG.md',
+    'THIRD_PARTY_NOTICES.md',
     'main.cpp',
     'sample.pdf',
-    'org.greenware.PDFReader.yaml',
-    'project_status_report.md',
 }
 
 
