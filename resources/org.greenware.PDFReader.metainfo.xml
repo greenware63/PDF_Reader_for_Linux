@@ -35,9 +35,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.0.0" date="2026-10-26">
+    <release version="0.1.0" date="2026-12-05">
       <description>
-        <p>Initial release with process-isolated rendering, redaction pipeline, and search.</p>
+        <p>Initial release with process-isolated PDFium worker (Landlock + seccomp), annotations, burn-in redaction, persistent single-page rotation and crop, page organization and splitting, and Flatpak packaging.</p>
       </description>
     </release>
   </releases>

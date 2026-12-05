@@ -4,7 +4,7 @@
 # Flatpak Packaging & Sandbox Security Verification Suite
 # ==============================================================================
 # Verifies:
-#   1. Flatpak manifest syntax and structure (org.greenware.PDFReader.yaml)
+#   1. Flatpak manifest syntax and structure (packaging/flatpak/org.greenware.PDFReader.yaml)
 #   2. AppStream metadata validation (org.greenware.PDFReader.metainfo.xml)
 #   3. Desktop entry validation (org.greenware.PDFReader.desktop)
 #   4. Security Policy Audit:
@@ -30,9 +30,9 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-MANIFEST_ROOT="${REPO_ROOT}/org.greenware.PDFReader.yaml"
-MANIFEST_PKG="${REPO_ROOT}/packaging/flatpak/org.greenware.PDFReader.yaml"
+MANIFEST="${REPO_ROOT}/packaging/flatpak/org.greenware.PDFReader.yaml"
 DESKTOP_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.desktop"
+LEGACY_DESKTOP_FILE="${REPO_ROOT}/resources/pdf-reader.desktop"
 METAINFO_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.metainfo.xml"
 ICON_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.svg"
 
@@ -67,16 +67,16 @@ echo "Repository Root: ${REPO_ROOT}"
 # ------------------------------------------------------------------------------
 header "1. Verifying Packaging Files Existence"
 
-if [[ -f "${MANIFEST_ROOT}" ]]; then
-    pass "Root manifest exists: org.greenware.PDFReader.yaml"
+if [[ -f "${MANIFEST}" ]]; then
+    pass "Canonical manifest exists: packaging/flatpak/org.greenware.PDFReader.yaml"
 else
-    fail "Root manifest missing: org.greenware.PDFReader.yaml"
+    fail "Canonical manifest missing: packaging/flatpak/org.greenware.PDFReader.yaml"
 fi
 
-if [[ -f "${MANIFEST_PKG}" ]]; then
-    pass "Packaging manifest exists: packaging/flatpak/org.greenware.PDFReader.yaml"
+if [[ ! -f "${REPO_ROOT}/org.greenware.PDFReader.yaml" ]]; then
+    pass "No duplicate root Flatpak manifest"
 else
-    fail "Packaging manifest missing: packaging/flatpak/org.greenware.PDFReader.yaml"
+    fail "Duplicate root manifest still exists: org.greenware.PDFReader.yaml"
 fi
 
 if [[ -f "${DESKTOP_FILE}" ]]; then
@@ -128,8 +128,7 @@ check_manifest_fields() {
     fi
 }
 
-check_manifest_fields "${MANIFEST_ROOT}"
-check_manifest_fields "${MANIFEST_PKG}"
+check_manifest_fields "${MANIFEST}"
 
 # ------------------------------------------------------------------------------
 # 3. Sandbox Security Policy & Isolation Audit
@@ -191,7 +190,7 @@ audit_security_policy() {
     fi
 }
 
-audit_security_policy "${MANIFEST_ROOT}"
+audit_security_policy "${MANIFEST}"
 
 # ------------------------------------------------------------------------------
 # 4. Standard Desktop & AppStream Specification Checks
@@ -199,10 +198,10 @@ audit_security_policy "${MANIFEST_ROOT}"
 header "4. Desktop & AppStream Validation Tools"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    if desktop-file-validate "${DESKTOP_FILE}"; then
-        pass "desktop-file-validate succeeded on ${DESKTOP_FILE}"
+    if desktop-file-validate "${DESKTOP_FILE}" && desktop-file-validate "${LEGACY_DESKTOP_FILE}"; then
+        pass "desktop-file-validate succeeded on ${DESKTOP_FILE} and ${LEGACY_DESKTOP_FILE}"
     else
-        fail "desktop-file-validate reported errors on ${DESKTOP_FILE}"
+        fail "desktop-file-validate reported errors"
     fi
 else
     skip "desktop-file-validate not found on host (install desktop-file-utils to run)"
@@ -232,7 +231,7 @@ if grep -q "option(INSTALL_SANDBOX_SELFTEST" "${REPO_ROOT}/CMakeLists.txt"; then
 else
     fail "CMake does not expose INSTALL_SANDBOX_SELFTEST"
 fi
-if grep -q "INSTALL_SANDBOX_SELFTEST" "${MANIFEST_ROOT}"; then
+if grep -q "INSTALL_SANDBOX_SELFTEST" "${MANIFEST}"; then
     fail "the shipping manifest must NOT enable INSTALL_SANDBOX_SELFTEST"
 else
     pass "shipping manifest does not install the self-test binary"
@@ -245,10 +244,10 @@ fi
 
 if command -v flatpak-builder >/dev/null 2>&1; then
     # Test manifest parsing with flatpak-builder
-    if flatpak-builder --show-manifest "${MANIFEST_ROOT}" >/dev/null 2>&1; then
-        pass "flatpak-builder --show-manifest validated root manifest"
+    if flatpak-builder --show-manifest "${MANIFEST}" >/dev/null 2>&1; then
+        pass "flatpak-builder --show-manifest validated canonical manifest"
     else
-        fail "flatpak-builder failed to parse ${MANIFEST_ROOT}"
+        fail "flatpak-builder failed to parse ${MANIFEST}"
     fi
 
     if [[ "$RUN_BUILD" == true ]]; then
@@ -259,13 +258,14 @@ if command -v flatpak-builder >/dev/null 2>&1; then
         rm -rf "${BUILD_DIR}" "${REPO_DIR}" "${STATE_DIR}"
 
         # The self-test build is a COPY of the shipping manifest with one extra CMake option, so the real
-        # manifest never installs the test binary.
-        SELFTEST_MANIFEST="${REPO_ROOT}/.flatpak-selftest.yaml"
+        # manifest never installs the test binary. Placing it beside the canonical manifest preserves path: ../..
+        SELFTEST_MANIFEST="${REPO_ROOT}/packaging/flatpak/.flatpak-selftest.yaml"
         sed 's|^\(\s*\)- -DENABLE_TEST_HOOKS=OFF|\1- -DENABLE_TEST_HOOKS=ON\n\1- -DINSTALL_SANDBOX_SELFTEST=ON|' \
-            "${MANIFEST_ROOT}" > "${SELFTEST_MANIFEST}"
+            "${MANIFEST}" > "${SELFTEST_MANIFEST}"
         grep -q 'INSTALL_SANDBOX_SELFTEST=ON' "${SELFTEST_MANIFEST}" || { fail "could not derive the self-test manifest"; exit 1; }
 
         flatpak-builder --disable-rofiles-fuse --state-dir="${STATE_DIR}" --force-clean --user --repo="${REPO_DIR}" "${BUILD_DIR}" "${SELFTEST_MANIFEST}"
+        rm -f "${SELFTEST_MANIFEST}"
         pass "flatpak-builder build (self-test variant) completed successfully"
 
         # Run through an INSTALLED build with `flatpak run`, not `flatpak-builder --run`: only a real `flatpak run`

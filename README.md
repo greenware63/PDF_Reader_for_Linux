@@ -22,12 +22,59 @@ On Windows, `pdf_worker` runs as a separate process over `QLocalSocket` and `QSh
 
 See [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) for the full feature-by-feature capability audit and [`docs/ROADMAP.md`](docs/ROADMAP.md) for delivery phases.
 
-## Quick Start
+## Install
 
-**Requirements** (`CMakeLists.txt`, `.github/workflows/ci.yml`):
-- CMake `3.24+`, Ninja (recommended), C++20 compiler (CI runs Ubuntu 24.04 default `g++`; `CMakeLists.txt` also supports MinGW GCC `>= 15`)
+PDF Reader Workstation is distributed for Linux via **Flatpak** using the canonical manifest at [`packaging/flatpak/org.greenware.PDFReader.yaml`](packaging/flatpak/org.greenware.PDFReader.yaml).
+
+> **Windows note:** Windows builds are **for development only**. Without Linux Landlock, seccomp, or kernel resource limits, `pdf_worker` cannot isolate untrusted PDFs on Windows.
+
+### Build and Install Locally (Flatpak)
+
+Ensure `flatpak` and `flatpak-builder` are installed on your Linux distribution, then add Flathub, install the pinned KDE 6.10 runtime/SDK, and build and install the app for your user account:
+
+```bash
+flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user -y flathub org.kde.Platform//6.10 org.kde.Sdk//6.10
+flatpak-builder --disable-rofiles-fuse --user --install --force-clean build-flatpak packaging/flatpak/org.greenware.PDFReader.yaml
+```
+
+Run the installed application:
+
+```bash
+flatpak run org.greenware.PDFReader
+```
+
+Uninstall when no longer needed:
+
+```bash
+flatpak uninstall org.greenware.PDFReader
+```
+
+See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) (also installed under `share/licenses/org.greenware.PDFReader/`) for licensing details, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+
+### Requirements & Troubleshooting
+
+- **Linux kernel >= 5.13 with Landlock active:** `pdf_worker` enforces fail-closed Landlock filesystem confinement and refuses to start if Landlock is unavailable. Verify your kernel (`uname -r`) is 5.13 or newer and check that `landlock` appears in `/sys/kernel/security/lsm`:
+  ```bash
+  uname -r
+  cat /sys/kernel/security/lsm
+  ```
+- **Failure symptom (UI and CLI):** If Landlock is missing or disabled, opening any document displays an **"Isolated Renderer Terminated"** overlay reading `"PDF worker exited unexpectedly (code 1, status 0)."`, and running the worker sandbox self-test reports an error such as:
+  ```text
+  [pdf_worker] Failed to establish required process isolation: Landlock is unavailable: Function not implemented
+  ```
+  Verify confinement directly inside the installed Flatpak sandbox with:
+  ```bash
+  flatpak run --command=pdf_worker org.greenware.PDFReader --isolation-selftest
+  ```
+  If Landlock is inactive, upgrade to a Linux 5.13+ kernel with `CONFIG_SECURITY_LANDLOCK=y` and ensure `landlock` is included in the kernel `lsm=` boot parameter.
+
+## Development Build
+
+**Requirements** ([`CMakeLists.txt`](CMakeLists.txt), [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+- CMake `3.24+`, Ninja (recommended), C++20 compiler (CI runs Ubuntu 24.04 default `g++`; [`CMakeLists.txt`](CMakeLists.txt) also supports MinGW GCC `>= 15` for Windows development builds only)
 - Qt 6 (`Core`, `Gui`, `Widgets`, `Network`, `PrintSupport`)
-- Linux test/redaction tools: `qpdf`, `poppler-utils`, `mupdf-tools`, and `zlib` (`zlib1g-dev` for `test_redaction`)
+- Linux test/redaction tools: `qpdf`, `poppler-utils`, `mupdf-tools`, `appstream`, `desktop-file-utils`, and `zlib` (`zlib1g-dev` for `test_redaction`)
 
 ```bash
 # Configure and build with shipping defaults (ENABLE_TEST_HOOKS=OFF)
@@ -57,15 +104,15 @@ Design specs: [`docs/threat_model.md`](docs/threat_model.md) (Threats T1–T21),
 ## Top-Level Project Layout
 
 - `.devcontainer/` — Ubuntu 24.04 Dev Container configuration for Docker/CLion builds.
-- `.github/` — GitHub Actions CI workflow definitions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- `.github/` — GitHub Actions CI workflow definitions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/flatpak.yml`](.github/workflows/flatpak.yml)).
 - `ci/` — ThreadSanitizer suppressions ([`ci/tsan_suppressions.txt`](ci/tsan_suppressions.txt)).
 - `docs/` — Threat model, RFCs, parity matrix, redaction spec, known limitations, and setup guides.
 - `include/` — Public C++ headers for `cache/`, `engine/`, `ipc/`, `layout/`, and `redact/`.
-- `packaging/` — Flatpak packaging assets and metadata (paired with root `org.greenware.PDFReader.yaml`).
+- `packaging/` — Canonical Flatpak manifest ([`packaging/flatpak/org.greenware.PDFReader.yaml`](packaging/flatpak/org.greenware.PDFReader.yaml)) and packaging assets.
 - `resources/` — Desktop entries, scalable SVG icon, and AppStream metadata.
 - `scripts/` — Local CI runner, Flatpak sandbox test script, and documentation/matrix validation checks.
 - `src/` — Implementations for `cache/`, `engine/`, `ipc/`, `layout/`, `redact/`, `ui/`, and `worker/`.
-- `tests/` — Fixtures, redaction tests, UI characterization/organize tests, fuzzers, and compat scripts (alongside `CMakeLists.txt`, `main.cpp`, and root `test_*.cpp` files).
+- `tests/` — Fixtures, redaction tests, UI characterization/organize tests, fuzzers, and compat scripts (alongside [`CMakeLists.txt`](CMakeLists.txt), [`main.cpp`](main.cpp), [`LICENSE`](LICENSE), [`CHANGELOG.md`](CHANGELOG.md), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and root `test_*.cpp` files).
 
 ## Testing
 
@@ -98,12 +145,15 @@ To verify Landlock confinement and host font mapping inside the Flatpak runtime 
 
 ## Continuous Integration
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs five jobs on `ubuntu-24.04`:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs five jobs on `ubuntu-24.04` (each with job/step timeouts and apt retries):
 - **`Ubuntu 24.04 (Release)`**: Release build (`ENABLE_TEST_HOOKS=ON`), verifies hook flags in `pdf_worker`, runs `ExternalEngineCompatTest` and CTest with `REDACT_REQUIRE_WITNESSES=1`.
 - **`Ubuntu 24.04 (AddressSanitizer)`**: `RelWithDebInfo`, ASan + UBSan (`detect_leaks=1`), `ENABLE_TEST_HOOKS=ON`, full CTest.
 - **`Ubuntu 24.04 (ThreadSanitizer)`**: `RelWithDebInfo`, TSan (`ci/tsan_suppressions.txt`), `ENABLE_TEST_HOOKS=ON`, single-process suites (`EngineRenderTestSuite`, `DocumentLayoutTestSuite`, `TileCacheTestSuite`).
 - **`Shipping config (test hooks OFF)`**: Default shipping build (`ENABLE_TEST_HOOKS=OFF`), asserts test hook flags are absent from `pdf_worker`, verifies `PIE`, `GNU_RELRO`, and `BIND_NOW`, and runs CTest.
-- **`Docs checks`**: Runs `python3 scripts/validate_matrix.py` and `python3 scripts/check_docs.py`.
+- **`Docs checks`**: Runs `python3 scripts/validate_matrix.py`, `python3 scripts/check_docs.py`, `python3 scripts/check_page_geometry_conversions.py`, `desktop-file-validate`, `appstreamcli validate --no-net --strict`, and `bash scripts/test_flatpak_sandbox.sh`.
+
+[`.github/workflows/flatpak.yml`](.github/workflows/flatpak.yml) runs on pushes to `main` and PRs touching `packaging/`, `CMakeLists.txt`, or the workflow file:
+- **`Flatpak (org.kde.Platform 6.10)`**: Installs `flatpak` and `flatpak-builder`, builds and installs [`packaging/flatpak/org.greenware.PDFReader.yaml`](packaging/flatpak/org.greenware.PDFReader.yaml), runs `pdf_worker --isolation-selftest` inside the Flatpak sandbox (proving Landlock and seccomp confinement), smoke-tests headless `QT_QPA_PLATFORM=offscreen` startup/exit, and verifies installed license notices.
 
 ## Known Limitations
 
