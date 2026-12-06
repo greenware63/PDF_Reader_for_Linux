@@ -1052,6 +1052,14 @@ endif()
 install(TARGETS pdf-reader pdf_worker
     RUNTIME DESTINATION bin
 )
+install(FILES LICENSE THIRD_PARTY_NOTICES.md
+    DESTINATION share/licenses/org.greenware.PDFReader
+)
+if(EXISTS "${pdfium_binaries_SOURCE_DIR}/licenses")
+    install(DIRECTORY "${pdfium_binaries_SOURCE_DIR}/licenses/"
+        DESTINATION share/licenses/org.greenware.PDFReader/pdfium
+    )
+endif()
 if(UNIX AND NOT APPLE)
     install(FILES resources/org.greenware.PDFReader.desktop
         DESTINATION share/applications

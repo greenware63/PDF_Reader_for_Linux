@@ -13,6 +13,7 @@ jobs:
   build-and-test:
     name: Ubuntu 24.04 (${{ matrix.build_type }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
@@ -24,9 +25,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install System Dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
             build-essential \
             cmake \
             ninja-build \
@@ -115,15 +117,17 @@ jobs:
   build-shipping:
     name: Shipping config (test hooks OFF)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install System Dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
             build-essential \
             cmake \
             ninja-build \
@@ -171,10 +175,19 @@ jobs:
   docs-checks:
     name: Docs checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Metadata Validation Tools
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
+            appstream \
+            desktop-file-utils
 
       - name: Validate parity matrix
         run: python3 scripts/validate_matrix.py
@@ -184,3 +197,10 @@ jobs:
 
       - name: Check page geometry conversions
         run: python3 scripts/check_page_geometry_conversions.py
+
+      - name: Validate AppStream metainfo and desktop entries
+        run: |
+          desktop-file-validate resources/org.greenware.PDFReader.desktop
+          desktop-file-validate resources/pdf-reader.desktop
+          appstreamcli validate --no-net --strict resources/org.greenware.PDFReader.metainfo.xml
+          bash scripts/test_flatpak_sandbox.sh

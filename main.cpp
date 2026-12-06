@@ -5,7 +5,7 @@
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("PDF Reader Workstation");
-    app.setApplicationVersion("0.1.0-spike");
+    app.setApplicationVersion("0.1.0");
     app.setOrganizationName("PDFReader");
 
     QCommandLineParser parser;

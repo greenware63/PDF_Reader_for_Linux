@@ -1,0 +1,70 @@
+name: Flatpak Build & Sandbox Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'packaging/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/flatpak.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  flatpak-build-and-smoke:
+    name: Flatpak (org.kde.Platform 6.10)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Flatpak Toolchain
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
+            flatpak \
+            flatpak-builder
+
+      - name: Add Flathub Remote and Install Pinned KDE Runtime/SDK
+        timeout-minutes: 15
+        run: |
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.kde.Platform//6.10 org.kde.Sdk//6.10
+
+      - name: Build and Install Flatpak Package
+        timeout-minutes: 20
+        run: |
+          flatpak-builder --disable-rofiles-fuse --state-dir=/tmp/flatpak-state \
+            --user --install --force-clean -y \
+            /tmp/flatpak-build-dir packaging/flatpak/org.greenware.PDFReader.yaml
+
+      - name: Smoke-test Worker Isolation Inside Flatpak Sandbox
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          flatpak run --command=pdf_worker org.greenware.PDFReader --isolation-selftest | tee /tmp/worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] write_tmp: BLOCKED$' /tmp/worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] read_outside: BLOCKED$' /tmp/worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] execve: BLOCKED$' /tmp/worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] getuid: OK$' /tmp/worker-selftest.log
+
+      - name: Smoke-test Application Headless Launch and Third-Party Notices
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: "offscreen"
+        run: |
+          flatpak run --env=QT_QPA_PLATFORM=offscreen org.greenware.PDFReader --version
+          rc=0
+          timeout 4s flatpak run --env=QT_QPA_PLATFORM=offscreen --filesystem="${PWD}/sample.pdf:ro" org.greenware.PDFReader "${PWD}/sample.pdf" >/tmp/app-smoke.log 2>&1 || rc=$?
+          cat /tmp/app-smoke.log
+          flatpak kill org.greenware.PDFReader 2>/dev/null || true
+          test "$rc" -eq 0 -o "$rc" -eq 124
+          ! grep -q "Failed to establish required process isolation" /tmp/app-smoke.log
+          ! grep -q "PDF worker exited unexpectedly" /tmp/app-smoke.log
+          flatpak run --command=sh org.greenware.PDFReader -c 'test -s /app/share/licenses/org.greenware.PDFReader/THIRD_PARTY_NOTICES.md && test -s /app/share/licenses/org.greenware.PDFReader/LICENSE && test -d /app/share/licenses/org.greenware.PDFReader/pdfium'
