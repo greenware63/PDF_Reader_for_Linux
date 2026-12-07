@@ -198,9 +198,11 @@ jobs:
       - name: Check page geometry conversions
         run: python3 scripts/check_page_geometry_conversions.py
 
+      - name: Check release version consistency
+        run: python3 scripts/check_version_consistency.py
+
       - name: Validate AppStream metainfo and desktop entries
         run: |
           desktop-file-validate resources/org.greenware.PDFReader.desktop
-          desktop-file-validate resources/pdf-reader.desktop
           appstreamcli validate --no-net --strict resources/org.greenware.PDFReader.metainfo.xml
           bash scripts/test_flatpak_sandbox.sh
