@@ -37,13 +37,14 @@ def read_metainfo_version(path):
     newest = release_elems[0]
     version = (newest.attrib.get('version') or '').strip()
     date = (newest.attrib.get('date') or '').strip()
+    release_type = (newest.attrib.get('type') or '').strip()
     if not version:
         raise ValueError(f"{path}: newest <release> is missing version attribute")
     if not SEMVER_RE.match(version):
         raise ValueError(f"{path}: newest <release> version {version!r} does not look like X.Y.Z[-pre]")
     if not DATE_RE.match(date):
         raise ValueError(f"{path}: newest <release> date {date!r} must match YYYY-MM-DD")
-    return version
+    return version, release_type
 
 
 def read_changelog_version(path):
@@ -63,6 +64,11 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description='Check version consistency across release metadata files.')
     parser.add_argument('--tag', default=None, help='Optional release tag (must match vX.Y.Z[-pre])')
+    parser.add_argument(
+        '--allow-development',
+        action='store_true',
+        help='Allow type="development" on newest metainfo <release> when checking a tag (dry runs only)',
+    )
     parser.add_argument('--main-cpp', default=os.path.join(repo_root, 'main.cpp'))
     parser.add_argument(
         '--metainfo',
@@ -73,7 +79,7 @@ def main():
 
     try:
         main_ver = read_main_version(args.main_cpp)
-        meta_ver = read_metainfo_version(args.metainfo)
+        meta_ver, meta_type = read_metainfo_version(args.metainfo)
         changelog_ver = read_changelog_version(args.changelog)
     except (OSError, ET.ParseError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -89,6 +95,12 @@ def main():
         m = TAG_RE.match(args.tag.strip())
         if not m:
             print(f"ERROR: tag {args.tag!r} must match vX.Y.Z[-pre]", file=sys.stderr)
+            return 1
+        if meta_type == 'development' and not args.allow_development:
+            print(
+                f"ERROR: {args.metainfo}: newest <release> is still marked type=\"development\" for tag {args.tag!r}",
+                file=sys.stderr,
+            )
             return 1
         versions['--tag'] = m.group(1)
 
