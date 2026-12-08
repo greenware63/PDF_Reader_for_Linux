@@ -34,8 +34,22 @@
     <category>Viewer</category>
   </categories>
   <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Document view with thumbnail sidebar</caption>
+      <image type="source" width="1200" height="820">https://raw.githubusercontent.com/greenware63/PDF_Reader_for_Linux/main/docs/screenshots/viewer-sidebar.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Organize Pages dialog with page rotation and secondary source import</caption>
+      <image type="source" width="780" height="560">https://raw.githubusercontent.com/greenware63/PDF_Reader_for_Linux/main/docs/screenshots/organize-pages.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Annotation tools including shapes, sticky note, FreeText, stamp, and ink</caption>
+      <image type="source" width="1200" height="820">https://raw.githubusercontent.com/greenware63/PDF_Reader_for_Linux/main/docs/screenshots/annotations.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
-    <release version="0.1.0" date="2026-12-05">
+    <release version="0.1.0" date="2026-12-05" type="development">
       <description>
         <p>Initial release with process-isolated PDFium worker (Landlock + seccomp), annotations, burn-in redaction, persistent single-page rotation and crop, page organization and splitting, and Flatpak packaging.</p>
       </description>

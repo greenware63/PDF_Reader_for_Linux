@@ -962,6 +962,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
     target_link_options(test_redaction_rotation PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_page_geometry PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_viewer_characterization PRIVATE -Wl,--allow-multiple-definition)
+    target_link_options(capture_screenshots PRIVATE -Wl,--allow-multiple-definition)
 endif()
 
 # Deployment & RPATH handling
@@ -1048,6 +1049,60 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 
+# Developer offscreen screenshot generator (not part of product install or CTest)
+add_executable(capture_screenshots EXCLUDE_FROM_ALL
+    tests/tools/capture_screenshots.cpp
+    src/ui/ColorMode.h
+    src/ui/ImageUtils.h
+    src/ui/FindBar.h
+    src/ui/FindBar.cpp
+    src/ui/ThumbnailListWidget.h
+    src/ui/ThumbnailListWidget.cpp
+    src/ui/SearchResultsWidget.h
+    src/ui/SearchResultsWidget.cpp
+    src/ui/PdfViewerWidget.h
+    src/ui/FreeTextLayout.h
+    src/ui/FreeTextLayout.cpp
+    src/ui/ViewerLayoutController.h
+    src/ui/ViewerLayoutController.cpp
+    src/ui/ViewerTileController.h
+    src/ui/ViewerTileController.cpp
+    src/ui/ViewerSelectionController.h
+    src/ui/ViewerSelectionController.cpp
+    src/ui/ViewerSearchController.h
+    src/ui/ViewerSearchController.cpp
+    src/ui/ViewerRedactionController.h
+    src/ui/ViewerRedactionController.cpp
+    src/ui/ViewerCropController.h
+    src/ui/ViewerCropController.cpp
+    src/ui/ViewerInkController.cpp
+    src/ui/ViewerAnnotationBuilder.h
+    src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/PdfViewerWidget.cpp
+    src/ui/PageOrganizePlan.h
+    src/ui/PageOrganizePlan.cpp
+    src/ui/PageSplitPlan.h
+    src/ui/PageSplitPlan.cpp
+    src/ui/OrganizePagesDialog.h
+    src/ui/OrganizePagesDialog.cpp
+    src/ui/SplitPagesDialog.h
+    src/ui/SplitPagesDialog.cpp
+    src/ui/SecondaryDocumentProbe.h
+    src/ui/SecondaryDocumentProbe.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
+)
+target_include_directories(capture_screenshots PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(capture_screenshots PRIVATE
+    Qt6::Widgets
+    Qt6::PrintSupport
+    pdf_ipc
+)
+add_dependencies(capture_screenshots pdf_worker)
+
 # Installation & Packaging
 install(TARGETS pdf-reader pdf_worker
     RUNTIME DESTINATION bin
@@ -1062,10 +1117,6 @@ if(EXISTS "${pdfium_binaries_SOURCE_DIR}/licenses")
 endif()
 if(UNIX AND NOT APPLE)
     install(FILES resources/org.greenware.PDFReader.desktop
-        DESTINATION share/applications
-        OPTIONAL
-    )
-    install(FILES resources/pdf-reader.desktop
         DESTINATION share/applications
         OPTIONAL
     )

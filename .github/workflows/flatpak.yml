@@ -7,8 +7,12 @@ on:
     branches: [ main ]
     paths:
       - 'packaging/**'
+      - 'resources/**'
       - 'CMakeLists.txt'
       - '.github/workflows/flatpak.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read

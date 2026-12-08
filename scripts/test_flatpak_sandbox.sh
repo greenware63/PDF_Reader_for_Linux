@@ -32,7 +32,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MANIFEST="${REPO_ROOT}/packaging/flatpak/org.greenware.PDFReader.yaml"
 DESKTOP_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.desktop"
-LEGACY_DESKTOP_FILE="${REPO_ROOT}/resources/pdf-reader.desktop"
 METAINFO_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.metainfo.xml"
 ICON_FILE="${REPO_ROOT}/resources/org.greenware.PDFReader.svg"
 
@@ -83,6 +82,12 @@ if [[ -f "${DESKTOP_FILE}" ]]; then
     pass "Desktop entry exists: resources/org.greenware.PDFReader.desktop"
 else
     fail "Desktop entry missing: resources/org.greenware.PDFReader.desktop"
+fi
+
+if [[ ! -f "${REPO_ROOT}/resources/pdf-reader.desktop" ]]; then
+    pass "No duplicate legacy desktop file (resources/pdf-reader.desktop)"
+else
+    fail "Duplicate legacy desktop file still exists: resources/pdf-reader.desktop"
 fi
 
 if [[ -f "${METAINFO_FILE}" ]]; then
@@ -198,10 +203,10 @@ audit_security_policy "${MANIFEST}"
 header "4. Desktop & AppStream Validation Tools"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    if desktop-file-validate "${DESKTOP_FILE}" && desktop-file-validate "${LEGACY_DESKTOP_FILE}"; then
-        pass "desktop-file-validate succeeded on ${DESKTOP_FILE} and ${LEGACY_DESKTOP_FILE}"
+    if desktop-file-validate "${DESKTOP_FILE}"; then
+        pass "desktop-file-validate succeeded on ${DESKTOP_FILE}"
     else
-        fail "desktop-file-validate reported errors"
+        fail "desktop-file-validate reported errors on ${DESKTOP_FILE}"
     fi
 else
     skip "desktop-file-validate not found on host (install desktop-file-utils to run)"

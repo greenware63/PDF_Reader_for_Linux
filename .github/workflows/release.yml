@@ -1,0 +1,235 @@
+name: Release Flatpak Bundle
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish GitHub Release (leave false for dry run)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-flatpak-bundle:
+    name: Build & Verify Flatpak Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve Version Metadata and Consistency
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [ "${REF_TYPE}" = "tag" ]; then
+            if [[ ! "${REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: Invalid release tag format: ${REF_NAME}" >&2
+              exit 1
+            fi
+            TAG="${REF_NAME}"
+            VERSION="${TAG#v}"
+            SHOULD_PUBLISH="true"
+            python3 scripts/check_version_consistency.py --tag "${TAG}"
+          else
+            VERSION="$(python3 -c 'import re; t=open("main.cpp", encoding="utf-8").read(); m=re.search(r"setApplicationVersion\(\s*\"([^\"]+)\"\s*\)", t); print(m.group(1))')"
+            TAG="v${VERSION}"
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: Invalid derived tag format: ${TAG}" >&2
+              exit 1
+            fi
+            if [ "${INPUT_PUBLISH}" = "true" ]; then
+              SHOULD_PUBLISH="true"
+              python3 scripts/check_version_consistency.py --tag "${TAG}"
+            else
+              SHOULD_PUBLISH="false"
+              python3 scripts/check_version_consistency.py --tag "${TAG}" --allow-development
+            fi
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Flatpak Toolchain
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
+            flatpak \
+            flatpak-builder
+
+      - name: Add Flathub Remote and Install Pinned KDE Runtime/SDK
+        timeout-minutes: 15
+        run: |
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.kde.Platform//6.10 org.kde.Sdk//6.10
+
+      - name: Build Flatpak Repo, Export Bundle, and Compute SHA-256
+        timeout-minutes: 20
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist
+          flatpak-builder --disable-rofiles-fuse --state-dir=/tmp/flatpak-state \
+            --user --repo=/tmp/flatpak-repo --force-clean -y \
+            /tmp/flatpak-build-dir packaging/flatpak/org.greenware.PDFReader.yaml
+          BUNDLE_NAME="org.greenware.PDFReader-${TAG}-x86_64.flatpak"
+          flatpak build-bundle /tmp/flatpak-repo "dist/${BUNDLE_NAME}" \
+            org.greenware.PDFReader \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          (cd dist && sha256sum "${BUNDLE_NAME}" > "${BUNDLE_NAME}.sha256")
+          ls -lh dist/
+
+      - name: Install Bundle in Fresh User Installation and Smoke-Test
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          BUNDLE_FILE="$(ls dist/org.greenware.PDFReader-*-x86_64.flatpak)"
+          export XDG_DATA_HOME=/tmp/fresh-flatpak-data
+          export XDG_CONFIG_HOME=/tmp/fresh-flatpak-config
+          rm -rf "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}"
+          mkdir -p "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}"
+          flatpak install --user -y --noninteractive "${BUNDLE_FILE}"
+          flatpak run --command=pdf_worker org.greenware.PDFReader --isolation-selftest | tee /tmp/bundle-worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] write_tmp: BLOCKED$' /tmp/bundle-worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] read_outside: BLOCKED$' /tmp/bundle-worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] execve: BLOCKED$' /tmp/bundle-worker-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] getuid: OK$' /tmp/bundle-worker-selftest.log
+          flatpak run --env=QT_QPA_PLATFORM=offscreen org.greenware.PDFReader --version
+          rc=0
+          timeout 4s flatpak run --env=QT_QPA_PLATFORM=offscreen --filesystem="${PWD}/sample.pdf:ro" org.greenware.PDFReader "${PWD}/sample.pdf" >/tmp/bundle-app-smoke.log 2>&1 || rc=$?
+          cat /tmp/bundle-app-smoke.log
+          flatpak kill org.greenware.PDFReader 2>/dev/null || true
+          test "$rc" -eq 0 -o "$rc" -eq 124
+          ! grep -q "Failed to establish required process isolation" /tmp/bundle-app-smoke.log
+          ! grep -q "PDF worker exited unexpectedly" /tmp/bundle-app-smoke.log
+          flatpak run --command=sh org.greenware.PDFReader -c 'test -s /app/share/licenses/org.greenware.PDFReader/THIRD_PARTY_NOTICES.md && test -s /app/share/licenses/org.greenware.PDFReader/LICENSE && test -d /app/share/licenses/org.greenware.PDFReader/pdfium'
+
+      - name: Extract Release Notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - "${VERSION}" "${TAG}" <<'PY'
+          import re, sys
+          version, tag = sys.argv[1], sys.argv[2]
+          text = open('CHANGELOG.md', encoding='utf-8').read()
+          lines = text.splitlines()
+          pat = re.compile(rf'^##\s+\[{re.escape(version)}\](?:\s|$)')
+          start = None
+          for i, line in enumerate(lines):
+              if pat.match(line.strip()):
+                  start = i + 1
+                  break
+          if start is None:
+              raise SystemExit(f"CHANGELOG.md heading for [{version}] not found")
+          body = []
+          for line in lines[start:]:
+              if line.startswith('## '):
+                  break
+              body.append(line)
+          notes = '\n'.join(body).strip()
+          if not notes:
+              raise SystemExit(f"CHANGELOG.md section for [{version}] is empty")
+          bundle = f"org.greenware.PDFReader-{tag}-x86_64.flatpak"
+          footer = (
+              "\n\n---\n"
+              "### Verification & Install\n"
+              "Release bundles are currently **unsigned**; verify the SHA-256 checksum before installing:\n"
+              "```bash\n"
+              f"sha256sum -c {bundle}.sha256\n"
+              "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n"
+              f"flatpak install --user {bundle}\n"
+              "```\n"
+          )
+          with open('dist/RELEASE_NOTES.md', 'w', encoding='utf-8') as out:
+              out.write(notes + footer)
+          PY
+
+      - name: Upload Release Bundle Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak-release-${{ steps.meta.outputs.tag }}
+          path: dist/
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-flatpak-bundle
+    if: ${{ needs.build-flatpak-bundle.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Verify Commit Is on Main History
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "${TARGET_SHA}" origin/main; then
+            echo "ERROR: Refusing to publish release: commit ${TARGET_SHA} is not on origin/main history." >&2
+            exit 1
+          fi
+
+      - name: Download Built Bundle Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-release-${{ needs.build-flatpak-bundle.outputs.tag }}
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-flatpak-bundle.outputs.tag }}
+          VERSION: ${{ needs.build-flatpak-bundle.outputs.version }}
+          PRERELEASE: ${{ needs.build-flatpak-bundle.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          PRERELEASE_FLAG=""
+          if [ "${PRERELEASE}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${TAG}" \
+            dist/org.greenware.PDFReader-"${TAG}"-x86_64.flatpak \
+            dist/org.greenware.PDFReader-"${TAG}"-x86_64.flatpak.sha256 \
+            --title "PDF Reader Workstation ${TAG}" \
+            --notes-file dist/RELEASE_NOTES.md \
+            --target "${TARGET_SHA}" \
+            ${PRERELEASE_FLAG}
