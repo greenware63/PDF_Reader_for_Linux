@@ -1049,6 +1049,18 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 
+# Developer signature verification spike (T56; not part of product install or CTest)
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+    add_executable(sig_verify_spike EXCLUDE_FROM_ALL tests/spikes/sig_verify_spike.cpp)
+    target_link_libraries(sig_verify_spike PRIVATE pdfium OpenSSL::Crypto)
+    if(UNIX AND NOT APPLE)
+        set_target_properties(sig_verify_spike PROPERTIES
+            BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
+        )
+    endif()
+endif()
+
 # Developer offscreen screenshot generator (not part of product install or CTest)
 add_executable(capture_screenshots EXCLUDE_FROM_ALL
     tests/tools/capture_screenshots.cpp
