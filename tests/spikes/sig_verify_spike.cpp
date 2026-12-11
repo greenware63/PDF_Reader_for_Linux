@@ -469,26 +469,43 @@ int verifyPdfFile(const std::string& pdfPath, X509_STORE* store) {
     std::cout << "FILE=" << std::filesystem::path(pdfPath).filename().string()
               << " sig_count=" << count << " file_bytes=" << fileBytes.size() << "\n";
 
+    struct SigRecord {
+        int index = 0;
+        std::string subFilter;
+        unsigned int docMdp = 0;
+        std::string claimedTime;
+        std::string reason;
+        std::vector<int> br;
+        bool brValid = false;
+        size_t r1End = 0;
+        VerifyOutcome outcome;
+        std::string coverage = "FULL_FILE";
+    };
+    std::vector<SigRecord> records;
+    records.reserve(static_cast<size_t>(std::max(0, count)));
+
     for (int i = 0; i < count; ++i) {
+        SigRecord rec;
+        rec.index = i;
         FPDF_SIGNATURE sig = FPDF_GetSignatureObject(doc, i);
         unsigned long sfLen = FPDFSignatureObj_GetSubFilter(sig, nullptr, 0);
-        std::string subFilter(sfLen > 0 ? sfLen - 1 : 0, '\0');
-        if (sfLen > 1) FPDFSignatureObj_GetSubFilter(sig, subFilter.data(), sfLen);
+        rec.subFilter.assign(sfLen > 0 ? sfLen - 1 : 0, '\0');
+        if (sfLen > 1) FPDFSignatureObj_GetSubFilter(sig, rec.subFilter.data(), sfLen);
 
         unsigned long timeLen = FPDFSignatureObj_GetTime(sig, nullptr, 0);
-        std::string claimedTime(timeLen > 0 ? timeLen - 1 : 0, '\0');
-        if (timeLen > 1) FPDFSignatureObj_GetTime(sig, claimedTime.data(), timeLen);
+        rec.claimedTime.assign(timeLen > 0 ? timeLen - 1 : 0, '\0');
+        if (timeLen > 1) FPDFSignatureObj_GetTime(sig, rec.claimedTime.data(), timeLen);
 
         unsigned long reasonLen = FPDFSignatureObj_GetReason(sig, nullptr, 0);
         std::vector<uint8_t> reasonBuf(reasonLen);
         if (reasonLen > 0) FPDFSignatureObj_GetReason(sig, reasonBuf.data(), reasonLen);
-        std::string reason = utf16leToAsciiLossy(reasonBuf);
+        rec.reason = utf16leToAsciiLossy(reasonBuf);
 
-        unsigned int docMdp = FPDFSignatureObj_GetDocMDPPermission(sig);
+        rec.docMdp = FPDFSignatureObj_GetDocMDPPermission(sig);
 
         unsigned long brCount = FPDFSignatureObj_GetByteRange(sig, nullptr, 0);
-        std::vector<int> br(brCount);
-        if (brCount > 0) FPDFSignatureObj_GetByteRange(sig, br.data(), brCount);
+        rec.br.resize(brCount);
+        if (brCount > 0) FPDFSignatureObj_GetByteRange(sig, rec.br.data(), brCount);
 
         unsigned long cLen = FPDFSignatureObj_GetContents(sig, nullptr, 0);
         std::vector<uint8_t> contents(cLen);
@@ -496,53 +513,76 @@ int verifyPdfFile(const std::string& pdfPath, X509_STORE* store) {
 
         // Strict ByteRange & wrapping validation
         std::string brStatus = "OK";
-        std::string coverage = "FULL_FILE";
         std::vector<uint8_t> signedBytes;
-        if (br.size() != 4 || br[0] != 0 || br[1] < 0 || br[2] < 0 || br[3] < 0) {
+        if (rec.br.size() != 4 || rec.br[0] != 0 || rec.br[1] < 0 || rec.br[2] < 0 || rec.br[3] < 0) {
             brStatus = "INVALID_BYTERANGE_SHAPE";
         } else {
-            const size_t r0End = static_cast<size_t>(br[0]) + static_cast<size_t>(br[1]);
-            const size_t r1Start = static_cast<size_t>(br[2]);
-            const size_t r1End = r1Start + static_cast<size_t>(br[3]);
+            const size_t r0End = static_cast<size_t>(rec.br[0]) + static_cast<size_t>(rec.br[1]);
+            const size_t r1Start = static_cast<size_t>(rec.br[2]);
+            const size_t r1End = r1Start + static_cast<size_t>(rec.br[3]);
+            rec.r1End = r1End;
             if (r0End >= r1Start || r1End > fileBytes.size()) {
                 brStatus = "INVALID_BYTERANGE_BOUNDS";
             } else {
+                rec.brValid = true;
                 // Verify exact gap [r0End, r1Start) is `<hex>` decoding to `contents`
                 std::vector<uint8_t> gapDecoded;
                 if (!decodeHexString(fileBytes.data() + r0End, r1Start - r0End, gapDecoded) ||
                     gapDecoded != contents) {
                     brStatus = "WRAPPING_GAP_MISMATCH";
+                    rec.brValid = false;
                 }
-                if (r1End < fileBytes.size()) {
-                    coverage = "MODIFIED_AFTER_SIGNING(+" + std::to_string(fileBytes.size() - r1End) + "B)";
-                }
-                signedBytes.reserve(static_cast<size_t>(br[1]) + static_cast<size_t>(br[3]));
-                signedBytes.insert(signedBytes.end(), fileBytes.begin(), fileBytes.begin() + br[1]);
-                signedBytes.insert(signedBytes.end(), fileBytes.begin() + br[2], fileBytes.begin() + static_cast<ptrdiff_t>(r1End));
+                signedBytes.reserve(static_cast<size_t>(rec.br[1]) + static_cast<size_t>(rec.br[3]));
+                signedBytes.insert(signedBytes.end(), fileBytes.begin(), fileBytes.begin() + rec.br[1]);
+                signedBytes.insert(signedBytes.end(), fileBytes.begin() + rec.br[2], fileBytes.begin() + static_cast<ptrdiff_t>(r1End));
             }
         }
 
-        VerifyOutcome outcome;
         if (brStatus != "OK") {
-            outcome.integrity = brStatus;
-            outcome.trust = "REJECTED";
-            outcome.algo = "N/A";
-            outcome.timestamp = "NONE";
+            rec.outcome.integrity = brStatus;
+            rec.outcome.trust = "REJECTED";
+            rec.outcome.algo = "N/A";
+            rec.outcome.timestamp = "NONE";
         } else {
-            outcome = verifyCmsBuffer(contents.data(), contents.size(),
-                                      signedBytes.data(), signedBytes.size(), store);
+            rec.outcome = verifyCmsBuffer(contents.data(), contents.size(),
+                                          signedBytes.data(), signedBytes.size(), store);
+        }
+        records.push_back(std::move(rec));
+    }
+
+    // Derive multi-signature coverage via ByteRange arithmetic:
+    // find the maximum byte offset reached by any intact signature (whose ByteRange starts at 0).
+    size_t maxIntactEnd = 0;
+    for (const auto& r : records) {
+        const bool isIntact = r.brValid && (r.outcome.integrity == "VALID" || r.outcome.integrity == "VALID_WEAK_SHA1");
+        if (isIntact && r.r1End > maxIntactEnd) {
+            maxIntactEnd = r.r1End;
+        }
+    }
+
+    for (auto& rec : records) {
+        if (!rec.brValid) {
+            rec.coverage = "UNVERIFIED_BYTERANGE";
+        } else if (rec.r1End == fileBytes.size()) {
+            rec.coverage = "FULL_FILE";
+        } else if (maxIntactEnd == fileBytes.size() && maxIntactEnd > rec.r1End) {
+            // A later intact signature covers [0, fileSize) including all bytes after this signature's ByteRange.
+            rec.coverage = "EXTENDED_BY_LATER_SIG";
+        } else {
+            const size_t uncovered = fileBytes.size() - std::max(rec.r1End, maxIntactEnd);
+            rec.coverage = "MODIFIED_AFTER_SIGNING(+" + std::to_string(uncovered) + "B)";
         }
 
-        std::cout << "  SIG[" << i << "] subFilter=" << subFilter
-                  << " docMDP=" << docMdp
-                  << " time=" << claimedTime
-                  << " reason=\"" << reason << "\""
-                  << " br=[" << (br.size() == 4 ? (std::to_string(br[0]) + "," + std::to_string(br[1]) + "," + std::to_string(br[2]) + "," + std::to_string(br[3])) : "ERR") << "]"
-                  << " integrity=" << outcome.integrity
-                  << " trust=" << outcome.trust
-                  << " coverage=" << coverage
-                  << " ts=" << outcome.timestamp
-                  << " signer=\"" << outcome.signer << "\"\n";
+        std::cout << "  SIG[" << rec.index << "] subFilter=" << rec.subFilter
+                  << " docMDP=" << rec.docMdp
+                  << " time=" << rec.claimedTime
+                  << " reason=\"" << rec.reason << "\""
+                  << " br=[" << (rec.br.size() == 4 ? (std::to_string(rec.br[0]) + "," + std::to_string(rec.br[1]) + "," + std::to_string(rec.br[2]) + "," + std::to_string(rec.br[3])) : "ERR") << "]"
+                  << " integrity=" << rec.outcome.integrity
+                  << " trust=" << rec.outcome.trust
+                  << " coverage=" << rec.coverage
+                  << " ts=" << rec.outcome.timestamp
+                  << " signer=\"" << rec.outcome.signer << "\"\n";
     }
 
     FPDF_CloseDocument(doc);
@@ -651,8 +691,17 @@ bool applyWorkerLikeSandbox(bool allowCaPaths, std::string& err) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc >= 2 && std::string(argv[1]) == "--default-ca-path") {
+        const char* f = X509_get_default_cert_file();
+        const char* d = X509_get_default_cert_dir();
+        std::cout << "OPENSSL_VERSION=" << OpenSSL_version(OPENSSL_VERSION) << "\n"
+                  << "X509_DEFAULT_CERT_FILE=" << (f ? f : "(null)") << "\n"
+                  << "X509_DEFAULT_CERT_DIR=" << (d ? d : "(null)") << "\n";
+        return 0;
+    }
     if (argc < 3) {
         std::cerr << "Usage:\n"
+                  << "  sig_verify_spike --default-ca-path\n"
                   << "  sig_verify_spike --verify <pdf> [ca.pem]\n"
                   << "  sig_verify_spike --hostile-dir <dir> [ca.pem]\n"
                   << "  sig_verify_spike --sandbox-fd <pdf> <ca.pem>\n"

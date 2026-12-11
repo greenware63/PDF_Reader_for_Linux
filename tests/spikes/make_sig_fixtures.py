@@ -285,6 +285,66 @@ keyUsage = critical, digitalSignature
     ])
 
 
+def corrupt_cms_target(cms_der, mode):
+    """Flip 1 bit in a specific SignerInfo field while keeping DER structurally valid."""
+    _, ci_vstart, ci_vend = parse_der_tlv(cms_der, 0)
+    ci_kids = list_der_children(cms_der, ci_vstart, ci_vend)
+    _, _, ctx_vstart, _ = ci_kids[1]
+    _, sd_vstart, sd_vend = parse_der_tlv(cms_der, ctx_vstart)
+    sd_kids = list_der_children(cms_der, sd_vstart, sd_vend)
+    si_set_tag, _, si_set_vstart, si_set_vend = sd_kids[-1]
+    assert si_set_tag == 0x31
+    si_kids = list_der_children(cms_der, si_set_vstart, si_set_vend)
+    si_tag, _, si_vstart, si_vend = si_kids[0]
+    assert si_tag == 0x30
+    si_fields = list_der_children(cms_der, si_vstart, si_vend)
+
+    arr = bytearray(cms_der)
+    if mode == 'signerinfo_sig':
+        for ftag, _, fvstart, fvend in si_fields:
+            if ftag == 0x04:
+                mid = fvstart + (fvend - fvstart) // 2
+                arr[mid] ^= 0x01
+                return bytes(arr)
+        raise RuntimeError("SignerInfo.signature OCTET STRING not found")
+
+    # Locate signedAttrs [0] IMPLICIT (tag 0xA0)
+    sa_vstart = sa_vend = None
+    for ftag, _, fvstart, fvend in si_fields:
+        if ftag == 0xA0:
+            sa_vstart, sa_vend = fvstart, fvend
+            break
+    if sa_vstart is None:
+        raise RuntimeError("SignerInfo.signedAttrs [0] not found")
+
+    oid_msg_digest = der_oid('1.2.840.113549.1.9.4')
+    oid_signing_time = der_oid('1.2.840.113549.1.9.5')
+
+    for atag, _, avstart, avend in list_der_children(cms_der, sa_vstart, sa_vend):
+        if atag != 0x30:
+            continue
+        akids = list_der_children(cms_der, avstart, avend)
+        if len(akids) < 2:
+            continue
+        oid_bytes = cms_der[akids[0][1]:akids[0][3]]
+        val_set_kids = list_der_children(cms_der, akids[1][2], akids[1][3])
+        if not val_set_kids:
+            continue
+        vtag, _, vvstart, vvend = val_set_kids[0]
+        if mode == 'msg_digest_attr' and oid_bytes == oid_msg_digest:
+            assert vtag == 0x04 and (vvend - vvstart) >= 16
+            arr[vvstart] ^= 0x01
+            return bytes(arr)
+        if mode == 'signed_attrs' and oid_bytes == oid_signing_time:
+            # Flip one ASCII digit in UTCTime/GeneralizedTime so ASN.1 remains valid
+            assert vvend - vvstart >= 2
+            pos = vvend - 2
+            arr[pos] = ord('1') if arr[pos] != ord('1') else ord('2')
+            return bytes(arr)
+
+    raise RuntimeError(f"Could not locate target attribute for mode={mode}")
+
+
 def build_signed_pdf(
     out_path,
     key_path,
@@ -300,6 +360,7 @@ def build_signed_pdf(
     append_incremental=False,
     wrapping_bad_byterange=False,
     corrupt_cms=False,
+    corrupt_cms_mode=None,
     truncate_cms=False,
 ):
     placeholder_hex_len = 16384  # 8192 bytes max CMS
@@ -386,6 +447,9 @@ def build_signed_pdf(
         arr[len(arr) // 2] ^= 0xFF
         arr[len(arr) // 2 + 1] ^= 0xAA
         cms_der = bytes(arr)
+
+    if corrupt_cms_mode is not None:
+        cms_der = corrupt_cms_target(cms_der, corrupt_cms_mode)
 
     if truncate_cms:
         cms_der = cms_der[:max(16, len(cms_der) // 3)]
@@ -532,6 +596,9 @@ def main():
     build_signed_pdf(os.path.join(pdf_dir, '14_docmdp_cert_p1.pdf'), k('valid'), c('valid'), docmdp_p=1)
     build_signed_pdf(os.path.join(pdf_dir, '15_corrupted_cms.pdf'), k('valid'), c('valid'), corrupt_cms=True)
     build_signed_pdf(os.path.join(pdf_dir, '16_truncated_cms.pdf'), k('valid'), c('valid'), truncate_cms=True)
+    build_signed_pdf(os.path.join(pdf_dir, '17_corrupted_signerinfo_sig.pdf'), k('valid'), c('valid'), corrupt_cms_mode='signerinfo_sig')
+    build_signed_pdf(os.path.join(pdf_dir, '18_corrupted_signed_attrs.pdf'), k('valid'), c('valid'), corrupt_cms_mode='signed_attrs')
+    build_signed_pdf(os.path.join(pdf_dir, '19_corrupted_msg_digest_attr.pdf'), k('valid'), c('valid'), corrupt_cms_mode='msg_digest_attr')
 
     # Extract valid CMS DER for hostile mutation base
     valid_cms = run_openssl([
