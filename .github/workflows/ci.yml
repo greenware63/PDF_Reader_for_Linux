@@ -201,6 +201,9 @@ jobs:
       - name: Check release version consistency
         run: python3 scripts/check_version_consistency.py
 
+      - name: Test release metadata and CI gate logic
+        run: python3 scripts/test_release_meta.py
+
       - name: Validate AppStream metainfo and desktop entries
         run: |
           desktop-file-validate resources/org.greenware.PDFReader.desktop

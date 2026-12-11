@@ -173,7 +173,7 @@ To verify Landlock confinement and host font mapping inside the Flatpak runtime 
 - **`Ubuntu 24.04 (AddressSanitizer)`**: `RelWithDebInfo`, ASan + UBSan (`detect_leaks=1`), `ENABLE_TEST_HOOKS=ON`, full CTest.
 - **`Ubuntu 24.04 (ThreadSanitizer)`**: `RelWithDebInfo`, TSan (`ci/tsan_suppressions.txt`), `ENABLE_TEST_HOOKS=ON`, single-process suites (`EngineRenderTestSuite`, `DocumentLayoutTestSuite`, `TileCacheTestSuite`).
 - **`Shipping config (test hooks OFF)`**: Default shipping build (`ENABLE_TEST_HOOKS=OFF`), asserts test hook flags are absent from `pdf_worker`, verifies `PIE`, `GNU_RELRO`, and `BIND_NOW`, and runs CTest.
-- **`Docs checks`**: Runs `python3 scripts/validate_matrix.py`, `python3 scripts/check_docs.py`, `python3 scripts/check_page_geometry_conversions.py`, `python3 scripts/check_version_consistency.py`, `desktop-file-validate`, `appstreamcli validate --no-net --strict`, and `bash scripts/test_flatpak_sandbox.sh`.
+- **`Docs checks`**: Runs `python3 scripts/validate_matrix.py`, `python3 scripts/check_docs.py`, `python3 scripts/check_page_geometry_conversions.py`, `python3 scripts/check_version_consistency.py`, `python3 scripts/test_release_meta.py`, `desktop-file-validate`, `appstreamcli validate --no-net --strict`, and `bash scripts/test_flatpak_sandbox.sh`.
 
 [`.github/workflows/flatpak.yml`](.github/workflows/flatpak.yml) runs on pushes to `main`, weekly schedule, `workflow_dispatch`, and PRs touching `packaging/`, `resources/`, `CMakeLists.txt`, or the workflow file:
 - **`Flatpak (org.kde.Platform 6.10)`**: Installs `flatpak` and `flatpak-builder`, builds and installs [`packaging/flatpak/org.greenware.PDFReader.yaml`](packaging/flatpak/org.greenware.PDFReader.yaml), runs `pdf_worker --isolation-selftest` inside the Flatpak sandbox (proving Landlock and seccomp confinement), smoke-tests headless `QT_QPA_PLATFORM=offscreen` startup/exit, and verifies installed license notices.
@@ -193,6 +193,7 @@ See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) for complete specif
 
 - [`docs/DEV_ENVIRONMENT.md`](docs/DEV_ENVIRONMENT.md) — Docker Dev Container, WSL2 differences, CLion setup, and local CI script.
 - [`docs/EXTERNAL_VIEWER_CHECKLIST.md`](docs/EXTERNAL_VIEWER_CHECKLIST.md) — Manual interoperability checklist for Acrobat, Foxit, and Okular.
+- [`docs/FLATPAK_MANUAL_CHECKLIST.md`](docs/FLATPAK_MANUAL_CHECKLIST.md) — Manual Linux desktop Flatpak portal checklist and per-release verification table.
 - [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) — Full limitation disclosures across forms, annotations, redaction, and page organization.
 - [`docs/PAGE_ORGANIZATION_RFC.md`](docs/PAGE_ORGANIZATION_RFC.md) — Architecture RFC and PDFium spike findings for disk-persisted page operations.
 - [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) — Evidence-backed capability audit against PDF Reader Pro.

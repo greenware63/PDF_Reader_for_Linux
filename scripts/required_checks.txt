@@ -1,0 +1,8 @@
+# Required CI check runs from .github/workflows/ci.yml that must complete with
+# conclusion=success on the tagged commit before release.yml will publish.
+# Do not include Flatpak (org.kde.Platform 6.10); that workflow is path-filtered.
+Ubuntu 24.04 (Release)
+Ubuntu 24.04 (AddressSanitizer)
+Ubuntu 24.04 (ThreadSanitizer)
+Shipping config (test hooks OFF)
+Docs checks
