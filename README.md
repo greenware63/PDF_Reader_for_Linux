@@ -202,5 +202,6 @@ See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) for complete specif
 - [`docs/REDACTION_TEST_REPORT.md`](docs/REDACTION_TEST_REPORT.md) — Empirical redaction engine verification and negative-control methodology.
 - [`docs/RELEASING.md`](docs/RELEASING.md) — Pre-release checklist, version consistency, tag workflow, and bundle verification.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phased implementation plan and parity delivery gates.
+- [`docs/SIGNATURE_VERIFICATION_RFC.md`](docs/SIGNATURE_VERIFICATION_RFC.md) — Architecture RFC and spike findings for offline sandboxed PDF digital signature verification (T56).
 - [`docs/threat_model.md`](docs/threat_model.md) — Multi-process trust boundaries, T1–T21 threat table, and verification matrix.
 - [`docs/VIEWER_REFACTOR_RFC.md`](docs/VIEWER_REFACTOR_RFC.md) — Behavior-preserving viewer/controller decomposition RFC (T22).
