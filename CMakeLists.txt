@@ -139,6 +139,27 @@ target_include_directories(pdf_cache PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# Standalone signature structure validation library (Pure C++20, 0 Qt, 0 OpenSSL, 0 PDFium dependencies; T57)
+add_library(pdf_sig_structure STATIC
+    include/sig/SignatureTypes.h
+    include/sig/ByteRangeValidator.h
+    include/sig/ContentsExtractor.h
+    include/sig/DerBoundsScanner.h
+    include/sig/DigestSession.h
+    include/sig/CoverageAnalyzer.h
+    include/sig/BadgeDerivation.h
+    src/sig/ByteRangeValidator.cpp
+    src/sig/ContentsExtractor.cpp
+    src/sig/DerBoundsScanner.cpp
+    src/sig/DigestSession.cpp
+    src/sig/CoverageAnalyzer.cpp
+    src/sig/BadgeDerivation.cpp
+)
+
+target_include_directories(pdf_sig_structure PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
 # Burn-in redaction engine (see docs/REDACTION.md). Pure C++20, PDFium only: no Qt, no UI.
 add_library(pdf_redact STATIC
     include/redact/Redaction.h
@@ -801,6 +822,22 @@ target_link_libraries(test_hostile_forms PRIVATE
     Qt6::Network
 )
 
+# Signature structure unit, fixture, and property tests (Pure C++20, 0 Qt, 0 OpenSSL; T57)
+add_executable(test_signature_structure
+    tests/sig/test_signature_structure.cpp
+)
+target_link_libraries(test_signature_structure PRIVATE
+    pdf_sig_structure
+)
+
+# Signature structure deterministic corpus-mutation fuzz harness (T57)
+add_executable(fuzz_signature_structure
+    tests/fuzz/fuzz_signature_structure.cpp
+)
+target_link_libraries(fuzz_signature_structure PRIVATE
+    pdf_sig_structure
+)
+
 # CTest registration
 enable_testing()
 add_test(
@@ -903,6 +940,16 @@ add_test(
     COMMAND fuzz_ipc_messages
 )
 
+add_test(
+    NAME SignatureStructureTestSuite
+    COMMAND test_signature_structure "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+)
+
+add_test(
+    NAME SignatureStructureFuzzTestSuite
+    COMMAND fuzz_signature_structure "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+)
+
 if(WIN32)
     get_filename_component(COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     get_filename_component(QT_BIN_DIR "${Qt6Core_DIR}/../../../bin" ABSOLUTE)
@@ -946,6 +993,12 @@ if(WIN32)
     )
     set_tests_properties(IpcFuzzTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR}"
+    )
+    set_tests_properties(SignatureStructureTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${COMPILER_BIN_DIR}"
+    )
+    set_tests_properties(SignatureStructureFuzzTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${COMPILER_BIN_DIR}"
     )
 endif()
 

@@ -172,7 +172,7 @@ authorityKeyIdentifier = keyid:always
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
         '-keyout', os.path.join(pki_dir, 'root.key'),
         '-out', os.path.join(pki_dir, 'root.crt'),
-        '-days', '3650', '-sha256', '-config', root_cnf,
+        '-days', '12775', '-sha256', '-config', root_cnf,
     ])
 
     # Minimal CA database for dated certs (expired / not-yet-valid)
@@ -238,7 +238,7 @@ tsa_name = yes
 ess_cert_id_chain = no
 """)
 
-    def issue_leaf(name, cn, key_spec='rsa:2048', ext='ext_signer', startdate=None, enddate=None, days='365'):
+    def issue_leaf(name, cn, key_spec='rsa:2048', ext='ext_signer', startdate=None, enddate=None, days='10950'):
         key_path = os.path.join(pki_dir, f'{name}.key')
         csr_path = os.path.join(pki_dir, f'{name}.csr')
         crt_path = os.path.join(pki_dir, f'{name}.crt')
@@ -281,7 +281,7 @@ keyUsage = critical, digitalSignature
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
         '-keyout', os.path.join(pki_dir, 'selfsigned.key'),
         '-out', os.path.join(pki_dir, 'selfsigned.crt'),
-        '-days', '365', '-sha256', '-config', ss_cnf,
+        '-days', '10950', '-sha256', '-config', ss_cnf,
     ])
 
 

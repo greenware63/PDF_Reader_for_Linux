@@ -138,3 +138,12 @@ See [REDACTION.md](REDACTION.md): output is rasterised, existing signatures are 
 - **Cross-document secondary catalogs and forms**: Imported secondary pages drop their source bookmarks (`/Outlines`), `/PageLabels`, named destinations, and `/AcroForm` (`secondaryCatalogDropped` is set when any contributing secondary contains outlines, page labels, or named destinations). Importing any secondary page containing `/Widget` annotations is refused (`WidgetPagesUnsupported`), whereas primary pages kept in place retain theirs.
 - **Unique source pages and unencrypted secondaries**: Every `(sourceId, sourceIndex)` pair must be unique (duplicate pages within one output are rejected as `InvalidSpec`), at most 8 secondary sources (`kMaxSecondarySources`) and 10,000 total pages (`kMaxOrganizedPages`) are allowed, secondary PDF descriptors are capped at 128 MiB each (`kMaxSecondaryFileBytes`) and 256 MiB in total (`kMaxTotalSecondaryBytes`) over IPC (`SecondaryTooLarge` on limit overflow or growth between `fstat` and `pread`), and encrypted secondary sources cannot take passwords (`SecondaryEncrypted`).
 - **No live in-tab page editing or mid-operation cancel**: Insert and merge are available from `Organize Pages...`; split is available from `File > Split PDF…`. Structural operations require a clean edit log and keep window/tab closing disabled while worker requests run. Mid-operation cancellation remains pending.
+
+## Digital Signatures
+
+Signature verification is currently in phased implementation (see [SIGNATURE_VERIFICATION_RFC.md](SIGNATURE_VERIFICATION_RFC.md); Slice 1a-i structure library implemented, verifier helper and UI pending). Structural limits enforced by the verification library:
+
+- **BER indefinite lengths unsupported**: ASN.1 DER definite lengths are required; BER indefinite-length encodings (`0x80`) are rejected with an explicit unsupported status (`IndefiniteLengthUnsupported`).
+- **Size, depth, and count caps**: Signed PDFs are capped at 512 MiB (`kMaxSignedPdfBytes`), decoded CMS `/Contents` payloads at 256 KiB (`kMaxCmsBlobBytes`), ASN.1 container nesting depth at 32 (`kMaxAsn1NestingDepth`), and verified signatures per document at 64 (`kMaxSignaturesPerDocument`; documents with more than 64 signatures are flagged with an amber warning badge rather than green).
+- **Strict `/Contents` gap format**: The ByteRange gap must be delimited by `<` and `>`, contain only ASCII hex digits and PDF whitespace, and have only zero (`0x00`) padding bytes after the outer DER element length.
+
