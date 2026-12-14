@@ -143,6 +143,9 @@ std::vector<uint8_t> makeNestedSeq(size_t depth) {
         next.push_back(0x30U);
         if (cur.size() < 0x80) {
             next.push_back(static_cast<uint8_t>(cur.size()));
+        } else if (cur.size() <= 0xFF) {
+            next.push_back(0x81U);
+            next.push_back(static_cast<uint8_t>(cur.size()));
         } else {
             next.push_back(0x82U);
             next.push_back(static_cast<uint8_t>((cur.size() >> 8) & 0xFFU));
@@ -216,6 +219,12 @@ int main(int argc, char* argv[]) {
     corpus.push_back({0x30U, 0x84U, 0xFFU, 0xFFU, 0xFFU, 0xFFU});  // 4 GiB length attack
     corpus.push_back({0x30U, 0x85U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U});
     corpus.push_back({0x1FU, 0x81U, 0x81U, 0x81U, 0x81U, 0x81U});  // runaway high tag
+    corpus.push_back({0x00U, 0x00U});                              // BER EOC zero tag
+    corpus.push_back({0x20U, 0x00U});                              // reserved Universal constructed tag 0
+    corpus.push_back({0x04U, 0x81U, 0x05U, 0x41U, 0x42U, 0x43U, 0x44U, 0x45U});  // non-minimal length
+    corpus.push_back({0x04U, 0x82U, 0x00U, 0x80U});                // leading-zero length
+    corpus.push_back({0x1FU, 0x1EU, 0x00U});                       // non-minimal tag < 31
+    corpus.push_back({0x1FU, 0x80U, 0x20U, 0x00U});                // leading-zero base-128 tag
     corpus.push_back(makeNestedSeq(32));
     corpus.push_back(makeNestedSeq(33));
     corpus.push_back(makeNestedSeq(64));

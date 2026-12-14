@@ -80,6 +80,9 @@ enum class DerBoundsStatus {
     LengthBytesOverflow,
     DeclaredLengthExceedsParent,
     TrailingBytesAfterRoot,
+    InvalidZeroTag,
+    NonMinimalLength,
+    NonMinimalTagEncoding,
 };
 
 struct DerBoundsResult {

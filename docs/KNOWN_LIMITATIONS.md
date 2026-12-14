@@ -143,7 +143,11 @@ See [REDACTION.md](REDACTION.md): output is rasterised, existing signatures are 
 
 Signature verification is currently in phased implementation (see [SIGNATURE_VERIFICATION_RFC.md](SIGNATURE_VERIFICATION_RFC.md); Slice 1a-i structure library implemented, verifier helper and UI pending). Structural limits enforced by the verification library:
 
-- **BER indefinite lengths unsupported**: ASN.1 DER definite lengths are required; BER indefinite-length encodings (`0x80`) are rejected with an explicit unsupported status (`IndefiniteLengthUnsupported`).
+- **Strict ASN.1 DER encoding required (BER encodings unsupported)**: To avoid parser-differential ambiguity before handing CMS bytes to OpenSSL, the pre-parse scanner enforces strict DER and fails closed on non-DER encodings (real-world signers that emit BER will report a non-DER verification error):
+  - **BER indefinite lengths** (`0x80`) are rejected (`IndefiniteLengthUnsupported`).
+  - **Universal tag `0x00` / `0x20`** (BER end-of-contents marker and reserved Universal tag 0) is rejected (`InvalidZeroTag`), catching truncated CMS payloads filled with zero padding.
+  - **Non-minimal definite lengths** (long-form lengths that fit in short form `< 128`, e.g. `81 05`, or multi-byte lengths with a leading `0x00` octet, e.g. `82 00 80`) are rejected (`NonMinimalLength`).
+  - **Non-minimal high-tag-number encodings** (tag numbers `< 31` encoded in long form, e.g. `1F 1E`, or leading zero continuation octets, e.g. `1F 80 20`) are rejected (`NonMinimalTagEncoding`).
 - **Size, depth, and count caps**: Signed PDFs are capped at 512 MiB (`kMaxSignedPdfBytes`), decoded CMS `/Contents` payloads at 256 KiB (`kMaxCmsBlobBytes`), ASN.1 container nesting depth at 32 (`kMaxAsn1NestingDepth`), and verified signatures per document at 64 (`kMaxSignaturesPerDocument`; documents with more than 64 signatures are flagged with an amber warning badge rather than green).
 - **Strict `/Contents` gap format**: The ByteRange gap must be delimited by `<` and `>`, contain only ASCII hex digits and PDF whitespace, and have only zero (`0x00`) padding bytes after the outer DER element length.
 

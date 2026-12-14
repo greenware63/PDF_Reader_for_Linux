@@ -533,6 +533,92 @@ void testDerBoundsScanner() {
         REQUIRE_EQ(scanDerBounds(truncTag.data(), truncTag.size()).status,
                    DerBoundsStatus::TruncatedTagOrLength);
     }
+
+    // Strict DER: reject Universal tag 0x00 (BER EOC) and 0x20, while allowing context-specific tag 0.
+    {
+        const std::vector<uint8_t> rootZeroTag = {0x00U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(rootZeroTag.data(), rootZeroTag.size()).status,
+                   DerBoundsStatus::InvalidZeroTag);
+
+        const std::vector<uint8_t> nestedZeroTag = {0x30U, 0x04U, 0x05U, 0x00U, 0x00U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(nestedZeroTag.data(), nestedZeroTag.size()).status,
+                   DerBoundsStatus::InvalidZeroTag);
+
+        const std::vector<uint8_t> constructedZeroTag = {0x20U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(constructedZeroTag.data(), constructedZeroTag.size()).status,
+                   DerBoundsStatus::InvalidZeroTag);
+
+        // Positive controls: context-specific [0] primitive (0x80) and constructed (0xA0) are valid DER.
+        const std::vector<uint8_t> ctx0Prim = {0x80U, 0x01U, 0x42U};
+        REQUIRE_EQ(scanDerBounds(ctx0Prim.data(), ctx0Prim.size()).status, DerBoundsStatus::Valid);
+
+        const std::vector<uint8_t> ctx0Cons = {0xA0U, 0x02U, 0x05U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(ctx0Cons.data(), ctx0Cons.size()).status, DerBoundsStatus::Valid);
+    }
+
+    // Strict DER: reject non-minimal lengths (long form for <128 or leading zero byte in long form).
+    {
+        const std::vector<uint8_t> longFor5 = {0x04U, 0x81U, 0x05U, 0x41U, 0x42U, 0x43U, 0x44U, 0x45U};
+        REQUIRE_EQ(scanDerBounds(longFor5.data(), longFor5.size()).status,
+                   DerBoundsStatus::NonMinimalLength);
+
+        const std::vector<uint8_t> longFor0 = {0x04U, 0x81U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(longFor0.data(), longFor0.size()).status,
+                   DerBoundsStatus::NonMinimalLength);
+
+        std::vector<uint8_t> longFor127 = {0x04U, 0x81U, 0x7FU};
+        longFor127.insert(longFor127.end(), 127, 0xAAU);
+        REQUIRE_EQ(scanDerBounds(longFor127.data(), longFor127.size()).status,
+                   DerBoundsStatus::NonMinimalLength);
+
+        std::vector<uint8_t> leadingZeroLen = {0x04U, 0x82U, 0x00U, 0x80U};
+        leadingZeroLen.insert(leadingZeroLen.end(), 128, 0xBBU);
+        REQUIRE_EQ(scanDerBounds(leadingZeroLen.data(), leadingZeroLen.size()).status,
+                   DerBoundsStatus::NonMinimalLength);
+
+        const std::vector<uint8_t> nestedNonMinLen = {0x30U, 0x05U, 0x04U, 0x81U, 0x02U, 0x41U, 0x42U};
+        REQUIRE_EQ(scanDerBounds(nestedNonMinLen.data(), nestedNonMinLen.size()).status,
+                   DerBoundsStatus::NonMinimalLength);
+
+        // Positive controls: exact minimal length boundaries (127, 128, 255, 256).
+        for (size_t boundaryLen : {size_t{127}, size_t{128}, size_t{255}, size_t{256}}) {
+            const auto minimal = makeDerTlv(0x04U, std::vector<uint8_t>(boundaryLen, 0xCCU));
+            REQUIRE_EQ(scanDerBounds(minimal.data(), minimal.size()).status, DerBoundsStatus::Valid);
+        }
+    }
+
+    // Strict DER: reject non-minimal high-tag-number encodings (tag < 31 in long form or leading 0x80 byte).
+    {
+        const std::vector<uint8_t> longTag30 = {0x1FU, 0x1EU, 0x00U};
+        REQUIRE_EQ(scanDerBounds(longTag30.data(), longTag30.size()).status,
+                   DerBoundsStatus::NonMinimalTagEncoding);
+
+        const std::vector<uint8_t> longTag5 = {0x1FU, 0x05U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(longTag5.data(), longTag5.size()).status,
+                   DerBoundsStatus::NonMinimalTagEncoding);
+
+        const std::vector<uint8_t> longTag0 = {0x1FU, 0x00U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(longTag0.data(), longTag0.size()).status,
+                   DerBoundsStatus::NonMinimalTagEncoding);
+
+        const std::vector<uint8_t> leadingZeroTag = {0x1FU, 0x80U, 0x20U, 0x00U};
+        REQUIRE_EQ(scanDerBounds(leadingZeroTag.data(), leadingZeroTag.size()).status,
+                   DerBoundsStatus::NonMinimalTagEncoding);
+
+        const std::vector<uint8_t> nestedLongTag30 = {0x30U, 0x03U, 0x9FU, 0x1EU, 0x00U};
+        REQUIRE_EQ(scanDerBounds(nestedLongTag30.data(), nestedLongTag30.size()).status,
+                   DerBoundsStatus::NonMinimalTagEncoding);
+
+        // Positive controls: minimal high tags (31 and 128).
+        const std::vector<uint8_t> minTag31 = {0x1FU, 0x1FU, 0x00U};
+        REQUIRE_EQ(scanDerBounds(minTag31.data(), minTag31.size()).status, DerBoundsStatus::Valid);
+
+        const std::vector<uint8_t> minCtxTag31 = {0x9FU, 0x1FU, 0x01U, 0x42U};
+        REQUIRE_EQ(scanDerBounds(minCtxTag31.data(), minCtxTag31.size()).status, DerBoundsStatus::Valid);
+
+        const std::vector<uint8_t> minCtxTag128 = {0x9FU, 0x81U, 0x00U, 0x01U, 0x42U};
+        REQUIRE_EQ(scanDerBounds(minCtxTag128.data(), minCtxTag128.size()).status, DerBoundsStatus::Valid);
+    }
 }
 
 void testDigestSessionMemoryCancelAndIdentity() {
@@ -915,7 +1001,7 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
         {"13_two_sequential_sigs.pdf", 2, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"14_docmdp_cert_p1.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"15_corrupted_cms.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
-        {"16_truncated_cms.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"16_truncated_cms.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::InvalidZeroTag, false},
         {"17_corrupted_signerinfo_sig.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"18_corrupted_signed_attrs.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"19_corrupted_msg_digest_attr.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
@@ -937,10 +1023,14 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
             const auto ext = extractContentsFromGap(reader, brs[i], pdf.size());
             REQUIRE_EQ(ext.status, fx.expectedExtract);
 
+            bool derOk = false;
             if (ext.ok()) {
                 const auto der = scanDerBounds(ext.derBytes.data(), ext.derBytes.size());
                 REQUIRE_EQ(der.status, fx.expectedDer);
-                REQUIRE_EQ(der.rootTotalLength, ext.derBytes.size());
+                derOk = der.ok();
+                if (derOk) {
+                    REQUIRE_EQ(der.rootTotalLength, ext.derBytes.size());
+                }
 
                 // Run DigestSession over the real fixture bytes.
                 const FileIdentity id{1, 1, pdf.size(), 1000, 0};
@@ -956,7 +1046,13 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
             SignatureCoverageInput ci{};
             ci.byteRangeValid = (ext.ok());
             ci.signedEnd = vr.signedEnd;
-            ci.integrity = ext.ok() ? IntegrityStatus::Intact : IntegrityStatus::WrappingMismatch;
+            if (!ext.ok()) {
+                ci.integrity = IntegrityStatus::WrappingMismatch;
+            } else if (!derOk) {
+                ci.integrity = IntegrityStatus::MalformedCms;
+            } else {
+                ci.integrity = IntegrityStatus::Intact;
+            }
             ci.trust = SignerTrustStatus::TrustedSystemRoot;
             ci.signerDisplayName = (i == 0) ? "Alice" : "Bob";
             covInputs.push_back(ci);
