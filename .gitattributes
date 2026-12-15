@@ -10,5 +10,7 @@
 *.h text eol=lf
 *.txt text eol=lf
 CMakeLists.txt text eol=lf
+SHA256SUMS text eol=lf
+*.crt text eol=lf
 *.pdf binary
 *.png binary

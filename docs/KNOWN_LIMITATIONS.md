@@ -138,3 +138,16 @@ See [REDACTION.md](REDACTION.md): output is rasterised, existing signatures are 
 - **Cross-document secondary catalogs and forms**: Imported secondary pages drop their source bookmarks (`/Outlines`), `/PageLabels`, named destinations, and `/AcroForm` (`secondaryCatalogDropped` is set when any contributing secondary contains outlines, page labels, or named destinations). Importing any secondary page containing `/Widget` annotations is refused (`WidgetPagesUnsupported`), whereas primary pages kept in place retain theirs.
 - **Unique source pages and unencrypted secondaries**: Every `(sourceId, sourceIndex)` pair must be unique (duplicate pages within one output are rejected as `InvalidSpec`), at most 8 secondary sources (`kMaxSecondarySources`) and 10,000 total pages (`kMaxOrganizedPages`) are allowed, secondary PDF descriptors are capped at 128 MiB each (`kMaxSecondaryFileBytes`) and 256 MiB in total (`kMaxTotalSecondaryBytes`) over IPC (`SecondaryTooLarge` on limit overflow or growth between `fstat` and `pread`), and encrypted secondary sources cannot take passwords (`SecondaryEncrypted`).
 - **No live in-tab page editing or mid-operation cancel**: Insert and merge are available from `Organize Pages...`; split is available from `File > Split PDF…`. Structural operations require a clean edit log and keep window/tab closing disabled while worker requests run. Mid-operation cancellation remains pending.
+
+## Digital Signatures
+
+Signature verification is currently in phased implementation (see [SIGNATURE_VERIFICATION_RFC.md](SIGNATURE_VERIFICATION_RFC.md); Slice 1a-i structure library implemented, verifier helper and UI pending). Structural limits enforced by the verification library:
+
+- **Strict ASN.1 DER encoding required (BER encodings unsupported)**: To avoid parser-differential ambiguity before handing CMS bytes to OpenSSL, the pre-parse scanner enforces strict DER and fails closed on non-DER encodings (real-world signers that emit BER will report a non-DER verification error):
+  - **BER indefinite lengths** (`0x80`) are rejected (`IndefiniteLengthUnsupported`).
+  - **Universal tag `0x00` / `0x20`** (BER end-of-contents marker and reserved Universal tag 0) is rejected (`InvalidZeroTag`), catching truncated CMS payloads filled with zero padding.
+  - **Non-minimal definite lengths** (long-form lengths that fit in short form `< 128`, e.g. `81 05`, or multi-byte lengths with a leading `0x00` octet, e.g. `82 00 80`) are rejected (`NonMinimalLength`).
+  - **Non-minimal high-tag-number encodings** (tag numbers `< 31` encoded in long form, e.g. `1F 1E`, or leading zero continuation octets, e.g. `1F 80 20`) are rejected (`NonMinimalTagEncoding`).
+- **Size, depth, and count caps**: Signed PDFs are capped at 512 MiB (`kMaxSignedPdfBytes`), decoded CMS `/Contents` payloads at 256 KiB (`kMaxCmsBlobBytes`), ASN.1 container nesting depth at 32 (`kMaxAsn1NestingDepth`), and verified signatures per document at 64 (`kMaxSignaturesPerDocument`; documents with more than 64 signatures are flagged with an amber warning badge rather than green).
+- **Strict `/Contents` gap format**: The ByteRange gap must be delimited by `<` and `>`, contain only ASCII hex digits and PDF whitespace, and have only zero (`0x00`) padding bytes after the outer DER element length.
+

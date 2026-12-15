@@ -130,11 +130,11 @@ Design specs: [`docs/threat_model.md`](docs/threat_model.md) (Threats T1–T21),
 - `.github/` — GitHub Actions CI and release workflows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/flatpak.yml`](.github/workflows/flatpak.yml), [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - `ci/` — ThreadSanitizer suppressions ([`ci/tsan_suppressions.txt`](ci/tsan_suppressions.txt)).
 - `docs/` — Threat model, RFCs, parity matrix, redaction spec, release guide, screenshots, and known limitations.
-- `include/` — Public C++ headers for `cache/`, `engine/`, `ipc/`, `layout/`, and `redact/`.
+- `include/` — Public C++ headers for `cache/`, `engine/`, `ipc/`, `layout/`, `redact/`, and `sig/`.
 - `packaging/` — Canonical Flatpak manifest ([`packaging/flatpak/org.greenware.PDFReader.yaml`](packaging/flatpak/org.greenware.PDFReader.yaml)) and packaging assets.
 - `resources/` — Desktop entry (`org.greenware.PDFReader.desktop`), scalable SVG icon, and AppStream metadata.
 - `scripts/` — Local CI runner, Flatpak sandbox test script, release version consistency check, and documentation/matrix validation checks.
-- `src/` — Implementations for `cache/`, `engine/`, `ipc/`, `layout/`, `redact/`, `ui/`, and `worker/`.
+- `src/` — Implementations for `cache/`, `engine/`, `ipc/`, `layout/`, `redact/`, `sig/`, `ui/`, and `worker/`.
 - `tests/` — Fixtures, redaction tests, UI characterization/organize tests, fuzzers, and compat scripts (alongside [`CMakeLists.txt`](CMakeLists.txt), [`main.cpp`](main.cpp), [`LICENSE`](LICENSE), [`CHANGELOG.md`](CHANGELOG.md), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and root `test_*.cpp` files).
 
 ## Testing
@@ -159,6 +159,8 @@ Design specs: [`docs/threat_model.md`](docs/threat_model.md) (Threats T1–T21),
 | `WorkerIpcTestSuite` | [`test_worker_ipc.cpp`](test_worker_ipc.cpp) | Worker lifecycle, `SCM_RIGHTS` FD hygiene, shared-tile `/dev/shm` safety, watchdog, Landlock/seccomp/rlimit selftest, font probes, and IPC round-trips. |
 | `RedactionTestSuite` | [`tests/redaction/test_redaction.cpp`](tests/redaction/test_redaction.cpp) | Burn-in redaction structural sanitization, metadata stripping, pixel checks, and independent `PdfInspector` checks (requires ZLIB on Unix). |
 | `IpcFuzzTestSuite` | [`tests/fuzz/fuzz_ipc_messages.cpp`](tests/fuzz/fuzz_ipc_messages.cpp) | Mutated binary IPC packet deserialization fuzz checks. |
+| `SignatureStructureTestSuite` | [`tests/sig/test_signature_structure.cpp`](tests/sig/test_signature_structure.cpp) | Pure Qt/OpenSSL-free ByteRange validation, `/Contents` gap extraction, DER bounds, chunked/cancellable `DigestSession`, file-identity checks, coverage/trust arithmetic, badge derivation, promoted fixture checksums (`SHA256SUMS`), and randomized property checks (Threat T24). |
+| `SignatureStructureFuzzTestSuite` | [`tests/fuzz/fuzz_signature_structure.cpp`](tests/fuzz/fuzz_signature_structure.cpp) | Mutated binary ByteRange, `/Contents`, DER bounds, coverage, and badge invariant fuzz checks (Threat T24). |
 
 To verify Landlock confinement and host font mapping inside the Flatpak runtime on Linux/WSL2:
 
