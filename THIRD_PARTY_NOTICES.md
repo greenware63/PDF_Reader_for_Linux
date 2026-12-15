@@ -49,7 +49,15 @@ Inspection of `libpdfium.so` (`readelf -d`) confirms it dynamically links only s
 
 ---
 
-## 3. Flatpak Runtime & Test-Only Dependencies
+## 3. OpenSSL 3 (`OpenSSL::Crypto` / `libcrypto.so.3`)
 
-- **Flatpak Runtime (`org.kde.Platform` / `org.freedesktop.Platform` 6.10):** Provides dynamically linked system graphics, fontconfig, D-Bus, and Qt 6 platform components inside the Flatpak sandbox under their respective open-source licenses.
+- **Copyright:** The OpenSSL Project Authors.
+- **License:** Apache License 2.0 (`Apache-2.0`).
+- **Linking Model:** **Dynamically linked** (`libcrypto.so.3`) exclusively into the isolated, Qt-free signature verification helper (`pdf_sig_verifier`) and Unix test/fuzz targets (`test_sig_verifier`, `fuzz_cms_verify`). Neither `pdf-reader` nor `pdf_worker` links OpenSSL. OpenSSL is not statically bundled; it is provided dynamically by the Flatpak runtime (`org.kde.Platform` `6.10`) and the host/CI Linux distribution image (`libssl-dev` / `libcrypto.so.3`).
+
+---
+
+## 4. Flatpak Runtime & Test-Only Dependencies
+
+- **Flatpak Runtime (`org.kde.Platform` / `org.freedesktop.Platform` 6.10):** Provides dynamically linked system graphics, fontconfig, D-Bus, OpenSSL 3, and Qt 6 platform components inside the Flatpak sandbox under their respective open-source licenses.
 - **Automated Test & Compatibility Witnesses (Not Bundled in Releases):** `qpdf`, Poppler (`poppler-utils`), MuPDF (`mupdf-tools`), and host `zlib` (`zlib1g-dev`) are used only in developer/CI test targets and are not linked into `pdf-reader` or `pdf_worker`.

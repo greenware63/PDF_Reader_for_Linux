@@ -161,6 +161,9 @@ Design specs: [`docs/threat_model.md`](docs/threat_model.md) (Threats T1–T21),
 | `IpcFuzzTestSuite` | [`tests/fuzz/fuzz_ipc_messages.cpp`](tests/fuzz/fuzz_ipc_messages.cpp) | Mutated binary IPC packet deserialization fuzz checks. |
 | `SignatureStructureTestSuite` | [`tests/sig/test_signature_structure.cpp`](tests/sig/test_signature_structure.cpp) | Pure Qt/OpenSSL-free ByteRange validation, `/Contents` gap extraction, DER bounds, chunked/cancellable `DigestSession`, file-identity checks, coverage/trust arithmetic, badge derivation, promoted fixture checksums (`SHA256SUMS`), and randomized property checks (Threat T24). |
 | `SignatureStructureFuzzTestSuite` | [`tests/fuzz/fuzz_signature_structure.cpp`](tests/fuzz/fuzz_signature_structure.cpp) | Mutated binary ByteRange, `/Contents`, DER bounds, coverage, and badge invariant fuzz checks (Threat T24). |
+| `SigVerifierTestSuite` | [`tests/sig/test_sig_verifier.cpp`](tests/sig/test_sig_verifier.cpp) | Sandboxed `pdf_sig_verifier` helper verification across promoted fixtures, algorithm/chain-depth/timestamp policy, wire frame hardening, empty-Landlock + seccomp isolation selftest, timeout kill, and descriptor hygiene on Unix (Threat T24). |
+| `SigVerifierRequestFuzzTestSuite` | [`tests/fuzz/fuzz_sig_verifier_request.cpp`](tests/fuzz/fuzz_sig_verifier_request.cpp) | Mutated binary verifier request and response frame parser fuzz checks on Unix (Threat T24). |
+| `CmsVerifyFuzzTestSuite` | [`tests/fuzz/fuzz_cms_verify.cpp`](tests/fuzz/fuzz_cms_verify.cpp) | Full OpenSSL CMS/DER verification path fuzzing seeded from promoted fixtures and hostile DER blobs on Unix (Threat T24). |
 
 To verify Landlock confinement and host font mapping inside the Flatpak runtime on Linux/WSL2:
 

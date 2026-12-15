@@ -58,6 +58,22 @@ jobs:
           grep -q '^\[ISOLATION_SELFTEST\] execve: BLOCKED$' /tmp/worker-selftest.log
           grep -q '^\[ISOLATION_SELFTEST\] getuid: OK$' /tmp/worker-selftest.log
 
+      - name: Smoke-test Signature Verifier Isolation Inside Flatpak Sandbox
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          flatpak run --command=pdf_sig_verifier org.greenware.PDFReader --isolation-selftest | tee /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] no_new_privs: ENFORCED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] rlimits: ENFORCED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] landlock_read_etc_passwd: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] landlock_write_tmp: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] seccomp_open: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] seccomp_socket: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] seccomp_connect: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] seccomp_execve: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] seccomp_ptrace: BLOCKED$' /tmp/sig-verifier-selftest.log
+          grep -q '^\[ISOLATION_SELFTEST\] sandbox_crypto_io: OK$' /tmp/sig-verifier-selftest.log
+
       - name: Smoke-test Application Headless Launch and Third-Party Notices
         timeout-minutes: 5
         env:
