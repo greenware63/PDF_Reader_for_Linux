@@ -3,9 +3,13 @@
 #include "sig/VerifierProtocol.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace pdf::sig {
+
+// Returns the runtime OpenSSL library version string (e.g. "OpenSSL 3.0.13 30 Jan 2024").
+std::string verifierOpenSslVersionString();
 
 // Initializes OpenSSL without loading any config file and warms up providers,
 // digests, ASN.1/CMS/TS objects, and CSPRNG BEFORE the sandbox is applied.

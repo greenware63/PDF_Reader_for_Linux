@@ -10,6 +10,10 @@ on:
       - 'resources/**'
       - 'CMakeLists.txt'
       - '.github/workflows/flatpak.yml'
+      - 'include/sig/**'
+      - 'src/sig/**'
+      - 'tests/sig/**'
+      - 'tests/fixtures/signatures/**'
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
@@ -73,6 +77,28 @@ jobs:
           grep -q '^\[ISOLATION_SELFTEST\] seccomp_execve: BLOCKED$' /tmp/sig-verifier-selftest.log
           grep -q '^\[ISOLATION_SELFTEST\] seccomp_ptrace: BLOCKED$' /tmp/sig-verifier-selftest.log
           grep -q '^\[ISOLATION_SELFTEST\] sandbox_crypto_io: OK$' /tmp/sig-verifier-selftest.log
+
+      - name: Run Signature Verifier Suite Under Flatpak OpenSSL 3.5
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          flatpak-builder --run /tmp/flatpak-build-dir packaging/flatpak/org.greenware.PDFReader.yaml \
+            bash -lc '
+              set -euo pipefail
+              /app/bin/pdf_sig_verifier --version
+              /app/bin/pdf_sig_verifier --version | grep -q "OpenSSL 3\.5\."
+              g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+                -Iinclude -Isrc/sig \
+                src/sig/ByteRangeValidator.cpp \
+                src/sig/ContentsExtractor.cpp \
+                src/sig/DerBoundsScanner.cpp \
+                src/sig/VerifierProtocol.cpp \
+                src/sig/VerifierRunner.cpp \
+                tests/sig/test_sig_verifier.cpp \
+                -lcrypto -o /tmp/test_sig_verifier_flatpak
+              /tmp/test_sig_verifier_flatpak /app/bin/pdf_sig_verifier tests/fixtures/signatures
+            ' | tee /tmp/flatpak-sig-verifier-suite.log
+          grep -q '^ALL SIG VERIFIER TESTS PASSED!$' /tmp/flatpak-sig-verifier-suite.log
 
       - name: Smoke-test Application Headless Launch and Third-Party Notices
         timeout-minutes: 5

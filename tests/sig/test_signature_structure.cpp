@@ -805,6 +805,59 @@ void testCoverageAndTrustArithmetic() {
             1000, kMaxSignaturesPerDocument + 1);
         REQUIRE(overCap.signatureCountExceedsCap);
     }
+
+    // Whitespace-tail tolerance (T59): <= 4 bytes of PDF whitespace counts as WholeDocument;
+    // > 4 bytes or any non-whitespace byte remains ModifiedAfterSigning.
+    {
+        const uint8_t ws1[] = {'\n'};
+        const uint8_t ws4[] = {'\r', '\n', ' ', '\t'};
+        const uint8_t nonWs[] = {'\n', 'A'};
+        REQUIRE(isPdfWhitespaceTail(ws1, sizeof(ws1)));
+        REQUIRE(isPdfWhitespaceTail(ws4, sizeof(ws4)));
+        REQUIRE(!isPdfWhitespaceTail(nonWs, sizeof(nonWs)));
+
+        // 1-byte and exact 4-byte whitespace tails count as WholeDocument.
+        for (uint64_t okLen : {uint64_t{1}, uint64_t{2}, kMaxBenignWhitespaceTailBytes}) {
+            const auto sum = analyzeDocumentCoverage(
+                {{true, 1000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Alice"}},
+                1000 + okLen, 1, TrailingTailInfo{okLen, true});
+            REQUIRE_EQ(sum.perSignature[0].status, CoverageStatus::WholeDocument);
+            REQUIRE_EQ(sum.perSignature[0].uncoveredTrailingBytes, 0ULL);
+        }
+
+        // 5-byte whitespace tail (over-long by 1 byte) MUST fail as ModifiedAfterSigning.
+        {
+            const uint64_t overLen = kMaxBenignWhitespaceTailBytes + 1;
+            const auto sum = analyzeDocumentCoverage(
+                {{true, 1000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Alice"}},
+                1000 + overLen, 1, TrailingTailInfo{overLen, true});
+            REQUIRE_EQ(sum.perSignature[0].status, CoverageStatus::ModifiedAfterSigning);
+            REQUIRE_EQ(sum.perSignature[0].uncoveredTrailingBytes, overLen);
+        }
+
+        // 1-byte non-whitespace tail MUST fail as ModifiedAfterSigning.
+        {
+            const auto sum = analyzeDocumentCoverage(
+                {{true, 1000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Alice"}},
+                1001, 1, TrailingTailInfo{1, false});
+            REQUIRE_EQ(sum.perSignature[0].status, CoverageStatus::ModifiedAfterSigning);
+            REQUIRE_EQ(sum.perSignature[0].uncoveredTrailingBytes, 1ULL);
+        }
+
+        // Two sequential signatures where the second leaves a 2-byte CRLF tail -> both clean.
+        {
+            const auto sum = analyzeDocumentCoverage(
+                {
+                    {true, 1000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Alice"},
+                    {true, 2000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Bob"},
+                },
+                2002, 2, TrailingTailInfo{2, true});
+            REQUIRE_EQ(sum.perSignature[0].status, CoverageStatus::ExtendedByLaterTrustedSignature);
+            REQUIRE_EQ(sum.perSignature[0].laterSignerName, std::string("Bob"));
+            REQUIRE_EQ(sum.perSignature[1].status, CoverageStatus::WholeDocument);
+            REQUIRE_EQ(sum.perSignature[1].uncoveredTrailingBytes, 0ULL);
+        }
+    }
 }
 
 void testBadgeDerivation() {
@@ -894,12 +947,22 @@ void testBadgeDerivation() {
         const auto rOver64 = deriveSignatureBadge(over64);
         REQUIRE_EQ(rOver64.badge, TopLevelBadge::ValidWithWarnings);
         REQUIRE(!rOver64.truncationWarning.empty());
+
+        // WeakChain trust status -> amber warning (like UnknownIssuer).
+        BadgeInput weakChain = base;
+        weakChain.trust = SignerTrustStatus::WeakChain;
+        const auto rWeak = deriveSignatureBadge(weakChain);
+        REQUIRE_EQ(rWeak.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE(rWeak.trustText.find("weak") != std::string::npos);
     }
 
-    // Red invalid rows.
+    // Red invalid rows: integrity MUST override TrustedSystemRoot + WholeDocument.
     for (IntegrityStatus badIntegrity : {IntegrityStatus::InvalidDigest, IntegrityStatus::WrappingMismatch,
-                                         IntegrityStatus::MalformedCms, IntegrityStatus::UnsupportedAlgorithm}) {
+                                         IntegrityStatus::MalformedCms, IntegrityStatus::UnsupportedAlgorithm,
+                                         IntegrityStatus::InvalidContentType}) {
         BadgeInput in = base;
+        in.trust = SignerTrustStatus::TrustedSystemRoot;
+        in.coverage = CoverageStatus::WholeDocument;
         in.integrity = badIntegrity;
         const auto r = deriveSignatureBadge(in);
         REQUIRE_EQ(r.badge, TopLevelBadge::Invalid);
@@ -975,9 +1038,9 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
         REQUIRE_EQ(actualHex, expectedHex);
         ++verifiedFiles;
     }
-    REQUIRE_EQ(verifiedFiles, 20ULL);  // 19 PDFs + root.crt
+    REQUIRE_EQ(verifiedFiles, 27ULL);  // 25 PDFs + root.crt + root_t59.crt
 
-    // 7b. Run ByteRangeValidator, ContentsExtractor, DerBoundsScanner, and DigestSession on all 19 PDFs.
+    // 7b. Run ByteRangeValidator, ContentsExtractor, DerBoundsScanner, and DigestSession on all 25 PDFs.
     struct ExpectedFixture {
         const char* name;
         size_t expectedSigCount;
@@ -985,7 +1048,7 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
         DerBoundsStatus expectedDer;
         bool expectTrailingBytes;
     };
-    const std::array<ExpectedFixture, 19> fixtures = {{
+    const std::array<ExpectedFixture, 25> fixtures = {{
         {"01_valid.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"02_tampered_content.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"03_appended_incremental.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, true},
@@ -1005,6 +1068,12 @@ void testPromotedFixtures(const std::filesystem::path& fixtureDir) {
         {"17_corrupted_signerinfo_sig.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"18_corrupted_signed_attrs.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
         {"19_corrupted_msg_digest_attr.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"20_weak_chain_rsa1024_ca.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"21_weak_chain_sha1_ca.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"22_weak_chain_md5_ca.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"23_two_signer_infos.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"24_missing_content_type.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
+        {"25_wrong_content_type.pdf", 1, ContentsExtractStatus::Ok, DerBoundsStatus::Valid, false},
     }};
 
     for (const auto& fx : fixtures) {

@@ -58,6 +58,26 @@ using namespace pdf::sig;
         }                                                                                          \
     } while (false)
 
+#define REQUIRE_FX(cond, fxLabel)                                                                  \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::cerr << "ASSERTION FAILED [" << (fxLabel) << "] at " << __FILE__ << ":" << __LINE__ \
+                      << " (" << __func__ << "): " #cond << "\n";                                  \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (false)
+
+#define REQUIRE_EQ_FX(actual, expected, fxLabel)                                                   \
+    do {                                                                                           \
+        const auto _a = (actual);                                                                  \
+        const auto _e = (expected);                                                                \
+        if (!(_a == _e)) {                                                                         \
+            std::cerr << "ASSERTION FAILED [" << (fxLabel) << "] at " << __FILE__ << ":" << __LINE__ \
+                      << " (" << __func__ << "): " #actual " != " #expected "\n";                  \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (false)
+
 // Fixed evaluation timestamp: 2027-01-15T00:00:00Z (within 2026-12-13..2056-12-05 valid cert window,
 // after expired cert 2020..2021, before future cert 2090..2091).
 constexpr int64_t kFixedEvalTimeUnix = 1800057600LL;
@@ -184,6 +204,7 @@ const char* integrityName(IntegrityStatus s) {
         case IntegrityStatus::UnsupportedAlgorithm: return "UnsupportedAlgorithm";
         case IntegrityStatus::WeakSha1: return "WeakSha1";
         case IntegrityStatus::DocumentChangedOnDisk: return "DocumentChangedOnDisk";
+        case IntegrityStatus::InvalidContentType: return "InvalidContentType";
     }
     return "?";
 }
@@ -202,6 +223,7 @@ const char* trustReasonName(TrustFailureReason r) {
         case TrustFailureReason::ChainError: return "ChainError";
         case TrustFailureReason::NoCaStore: return "NoCaStore";
         case TrustFailureReason::NotEvaluated: return "NotEvaluated";
+        case TrustFailureReason::WeakChain: return "WeakChain";
     }
     return "?";
 }
@@ -337,18 +359,51 @@ int makeTempRegularFileFd(const uint8_t* data, size_t len) {
 }
 
 // ============================================================================
-// [1] All 19 Promoted Fixtures through the real sandboxed helper
+// [1] All 25 Promoted Fixtures + 8 Real-World Corpus PDFs through sandboxed helper
 // ============================================================================
+int makeCombinedCaBundleFd(const std::filesystem::path& fixtureDir) {
+    std::string combined;
+    for (const char* name : {"root.crt", "root_t59.crt"}) {
+        std::ifstream f(fixtureDir / name, std::ios::binary);
+        REQUIRE(f.is_open());
+        combined.append((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        combined.push_back('\n');
+    }
+    return makeTempRegularFileFd(reinterpret_cast<const uint8_t*>(combined.data()), combined.size());
+}
+
+void printHelperOpenSslVersion(const std::string& helperPath) {
+    int pfd[2] = {-1, -1};
+    REQUIRE(pipe(pfd) == 0);
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        char* const args[] = {const_cast<char*>(helperPath.c_str()), const_cast<char*>("--version"), nullptr};
+        execv(helperPath.c_str(), args);
+        _exit(127);
+    }
+    close(pfd[1]);
+    std::string ver;
+    char buf[256]{};
+    ssize_t n = 0;
+    while ((n = read(pfd[0], buf, sizeof(buf))) > 0) ver.append(buf, static_cast<size_t>(n));
+    close(pfd[0]);
+    int st = 0;
+    REQUIRE(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    std::cout << "Helper version: " << ver;
+}
+
 void testPromotedFixtureTable(const std::string& helperPath,
                               const std::filesystem::path& fixtureDir,
                               double& outMaxElapsedMs,
                               long& outMaxPeakRssKb,
                               std::vector<uint8_t>& outValidCms) {
-    std::cout << "[1] Testing all 19 promoted fixtures through sandboxed pdf_sig_verifier...\n";
+    std::cout << "[1] Testing all 25 promoted fixtures through sandboxed pdf_sig_verifier...\n";
 
-    const auto rootPath = fixtureDir / "root.crt";
-    const int caFd = open(rootPath.c_str(), O_RDONLY | O_CLOEXEC);
-    REQUIRE(caFd >= 0);
+    const int caFd = makeCombinedCaBundleFd(fixtureDir);
 
     VerifierRunOptions opts{};
     opts.helperPath = helperPath;
@@ -369,7 +424,7 @@ void testPromotedFixtureTable(const std::string& helperPath,
         const char* expectedKeyAlgoPrefix;
     };
 
-    const std::array<FixtureExpectation, 19> table = {{
+    const std::array<FixtureExpectation, 25> table = {{
         {"01_valid.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
@@ -410,7 +465,7 @@ void testPromotedFixtureTable(const std::string& helperPath,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
          kVerifierWarnOfflineNoRevocation, "RSA-2048"},
         {"11_unsupported_rsa1024.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
-         IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
+         IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
          kVerifierWarnOfflineNoRevocation, "RSA-1024"},
         {"12_rfc3161_timestamped.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
@@ -445,24 +500,49 @@ void testPromotedFixtureTable(const std::string& helperPath,
          IntegrityStatus::InvalidDigest, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
          kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+        {"20_weak_chain_rsa1024_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
+         IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+        {"21_weak_chain_sha1_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
+         IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+        {"22_weak_chain_md5_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
+         IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+        {"23_two_signer_infos.pdf", 1, false, VerifierErrorCode::InvalidSignerInfoCount, DerBoundsStatus::Valid,
+         IntegrityStatus::MalformedCms, SignerTrustStatus::ChainError, TrustFailureReason::NotEvaluated,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, ""},
+        {"24_missing_content_type.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
+         IntegrityStatus::InvalidContentType, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+        {"25_wrong_content_type.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
+         IntegrityStatus::InvalidContentType, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
+         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
     }};
 
     for (const auto& fx : table) {
         std::ifstream f(fixtureDir / fx.name, std::ios::binary);
-        REQUIRE(f.is_open());
+        REQUIRE_FX(f.is_open(), fx.name);
         std::vector<uint8_t> pdf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         const auto brs = parseByteRangesFromPdfBytes(pdf);
-        REQUIRE_EQ(brs.size(), fx.sigCount);
+        REQUIRE_EQ_FX(brs.size(), fx.sigCount, fx.name);
 
         for (size_t i = 0; i < brs.size(); ++i) {
+            const std::string fxLabel = std::string(fx.name) + "#" + std::to_string(i);
             MemoryReader reader(pdf);
             const auto ext = extractContentsFromGap(reader, brs[i], pdf.size());
             if (fx.expectExtractFail) {
-                REQUIRE_EQ(ext.status, ContentsExtractStatus::MissingOpenDelimiter);
+                REQUIRE_EQ_FX(ext.status, ContentsExtractStatus::MissingOpenDelimiter, fxLabel);
                 std::cout << "  " << fx.name << "[" << i << "]: extract=MissingOpenDelimiter (caught pre-helper)\n";
                 continue;
             }
-            REQUIRE_EQ(ext.status, ContentsExtractStatus::Ok);
+            REQUIRE_EQ_FX(ext.status, ContentsExtractStatus::Ok, fxLabel);
             if (std::strcmp(fx.name, "01_valid.pdf") == 0) {
                 outValidCms = ext.derBytes;
             }
@@ -474,41 +554,33 @@ void testPromotedFixtureTable(const std::string& helperPath,
                 kFixedEvalTimeUnix, true);
 
             const auto run = runSigVerifierOnce(opts, req, caFd);
-            REQUIRE_EQ(run.status, RunnerStatus::Ok);
+            REQUIRE_EQ_FX(run.status, RunnerStatus::Ok, fxLabel);
             outMaxElapsedMs = std::max(outMaxElapsedMs, run.elapsedMs);
             outMaxPeakRssKb = std::max(outMaxPeakRssKb, run.helperPeakRssKb);
 
             const auto& r = run.response;
-            REQUIRE_EQ(r.errorCode, fx.errorCode);
-            REQUIRE_EQ(r.derBoundsStatus, fx.derStatus);
-            REQUIRE_EQ(r.integrity, fx.integrity);
-            REQUIRE_EQ(r.revocation, RevocationStatus::NotCheckedOffline);
-            REQUIRE_EQ(r.evalTimeBasis, fx.timeBasis);
-            REQUIRE_EQ(r.timestampStatus, fx.tsStatus);
-            REQUIRE((r.warningFlags & fx.requiredWarnings) == fx.requiredWarnings);
-
-            // For RSA-1024 (fixture 11), OpenSSL 3.0 SECLEVEL=2 may return ChainError (EE key too small)
-            // while custom lower SECLEVEL might return Trusted; integrity MUST always be UnsupportedAlgorithm.
-            if (std::strcmp(fx.name, "11_unsupported_rsa1024.pdf") == 0) {
-                REQUIRE_EQ(r.signerKeyBits, 1024U);
-                REQUIRE_EQ(r.signerKeyAlgorithm, std::string("RSA-1024"));
-            } else {
-                REQUIRE_EQ(r.trust, fx.trust);
-                REQUIRE_EQ(r.trustReason, fx.trustReason);
-            }
+            REQUIRE_EQ_FX(r.errorCode, fx.errorCode, fxLabel);
+            REQUIRE_EQ_FX(r.derBoundsStatus, fx.derStatus, fxLabel);
+            REQUIRE_EQ_FX(r.integrity, fx.integrity, fxLabel);
+            REQUIRE_EQ_FX(r.trust, fx.trust, fxLabel);
+            REQUIRE_EQ_FX(r.trustReason, fx.trustReason, fxLabel);
+            REQUIRE_EQ_FX(r.revocation, RevocationStatus::NotCheckedOffline, fxLabel);
+            REQUIRE_EQ_FX(r.evalTimeBasis, fx.timeBasis, fxLabel);
+            REQUIRE_EQ_FX(r.timestampStatus, fx.tsStatus, fxLabel);
+            REQUIRE_FX((r.warningFlags & fx.requiredWarnings) == fx.requiredWarnings, fxLabel);
 
             if (fx.errorCode == VerifierErrorCode::Ok) {
-                REQUIRE(!r.signerSubject.empty());
-                REQUIRE(!r.signerIssuer.empty());
-                REQUIRE(!r.signerSerialHex.empty());
-                REQUIRE(!r.signerNotBeforeIso.empty());
-                REQUIRE(!r.signerNotAfterIso.empty());
-                REQUIRE_EQ(r.signerFingerprintSha256Hex.size(), 64ULL);
+                REQUIRE_FX(!r.signerSubject.empty(), fxLabel);
+                REQUIRE_FX(!r.signerIssuer.empty(), fxLabel);
+                REQUIRE_FX(!r.signerSerialHex.empty(), fxLabel);
+                REQUIRE_FX(!r.signerNotBeforeIso.empty(), fxLabel);
+                REQUIRE_FX(!r.signerNotAfterIso.empty(), fxLabel);
+                REQUIRE_EQ_FX(r.signerFingerprintSha256Hex.size(), 64ULL, fxLabel);
                 if (std::strcmp(fx.name, "13_two_sequential_sigs.pdf") == 0 && i == 1) {
-                    REQUIRE_EQ(r.signerKeyAlgorithm, std::string("ECDSA-P256"));
-                    REQUIRE_EQ(r.signerKeyBits, 256U);
+                    REQUIRE_EQ_FX(r.signerKeyAlgorithm, std::string("ECDSA-P256"), fxLabel);
+                    REQUIRE_EQ_FX(r.signerKeyBits, 256U, fxLabel);
                 } else if (fx.expectedKeyAlgoPrefix[0] != '\0') {
-                    REQUIRE_EQ(r.signerKeyAlgorithm, std::string(fx.expectedKeyAlgoPrefix));
+                    REQUIRE_EQ_FX(r.signerKeyAlgorithm, std::string(fx.expectedKeyAlgoPrefix), fxLabel);
                 }
             }
 
@@ -516,30 +588,30 @@ void testPromotedFixtureTable(const std::string& helperPath,
             // Evaluate at kPostExpiryEvalTimeUnix (2058, AFTER leaf expires in 2056!).
             // Verifier MUST evaluate signer cert at the trusted timestamp time (2026), NOT 2058!
             if (std::strcmp(fx.name, "12_rfc3161_timestamped.pdf") == 0) {
-                REQUIRE(r.timestampUnix > 0);
-                REQUIRE(!r.timestampTimeIso.empty());
-                REQUIRE_EQ(r.evaluatedAtUnix, r.timestampUnix);
-                REQUIRE_EQ(r.signingTimeKind, SigningTimeKind::VerifiedTimestamp);
+                REQUIRE_FX(r.timestampUnix > 0, fxLabel);
+                REQUIRE_FX(!r.timestampTimeIso.empty(), fxLabel);
+                REQUIRE_EQ_FX(r.evaluatedAtUnix, r.timestampUnix, fxLabel);
+                REQUIRE_EQ_FX(r.signingTimeKind, SigningTimeKind::VerifiedTimestamp, fxLabel);
 
                 auto postExpReq = req;
                 postExpReq.evalTimeUnix = kPostExpiryEvalTimeUnix;
                 const auto postExpRun = runSigVerifierOnce(opts, postExpReq, caFd);
-                REQUIRE_EQ(postExpRun.status, RunnerStatus::Ok);
-                REQUIRE_EQ(postExpRun.response.timestampStatus, TimestampStatus::VerifiedTrusted);
-                REQUIRE_EQ(postExpRun.response.evalTimeBasis, EvalTimeBasis::VerifiedTimestamp);
-                REQUIRE_EQ(postExpRun.response.evaluatedAtUnix, r.timestampUnix);
-                REQUIRE_EQ(postExpRun.response.trust, SignerTrustStatus::TrustedSystemRoot);
-                REQUIRE_EQ(postExpRun.response.trustReason, TrustFailureReason::Trusted);
+                REQUIRE_EQ_FX(postExpRun.status, RunnerStatus::Ok, fxLabel + "@2058");
+                REQUIRE_EQ_FX(postExpRun.response.timestampStatus, TimestampStatus::VerifiedTrusted, fxLabel + "@2058");
+                REQUIRE_EQ_FX(postExpRun.response.evalTimeBasis, EvalTimeBasis::VerifiedTimestamp, fxLabel + "@2058");
+                REQUIRE_EQ_FX(postExpRun.response.evaluatedAtUnix, r.timestampUnix, fxLabel + "@2058");
+                REQUIRE_EQ_FX(postExpRun.response.trust, SignerTrustStatus::TrustedSystemRoot, fxLabel + "@2058");
+                REQUIRE_EQ_FX(postExpRun.response.trustReason, TrustFailureReason::Trusted, fxLabel + "@2058");
 
                 // Without CA store, TSA is untrusted -> falls back to supplied eval time (2058 -> Expired!).
                 auto noCaReq = postExpReq;
                 noCaReq.expectCaFd = false;
                 const auto noCaRun = runSigVerifierOnce(opts, noCaReq, -1);
-                REQUIRE_EQ(noCaRun.status, RunnerStatus::Ok);
-                REQUIRE_EQ(noCaRun.response.timestampStatus, TimestampStatus::VerifiedUntrusted);
-                REQUIRE_EQ(noCaRun.response.evalTimeBasis, EvalTimeBasis::CurrentSystemTime);
-                REQUIRE_EQ(noCaRun.response.evaluatedAtUnix, kPostExpiryEvalTimeUnix);
-                REQUIRE((noCaRun.response.warningFlags & kVerifierWarnTimestampUntrusted) != 0U);
+                REQUIRE_EQ_FX(noCaRun.status, RunnerStatus::Ok, fxLabel + "@noCA");
+                REQUIRE_EQ_FX(noCaRun.response.timestampStatus, TimestampStatus::VerifiedUntrusted, fxLabel + "@noCA");
+                REQUIRE_EQ_FX(noCaRun.response.evalTimeBasis, EvalTimeBasis::CurrentSystemTime, fxLabel + "@noCA");
+                REQUIRE_EQ_FX(noCaRun.response.evaluatedAtUnix, kPostExpiryEvalTimeUnix, fxLabel + "@noCA");
+                REQUIRE_FX((noCaRun.response.warningFlags & kVerifierWarnTimestampUntrusted) != 0U, fxLabel + "@noCA");
             }
 
             std::cout << "  " << fx.name << "[" << i << "]:"
@@ -551,6 +623,58 @@ void testPromotedFixtureTable(const std::string& helperPath,
                       << " warn=0x" << std::hex << r.warningFlags << std::dec
                       << " time=" << std::fixed << std::setprecision(1) << run.elapsedMs << "ms"
                       << " rss=" << run.helperPeakRssKb << "KiB\n";
+        }
+    }
+
+    // 1b. Also run the 8 real-world producer corpus PDFs through the sandboxed helper so both
+    //     Ubuntu OpenSSL 3.0 and Flatpak OpenSSL 3.5 verify identical results on real producers.
+    const auto rwDir = fixtureDir / "real_world";
+    if (std::filesystem::exists(rwDir)) {
+        std::cout << "[1b] Testing 8 real-world producer corpus PDFs through sandboxed pdf_sig_verifier...\n";
+        struct RealWorldExpectation {
+            const char* name;
+            ContentsExtractStatus expectedExtract;
+            IntegrityStatus expectedIntegrity;
+            TrustFailureReason expectedTrust;
+            const char* expectedKeyAlgo;
+        };
+        const std::array<RealWorldExpectation, 8> rwTable = {{
+            {"rw_01_pyhanko_pkcs7_rsa2048.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
+            {"rw_02_pyhanko_cades_ecdsa_p256.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "ECDSA-P256"},
+            {"rw_03_pyhanko_sha384_lf_tail.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
+            {"rw_04_endesive_pkcs7_rsa2048.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
+            {"rw_05_endesive_pkcs7_sha512.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
+            {"rw_06_pdfbox_bc_der_rsa2048.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
+            {"rw_07_pdfbox_bc_der_ecdsa_p256.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "ECDSA-P256"},
+            {"rw_08_pdfbox_bc_default_ber.pdf", ContentsExtractStatus::IndefiniteLengthUnsupported, IntegrityStatus::MalformedCms, TrustFailureReason::NotEvaluated, ""},
+        }};
+        for (const auto& rw : rwTable) {
+            std::ifstream f(rwDir / rw.name, std::ios::binary);
+            REQUIRE_FX(f.is_open(), rw.name);
+            std::vector<uint8_t> pdf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const auto brs = parseByteRangesFromPdfBytes(pdf);
+            REQUIRE_EQ_FX(brs.size(), 1ULL, rw.name);
+            MemoryReader reader(pdf);
+            const auto ext = extractContentsFromGap(reader, brs[0], pdf.size());
+            REQUIRE_EQ_FX(ext.status, rw.expectedExtract, rw.name);
+            if (!ext.ok()) {
+                std::cout << "  " << rw.name << ": extract=IndefiniteLengthUnsupported (BER fail-closed)\n";
+                continue;
+            }
+            const auto req = buildRequestForSignedBytes(
+                ext.derBytes,
+                pdf.data() + brs[0].off0, static_cast<size_t>(brs[0].len0),
+                pdf.data() + brs[0].off1, static_cast<size_t>(brs[0].len1),
+                kFixedEvalTimeUnix, true);
+            const auto run = runSigVerifierOnce(opts, req, caFd);
+            REQUIRE_EQ_FX(run.status, RunnerStatus::Ok, rw.name);
+            REQUIRE_EQ_FX(run.response.errorCode, VerifierErrorCode::Ok, rw.name);
+            REQUIRE_EQ_FX(run.response.integrity, rw.expectedIntegrity, rw.name);
+            REQUIRE_EQ_FX(run.response.trustReason, rw.expectedTrust, rw.name);
+            REQUIRE_EQ_FX(run.response.signerKeyAlgorithm, std::string(rw.expectedKeyAlgo), rw.name);
+            std::cout << "  " << rw.name << ": integrity=" << integrityName(run.response.integrity)
+                      << " trust=" << trustReasonName(run.response.trustReason)
+                      << " algo=" << run.response.signerKeyAlgorithm << "/" << run.response.digestAlgorithm << " OK\n";
         }
     }
 
@@ -700,6 +824,24 @@ void testSyntheticPolicyAndChainDepth(const std::string& helperPath) {
         }
 
         close(caFd);
+    }
+
+    // 2e. Zero-SignerInfo CMS SignedData (certs-only) -> InvalidSignerInfoCount.
+    {
+        CMS_ContentInfo* certsOnly = CMS_sign(nullptr, nullptr, nullptr, nullptr, CMS_DETACHED | CMS_BINARY | CMS_PARTIAL);
+        REQUIRE(certsOnly != nullptr);
+        unsigned char* der = nullptr;
+        const int derLen = i2d_CMS_ContentInfo(certsOnly, &der);
+        CMS_ContentInfo_free(certsOnly);
+        REQUIRE(derLen > 0 && der != nullptr);
+        std::vector<uint8_t> cms(der, der + derLen);
+        OPENSSL_free(der);
+
+        const auto req = buildRequestForSignedBytes(cms, doc.data(), doc.size(), nullptr, 0, kFixedEvalTimeUnix, false);
+        const auto run = runSigVerifierOnce(opts, req, -1);
+        REQUIRE_EQ(run.status, RunnerStatus::Ok);
+        REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::InvalidSignerInfoCount);
+        REQUIRE_EQ(run.response.integrity, IntegrityStatus::MalformedCms);
     }
 }
 
@@ -1064,6 +1206,7 @@ int main(int argc, char* argv[]) {
     long maxPeakRssKb = 0;
     std::vector<uint8_t> validCms;
 
+    printHelperOpenSslVersion(helperPath);
     testPromotedFixtureTable(helperPath, fixtureDir, maxElapsedMs, maxPeakRssKb, validCms);
     testSyntheticPolicyAndChainDepth(helperPath);
     testFrameHardening(helperPath, fixtureDir, validCms);

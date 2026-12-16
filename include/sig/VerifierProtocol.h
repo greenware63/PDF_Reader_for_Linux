@@ -18,6 +18,9 @@ inline constexpr size_t kVerifierFrameHeaderBytes = 12;
 inline constexpr size_t kMaxCaBundleBytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB
 inline constexpr size_t kMaxVerifierStringBytes = 1024;                // 1 KiB per string field
 inline constexpr size_t kMaxCertChainDepth = 10;
+// OpenSSL X.509 authentication level 2 (112-bit security): lowest level that uniformly rejects
+// RSA/DSA/DH < 2048 bits, EC < 224 bits, and MD5/SHA-1 certificate signatures on OpenSSL 3.0 & 3.5.
+inline constexpr int kVerifierCertAuthLevel = 2;
 inline constexpr size_t kMaxVerifierRequestPayloadBytes = 264ULL * 1024ULL;  // 256 KiB CMS + header/digests
 inline constexpr size_t kMaxVerifierResponsePayloadBytes = 32ULL * 1024ULL;  // 12 * 1 KiB strings + fixed fields
 
@@ -45,6 +48,7 @@ enum class VerifierErrorCode : uint16_t {
     DerBoundsRejected = 10,
     UnsupportedLegacyCms = 11,
     InternalError = 12,
+    InvalidSignerInfoCount = 13,
 };
 
 enum class TrustFailureReason : uint16_t {
@@ -60,6 +64,7 @@ enum class TrustFailureReason : uint16_t {
     ChainError = 9,
     NoCaStore = 10,
     NotEvaluated = 11,
+    WeakChain = 12,
 };
 
 enum class TimestampStatus : uint16_t {
