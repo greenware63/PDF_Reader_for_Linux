@@ -33,6 +33,7 @@ jobs:
             cmake \
             ninja-build \
             qt6-base-dev \
+            libssl-dev \
             libgl1-mesa-dev \
             libxkbcommon-dev \
             qpdf \
@@ -89,7 +90,7 @@ jobs:
             # TSan aborts inside its fork handler when Qt launches the sandboxed pdf_worker process
             # (CHECK failed in tsan_rtl.cpp), so only suites that run in a single process go through TSan.
             # The multi-process suites are covered by the Release and ASan/UBSan jobs.
-            ctest --test-dir build --output-on-failure -R "EngineRenderTestSuite|DocumentLayoutTestSuite|TileCacheTestSuite"
+            ctest --test-dir build --output-on-failure -R "EngineRenderTestSuite|DocumentLayoutTestSuite|TileCacheTestSuite|SignatureStructureTestSuite|SigVerifierRequestFuzzTestSuite"
           else
             ctest --test-dir build --output-on-failure --verbose -R "^ExternalEngineCompatTest$"
             ctest --test-dir build --output-on-failure || {
@@ -132,6 +133,7 @@ jobs:
             cmake \
             ninja-build \
             qt6-base-dev \
+            libssl-dev \
             libgl1-mesa-dev \
             libxkbcommon-dev \
             qpdf \
@@ -159,12 +161,17 @@ jobs:
 
       - name: Assert binary hardening (PIE, full RELRO, BIND_NOW)
         run: |
-          for bin in pdf-reader pdf_worker; do
+          for bin in pdf-reader pdf_worker pdf_sig_verifier; do
             f="build-shipping/$bin"
             readelf -hW "$f" | grep -q 'Type:.*DYN' || { echo "$bin is not PIE" >&2; exit 1; }
             readelf -lW "$f" | grep -q 'GNU_RELRO' || { echo "$bin has no RELRO segment" >&2; exit 1; }
             readelf -dW "$f" | grep -q -E 'BIND_NOW|FLAGS_1.*NOW' || { echo "$bin is not linked -z now" >&2; exit 1; }
           done
+          # Verify OpenSSL isolation: only pdf_sig_verifier links libcrypto; pdf_sig_verifier links no Qt or PDFium.
+          ! readelf -dW build-shipping/pdf-reader | grep -q 'libcrypto'
+          ! readelf -dW build-shipping/pdf_worker | grep -q 'libcrypto'
+          readelf -dW build-shipping/pdf_sig_verifier | grep -q 'libcrypto'
+          ! readelf -dW build-shipping/pdf_sig_verifier | grep -qE 'libQt6|libpdfium'
 
       - name: Run CTest (hook-dependent tests skip themselves)
         env:

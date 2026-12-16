@@ -139,7 +139,7 @@ target_include_directories(pdf_cache PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# Standalone signature structure validation library (Pure C++20, 0 Qt, 0 OpenSSL, 0 PDFium dependencies; T57)
+# Standalone signature structure validation library (Pure C++20, 0 Qt, 0 OpenSSL, 0 PDFium dependencies; T57/T58)
 add_library(pdf_sig_structure STATIC
     include/sig/SignatureTypes.h
     include/sig/ByteRangeValidator.h
@@ -148,17 +148,52 @@ add_library(pdf_sig_structure STATIC
     include/sig/DigestSession.h
     include/sig/CoverageAnalyzer.h
     include/sig/BadgeDerivation.h
+    include/sig/VerifierProtocol.h
     src/sig/ByteRangeValidator.cpp
     src/sig/ContentsExtractor.cpp
     src/sig/DerBoundsScanner.cpp
     src/sig/DigestSession.cpp
     src/sig/CoverageAnalyzer.cpp
     src/sig/BadgeDerivation.cpp
+    src/sig/VerifierProtocol.cpp
 )
 
 target_include_directories(pdf_sig_structure PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+if(UNIX)
+    find_package(OpenSSL REQUIRED)
+
+    # Pure Qt-free, OpenSSL-free runner library for spawning and communicating with pdf_sig_verifier (T58)
+    add_library(pdf_sig_runner STATIC
+        include/sig/VerifierRunner.h
+        src/sig/VerifierRunner.cpp
+    )
+    target_include_directories(pdf_sig_runner PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(pdf_sig_runner PUBLIC
+        pdf_sig_structure
+    )
+
+    # Isolated Qt-free OpenSSL signature verification helper (T58; only binary linking OpenSSL::Crypto)
+    add_executable(pdf_sig_verifier
+        src/sig/CmsVerifier.h
+        src/sig/CmsVerifier.cpp
+        src/sig/VerifierSandbox.h
+        src/sig/VerifierSandbox.cpp
+        src/sig/verifier_main.cpp
+    )
+    target_include_directories(pdf_sig_verifier PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sig
+    )
+    target_link_libraries(pdf_sig_verifier PRIVATE
+        pdf_sig_structure
+        OpenSSL::Crypto
+    )
+endif()
 
 # Burn-in redaction engine (see docs/REDACTION.md). Pure C++20, PDFium only: no Qt, no UI.
 add_library(pdf_redact STATIC
@@ -838,6 +873,42 @@ target_link_libraries(fuzz_signature_structure PRIVATE
     pdf_sig_structure
 )
 
+if(UNIX)
+    # Sandboxed signature verifier integration, fixture, hardening, sandbox, and timeout suite (T58)
+    add_executable(test_sig_verifier
+        tests/sig/test_sig_verifier.cpp
+    )
+    target_link_libraries(test_sig_verifier PRIVATE
+        pdf_sig_runner
+        pdf_sig_structure
+        OpenSSL::Crypto
+    )
+    add_dependencies(test_sig_verifier pdf_sig_verifier)
+
+    # Verifier binary wire frame parser deterministic fuzz harness (Pure C++20, 0 Qt, 0 OpenSSL; T58)
+    add_executable(fuzz_sig_verifier_request
+        tests/fuzz/fuzz_sig_verifier_request.cpp
+    )
+    target_link_libraries(fuzz_sig_verifier_request PRIVATE
+        pdf_sig_structure
+    )
+
+    # Full CMS/DER OpenSSL verification path deterministic fuzz harness (0 Qt; T58)
+    add_executable(fuzz_cms_verify
+        tests/fuzz/fuzz_cms_verify.cpp
+        src/sig/CmsVerifier.h
+        src/sig/CmsVerifier.cpp
+    )
+    target_include_directories(fuzz_cms_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sig
+    )
+    target_link_libraries(fuzz_cms_verify PRIVATE
+        pdf_sig_structure
+        OpenSSL::Crypto
+    )
+endif()
+
 # CTest registration
 enable_testing()
 add_test(
@@ -949,6 +1020,21 @@ add_test(
     NAME SignatureStructureFuzzTestSuite
     COMMAND fuzz_signature_structure "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
 )
+
+if(UNIX)
+    add_test(
+        NAME SigVerifierTestSuite
+        COMMAND test_sig_verifier "$<TARGET_FILE:pdf_sig_verifier>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+    )
+    add_test(
+        NAME SigVerifierRequestFuzzTestSuite
+        COMMAND fuzz_sig_verifier_request
+    )
+    add_test(
+        NAME CmsVerifyFuzzTestSuite
+        COMMAND fuzz_cms_verify "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+    )
+endif()
 
 if(WIN32)
     get_filename_component(COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -1172,6 +1258,11 @@ add_dependencies(capture_screenshots pdf_worker)
 install(TARGETS pdf-reader pdf_worker
     RUNTIME DESTINATION bin
 )
+if(UNIX)
+    install(TARGETS pdf_sig_verifier
+        RUNTIME DESTINATION bin
+    )
+endif()
 install(FILES LICENSE THIRD_PARTY_NOTICES.md
     DESTINATION share/licenses/org.greenware.PDFReader
 )
