@@ -907,6 +907,17 @@ if(UNIX)
         pdf_sig_structure
         OpenSSL::Crypto
     )
+
+    # Developer JSON CLI driving structure library + DigestSession + sandboxed helper (not installed; T59)
+    add_executable(sig_verify_tool
+        tools/sig_verify_tool.cpp
+    )
+    target_link_libraries(sig_verify_tool PRIVATE
+        pdf_sig_runner
+        pdf_sig_structure
+        OpenSSL::Crypto
+    )
+    add_dependencies(sig_verify_tool pdf_sig_verifier)
 endif()
 
 # CTest registration
@@ -1034,6 +1045,15 @@ if(UNIX)
         NAME CmsVerifyFuzzTestSuite
         COMMAND fuzz_cms_verify "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
     )
+    if(Python3_FOUND)
+        add_test(
+            NAME SignatureOracleTestSuite
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_signature_oracle.py"
+                    "$<TARGET_FILE:sig_verify_tool>"
+                    "$<TARGET_FILE:pdf_sig_verifier>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+        )
+    endif()
 endif()
 
 if(WIN32)

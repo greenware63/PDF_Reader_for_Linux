@@ -29,7 +29,6 @@ namespace pdf::sig {
 namespace {
 
 constexpr int kMaxEmbeddedCerts = 32;
-constexpr int kMaxSignerInfos = 4;
 constexpr int kMinRsaKeyBits = 2048;
 
 std::string capString(std::string s) {
@@ -375,6 +374,12 @@ void mapCertVerifyError(int err, SignerTrustStatus& outTrust, TrustFailureReason
             outTrust = SignerTrustStatus::ChainError;
             outReason = TrustFailureReason::CertSignatureInvalid;
             break;
+        case X509_V_ERR_CA_KEY_TOO_SMALL:
+        case X509_V_ERR_EE_KEY_TOO_SMALL:
+        case X509_V_ERR_CA_MD_TOO_WEAK:
+            outTrust = SignerTrustStatus::WeakChain;
+            outReason = TrustFailureReason::WeakChain;
+            break;
         default:
             outTrust = SignerTrustStatus::ChainError;
             outReason = TrustFailureReason::ChainError;
@@ -583,6 +588,7 @@ TimestampVerifyOutcome verifyRfc3161Timestamp(CMS_SignerInfo* si, X509_STORE* st
             X509_VERIFY_PARAM* param = X509_STORE_CTX_get0_param(ctx);
             X509_VERIFY_PARAM_set_purpose(param, X509_PURPOSE_TIMESTAMP_SIGN);
             X509_VERIFY_PARAM_set_depth(param, static_cast<int>(kMaxCertChainDepth));
+            X509_VERIFY_PARAM_set_auth_level(param, kVerifierCertAuthLevel);
             X509_VERIFY_PARAM_set_time(param, static_cast<time_t>(out.tsUnix));
             if (X509_verify_cert(ctx) == 1) {
                 tsaTrusted = true;
@@ -606,6 +612,11 @@ TimestampVerifyOutcome verifyRfc3161Timestamp(CMS_SignerInfo* si, X509_STORE* st
 }
 
 }  // namespace
+
+std::string verifierOpenSslVersionString() {
+    const char* v = OpenSSL_version(OPENSSL_VERSION);
+    return (v != nullptr) ? std::string(v) : std::string("unknown");
+}
 
 bool warmupOpenSslForSandbox() {
     // Pin UTC timezone and initialize glibc timezone state BEFORE Landlock/seccomp so
@@ -740,11 +751,20 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
     STACK_OF(CMS_SignerInfo)* sis = CMS_get0_SignerInfos(cms);
     const int siCount = (sis != nullptr) ? sk_CMS_SignerInfo_num(sis) : 0;
 
-    if (certCount > kMaxEmbeddedCerts || siCount <= 0 || siCount > kMaxSignerInfos) {
+    if (certCount > kMaxEmbeddedCerts) {
         sk_X509_pop_free(certs, X509_free);
         CMS_ContentInfo_free(cms);
         resp.integrity = IntegrityStatus::MalformedCms;
-        resp.diagnosticDetail = "CMS certificate or SignerInfo count out of bounds";
+        resp.diagnosticDetail = "CMS certificate count exceeds cap";
+        return resp;
+    }
+    if (siCount != 1) {
+        sk_X509_pop_free(certs, X509_free);
+        CMS_ContentInfo_free(cms);
+        resp.errorCode = VerifierErrorCode::InvalidSignerInfoCount;
+        resp.integrity = IntegrityStatus::MalformedCms;
+        resp.diagnosticDetail = "CMS SignedData must contain exactly 1 SignerInfo (found " +
+                                std::to_string(siCount) + ")";
         return resp;
     }
 
@@ -829,43 +849,61 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
         resp.warningFlags |= kVerifierWarnWeakSha1;
     }
 
-    // 6. Verify messageDigest signed attribute against caller-computed digest + verify signature over signedAttrs.
+    // 6. Verify signed content-type attribute (must equal id-data), messageDigest against
+    //    caller-computed digest, and cryptographic signature over signedAttrs.
     if (!algAllowed) {
         resp.integrity = IntegrityStatus::UnsupportedAlgorithm;
         resp.diagnosticDetail = capString(algRejectReason);
     } else {
-        const auto* mdAttr = static_cast<const ASN1_OCTET_STRING*>(
-            CMS_signed_get0_data_by_OBJ(si, OBJ_nid2obj(NID_pkcs9_messageDigest), -3, V_ASN1_OCTET_STRING));
-        if (mdAttr == nullptr || mdAttr->data == nullptr || mdAttr->length <= 0) {
-            resp.integrity = IntegrityStatus::MalformedCms;
-            resp.diagnosticDetail = "Missing or malformed messageDigest signed attribute";
+        const auto* ctAttr = static_cast<const ASN1_OBJECT*>(
+            CMS_signed_get0_data_by_OBJ(si, OBJ_nid2obj(NID_pkcs9_contentType), -3, V_ASN1_OBJECT));
+        const ASN1_OBJECT* eContentType = CMS_get0_eContentType(cms);
+        const bool contentTypePresent = (ctAttr != nullptr);
+        const bool contentTypeIsIdData =
+            contentTypePresent &&
+            (OBJ_obj2nid(ctAttr) == NID_pkcs7_data) &&
+            (eContentType == nullptr || OBJ_cmp(ctAttr, eContentType) == 0);
+
+        if (!contentTypePresent) {
+            resp.integrity = IntegrityStatus::InvalidContentType;
+            resp.diagnosticDetail = "Missing signed content-type attribute";
+        } else if (!contentTypeIsIdData) {
+            resp.integrity = IntegrityStatus::InvalidContentType;
+            resp.diagnosticDetail = "Signed content-type attribute is not id-data";
         } else {
-            const std::vector<uint8_t>* expectedDigest = nullptr;
-            switch (digNid) {
-                case NID_sha1: expectedDigest = &request.sha1; break;
-                case NID_sha256: expectedDigest = &request.sha256; break;
-                case NID_sha384: expectedDigest = &request.sha384; break;
-                case NID_sha512: expectedDigest = &request.sha512; break;
-                default: break;
-            }
-
-            const bool digestMatches =
-                (expectedDigest != nullptr &&
-                 !expectedDigest->empty() &&
-                 static_cast<size_t>(mdAttr->length) == expectedDigest->size() &&
-                 CRYPTO_memcmp(mdAttr->data, expectedDigest->data(), expectedDigest->size()) == 0);
-
-            const int sigVerifyOk = CMS_SignerInfo_verify(si);
-            ERR_clear_error();
-
-            if (!digestMatches) {
-                resp.integrity = IntegrityStatus::InvalidDigest;
-                resp.diagnosticDetail = "messageDigest signed attribute does not match document digest";
-            } else if (sigVerifyOk != 1) {
-                resp.integrity = IntegrityStatus::InvalidDigest;
-                resp.diagnosticDetail = "CMS SignerInfo cryptographic signature verification failed";
+            const auto* mdAttr = static_cast<const ASN1_OCTET_STRING*>(
+                CMS_signed_get0_data_by_OBJ(si, OBJ_nid2obj(NID_pkcs9_messageDigest), -3, V_ASN1_OCTET_STRING));
+            if (mdAttr == nullptr || mdAttr->data == nullptr || mdAttr->length <= 0) {
+                resp.integrity = IntegrityStatus::MalformedCms;
+                resp.diagnosticDetail = "Missing or malformed messageDigest signed attribute";
             } else {
-                resp.integrity = weakSha1 ? IntegrityStatus::WeakSha1 : IntegrityStatus::Intact;
+                const std::vector<uint8_t>* expectedDigest = nullptr;
+                switch (digNid) {
+                    case NID_sha1: expectedDigest = &request.sha1; break;
+                    case NID_sha256: expectedDigest = &request.sha256; break;
+                    case NID_sha384: expectedDigest = &request.sha384; break;
+                    case NID_sha512: expectedDigest = &request.sha512; break;
+                    default: break;
+                }
+
+                const bool digestMatches =
+                    (expectedDigest != nullptr &&
+                     !expectedDigest->empty() &&
+                     static_cast<size_t>(mdAttr->length) == expectedDigest->size() &&
+                     CRYPTO_memcmp(mdAttr->data, expectedDigest->data(), expectedDigest->size()) == 0);
+
+                const int sigVerifyOk = CMS_SignerInfo_verify(si);
+                ERR_clear_error();
+
+                if (!digestMatches) {
+                    resp.integrity = IntegrityStatus::InvalidDigest;
+                    resp.diagnosticDetail = "messageDigest signed attribute does not match document digest";
+                } else if (sigVerifyOk != 1) {
+                    resp.integrity = IntegrityStatus::InvalidDigest;
+                    resp.diagnosticDetail = "CMS SignerInfo cryptographic signature verification failed";
+                } else {
+                    resp.integrity = weakSha1 ? IntegrityStatus::WeakSha1 : IntegrityStatus::Intact;
+                }
             }
         }
     }
@@ -919,6 +957,7 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
         if (ctx != nullptr && X509_STORE_CTX_init(ctx, store, signerCert, certs) == 1) {
             X509_VERIFY_PARAM* param = X509_STORE_CTX_get0_param(ctx);
             X509_VERIFY_PARAM_set_depth(param, static_cast<int>(kMaxCertChainDepth));
+            X509_VERIFY_PARAM_set_auth_level(param, kVerifierCertAuthLevel);
             X509_VERIFY_PARAM_set_time(param, static_cast<time_t>(evalTimeToUse));
 
             const int verifyRc = X509_verify_cert(ctx);

@@ -142,6 +142,7 @@ enum class IntegrityStatus {
     UnsupportedAlgorithm,
     WeakSha1,
     DocumentChangedOnDisk,
+    InvalidContentType,
 };
 
 enum class SignerTrustStatus {
@@ -152,6 +153,7 @@ enum class SignerTrustStatus {
     NotYetValidAtEvalTime,
     InvalidKeyUsage,
     ChainError,
+    WeakChain,
 };
 
 enum class RevocationStatus {

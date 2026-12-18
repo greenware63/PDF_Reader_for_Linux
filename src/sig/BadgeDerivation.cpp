@@ -30,7 +30,7 @@ struct CoverageRow {
 
 // Table-driven mappings from docs/SIGNATURE_VERIFICATION_RFC.md
 // (Decision 1: Status Vocabulary & Exact User-Facing Wording).
-constexpr std::array<IntegrityRow, 7> kIntegrityTable = {{
+constexpr std::array<IntegrityRow, 8> kIntegrityTable = {{
     {IntegrityStatus::Intact, TopLevelBadge::VerifiedOffline, "Signed bytes intact"},
     {IntegrityStatus::InvalidDigest, TopLevelBadge::Invalid, "Document was altered or signature is corrupt"},
     {IntegrityStatus::WrappingMismatch, TopLevelBadge::Invalid, "Invalid signature structure (ByteRange mismatch)"},
@@ -39,9 +39,11 @@ constexpr std::array<IntegrityRow, 7> kIntegrityTable = {{
     {IntegrityStatus::WeakSha1, TopLevelBadge::ValidWithWarnings, "Signature uses deprecated SHA-1 digest"},
     {IntegrityStatus::DocumentChangedOnDisk, TopLevelBadge::ValidWithWarnings,
      "Document changed on disk — signatures not verified"},
+    {IntegrityStatus::InvalidContentType, TopLevelBadge::Invalid,
+     "Signature signed content-type attribute is missing or invalid"},
 }};
 
-constexpr std::array<TrustRow, 7> kTrustTable = {{
+constexpr std::array<TrustRow, 8> kTrustTable = {{
     {SignerTrustStatus::TrustedSystemRoot, TopLevelBadge::VerifiedOffline, "Signer certificate chains to system roots"},
     {SignerTrustStatus::UnknownIssuer, TopLevelBadge::ValidWithWarnings,
      "Signer identity could not be verified (issuer not in system trust store)"},
@@ -52,6 +54,8 @@ constexpr std::array<TrustRow, 7> kTrustTable = {{
      "Signer certificate not yet valid at evaluation time — check your system clock"},
     {SignerTrustStatus::InvalidKeyUsage, TopLevelBadge::Invalid, "Certificate is not authorized for signing"},
     {SignerTrustStatus::ChainError, TopLevelBadge::Invalid, "Certificate chain validation failed"},
+    {SignerTrustStatus::WeakChain, TopLevelBadge::ValidWithWarnings,
+     "Certificate chain uses a weak key or digest algorithm"},
 }};
 
 constexpr std::array<RevocationRow, 3> kRevocationTable = {{

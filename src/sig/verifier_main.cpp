@@ -273,6 +273,11 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+    if (argc >= 2 && std::strcmp(argv[1], "--version") == 0) {
+        std::cout << "pdf_sig_verifier (" << verifierOpenSslVersionString() << ")\n";
+        return 0;
+    }
+
     if (argc >= 2 && std::strcmp(argv[1], "--isolation-selftest") == 0) {
         return runVerifierIsolationSelftest();
     }

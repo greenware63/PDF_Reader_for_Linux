@@ -18,18 +18,45 @@ bool isTrustedForExtension(const SignatureCoverageInput& s) {
 
 }  // namespace
 
+bool isPdfWhitespaceTail(const uint8_t* data, size_t len) {
+    if (len == 0) return true;
+    if (data == nullptr) return false;
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t c = data[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Implements docs/SIGNATURE_VERIFICATION_RFC.md
 // (Decision 5: Modification Detection, Multi-Signature Coverage & DocMDP Scope;
 // Decision 1: Hidden-signature cap rule).
 DocumentCoverageSummary analyzeDocumentCoverage(const std::vector<SignatureCoverageInput>& signatures,
                                                 uint64_t fileSize,
-                                                size_t totalSignatureCount) {
+                                                size_t totalSignatureCount,
+                                                const TrailingTailInfo& trailingTail) {
     DocumentCoverageSummary summary{};
     summary.signatureCountExceedsCap = (totalSignatureCount > kMaxSignaturesPerDocument);
     summary.perSignature.resize(signatures.size());
 
+    auto reachesEffectiveEof = [&](uint64_t signedEnd) -> bool {
+        if (fileSize == 0 || signedEnd > fileSize) {
+            return false;
+        }
+        if (signedEnd == fileSize) {
+            return true;
+        }
+        const uint64_t gap = fileSize - signedEnd;
+        return trailingTail.whitespaceOnly &&
+               trailingTail.length > 0 &&
+               trailingTail.length <= kMaxBenignWhitespaceTailBytes &&
+               gap == trailingTail.length;
+    };
+
     // Find the largest signedEnd covered by any intact signature, and inspect all intact
-    // signatures whose ByteRange reaches EOF (`signedEnd == fileSize`).
+    // signatures whose ByteRange reaches effective EOF (exact EOF or <=4 B PDF whitespace tail).
     uint64_t maxIntactEnd = 0;
     bool hasIntactEofCover = false;
     bool allIntactEofCoversTrusted = true;
@@ -41,7 +68,7 @@ DocumentCoverageSummary analyzeDocumentCoverage(const std::vector<SignatureCover
             continue;
         }
         maxIntactEnd = std::max(maxIntactEnd, sig.signedEnd);
-        if (sig.signedEnd == fileSize && fileSize > 0) {
+        if (reachesEffectiveEof(sig.signedEnd)) {
             hasIntactEofCover = true;
             if (isTrustedForExtension(sig)) {
                 lastTrustedEofSigner = sig.signerDisplayName;
@@ -62,13 +89,13 @@ DocumentCoverageSummary analyzeDocumentCoverage(const std::vector<SignatureCover
             continue;
         }
 
-        if (sig.signedEnd == fileSize) {
+        if (reachesEffectiveEof(sig.signedEnd)) {
             out.status = CoverageStatus::WholeDocument;
             out.uncoveredTrailingBytes = 0;
             continue;
         }
 
-        if (hasIntactEofCover && maxIntactEnd == fileSize && maxIntactEnd > sig.signedEnd) {
+        if (hasIntactEofCover && maxIntactEnd > sig.signedEnd) {
             if (allIntactEofCoversTrusted) {
                 out.status = CoverageStatus::ExtendedByLaterTrustedSignature;
                 out.laterSignerName = lastTrustedEofSigner;
