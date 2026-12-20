@@ -422,6 +422,92 @@ VerifierRunResult runSigVerifierOnce(const VerifierRunOptions& options,
     return runSigVerifierRawFrame(options, frame, fds);
 }
 
+std::string queryVerifierDefaultCaPath(const std::string& helperPath, int timeoutMs) {
+    if (helperPath.empty()) {
+        return {};
+    }
+    const int effTimeoutMs = (timeoutMs > 0) ? timeoutMs : 2000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
+
+    int pipeFds[2] = {-1, -1};
+#ifdef __linux__
+    if (pipe2(pipeFds, O_CLOEXEC) != 0) {
+        return {};
+    }
+#else
+    if (pipe(pipeFds) != 0) {
+        return {};
+    }
+    fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pipeFds[1], F_SETFD, FD_CLOEXEC);
+#endif
+    UniqueFd readEnd(pipeFds[0]);
+    UniqueFd writeEnd(pipeFds[1]);
+
+    const int rFlags = fcntl(readEnd.get(), F_GETFL, 0);
+    if (rFlags < 0 || fcntl(readEnd.get(), F_SETFL, rFlags | O_NONBLOCK) != 0) {
+        return {};
+    }
+
+    posix_spawn_file_actions_t actions{};
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return {};
+    }
+    struct ActionsGuard {
+        posix_spawn_file_actions_t* a;
+        ~ActionsGuard() { posix_spawn_file_actions_destroy(a); }
+    } actionsGuard{&actions};
+
+    if (posix_spawn_file_actions_adddup2(&actions, writeEnd.get(), STDOUT_FILENO) != 0) {
+        return {};
+    }
+
+    std::string arg0 = helperPath;
+    std::string arg1 = "--default-ca-path";
+    char* argv[] = {arg0.data(), arg1.data(), nullptr};
+
+    pid_t childPid = -1;
+    const int spawnErr = posix_spawn(&childPid, helperPath.c_str(), &actions, nullptr, argv, environ);
+    writeEnd.reset();
+    if (spawnErr != 0) {
+        return {};
+    }
+
+    constexpr size_t kMaxPathOutputBytes = 4096;
+    std::string out;
+    char buf[512]{};
+    bool timedOut = false;
+    std::string ioErr;
+
+    while (out.size() < kMaxPathOutputBytes) {
+        if (!waitForEvent(readEnd.get(), POLLIN, deadline, timedOut, ioErr)) {
+            break;
+        }
+        const ssize_t n = read(readEnd.get(), buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        const size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxPathOutputBytes - out.size());
+        out.append(buf, take);
+    }
+
+    readEnd.reset();
+    long dummyRss = 0;
+    if (timedOut || !waitReapWithDeadline(childPid, deadline, dummyRss)) {
+        killAndReap(childPid, true, dummyRss);
+        return {};
+    }
+
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
 }  // namespace pdf::sig
 
 #endif  // __unix__

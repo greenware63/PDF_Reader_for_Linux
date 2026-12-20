@@ -147,4 +147,23 @@ DerBoundsResult scanDerBounds(const uint8_t* data, size_t size) {
     return result;
 }
 
+bool isUnsupportedDerEncoding(DerBoundsStatus status) noexcept {
+    switch (status) {
+        case DerBoundsStatus::IndefiniteLengthUnsupported:
+        case DerBoundsStatus::NonMinimalLength:
+        case DerBoundsStatus::NonMinimalTagEncoding:
+            return true;
+        default:
+            return false;
+    }
+}
+
+IntegrityStatus mapDerBoundsToIntegrity(DerBoundsStatus status) noexcept {
+    if (status == DerBoundsStatus::Valid) {
+        return IntegrityStatus::Intact;
+    }
+    return isUnsupportedDerEncoding(status) ? IntegrityStatus::UnsupportedEncoding
+                                            : IntegrityStatus::MalformedCms;
+}
+
 }  // namespace pdf::sig

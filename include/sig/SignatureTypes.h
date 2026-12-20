@@ -143,6 +143,11 @@ enum class IntegrityStatus {
     WeakSha1,
     DocumentChangedOnDisk,
     InvalidContentType,
+    UnsupportedEncoding,
+    UnsupportedLegacyCms,
+    UnsupportedSubFilter,
+    WeakAlgorithm,
+    WeakKey,
 };
 
 enum class SignerTrustStatus {
@@ -154,6 +159,7 @@ enum class SignerTrustStatus {
     InvalidKeyUsage,
     ChainError,
     WeakChain,
+    NotEvaluated,
 };
 
 enum class RevocationStatus {
@@ -185,6 +191,7 @@ enum class CoverageStatus {
 enum class TopLevelBadge {
     VerifiedOffline,
     ValidWithWarnings,
+    CannotVerify,
     Invalid,
 };
 

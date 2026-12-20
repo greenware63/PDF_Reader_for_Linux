@@ -1,5 +1,8 @@
+#include "sig/BadgeDerivation.h"
 #include "sig/ByteRangeValidator.h"
+#include "sig/CaBundleDiscovery.h"
 #include "sig/ContentsExtractor.h"
+#include "sig/DerBoundsScanner.h"
 #include "sig/SignatureTypes.h"
 #include "sig/VerifierProtocol.h"
 #include "sig/VerifierRunner.h"
@@ -205,6 +208,11 @@ const char* integrityName(IntegrityStatus s) {
         case IntegrityStatus::WeakSha1: return "WeakSha1";
         case IntegrityStatus::DocumentChangedOnDisk: return "DocumentChangedOnDisk";
         case IntegrityStatus::InvalidContentType: return "InvalidContentType";
+        case IntegrityStatus::UnsupportedEncoding: return "UnsupportedEncoding";
+        case IntegrityStatus::UnsupportedLegacyCms: return "UnsupportedLegacyCms";
+        case IntegrityStatus::UnsupportedSubFilter: return "UnsupportedSubFilter";
+        case IntegrityStatus::WeakAlgorithm: return "WeakAlgorithm";
+        case IntegrityStatus::WeakKey: return "WeakKey";
     }
     return "?";
 }
@@ -422,108 +430,134 @@ void testPromotedFixtureTable(const std::string& helperPath,
         TimestampStatus tsStatus;
         uint32_t requiredWarnings;
         const char* expectedKeyAlgoPrefix;
+        TopLevelBadge expectedBadge;
     };
 
     const std::array<FixtureExpectation, 25> table = {{
         {"01_valid.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation | kVerifierWarnClaimedTimeIgnored, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation | kVerifierWarnClaimedTimeIgnored, "RSA-2048",
+         TopLevelBadge::VerifiedOffline},
         {"02_tampered_content.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidDigest, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"03_appended_incremental.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::VerifiedOffline},
         {"04_wrapping_mismatch.pdf", 1, true, VerifierErrorCode::Ok, DerBoundsStatus::EmptyInput,
-         IntegrityStatus::WrappingMismatch, SignerTrustStatus::ChainError, TrustFailureReason::NotEvaluated,
-         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None, 0, ""},
+         IntegrityStatus::WrappingMismatch, SignerTrustStatus::NotEvaluated, TrustFailureReason::NotEvaluated,
+         EvalTimeBasis::CurrentSystemTime, TimestampStatus::None, 0, "",
+         TopLevelBadge::Invalid},
         {"05_expired_cert.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::ExpiredAtEvalTime, TrustFailureReason::Expired,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation | kVerifierWarnClaimedTimeIgnored, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation | kVerifierWarnClaimedTimeIgnored, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"06_not_yet_valid_cert.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::NotYetValidAtEvalTime, TrustFailureReason::NotYetValid,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"07_self_signed.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::SelfSigned, TrustFailureReason::SelfSigned,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"08_wrong_key_usage.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::InvalidKeyUsage, TrustFailureReason::WrongKeyUsage,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"09_sha1_sig.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::WeakSha1, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnWeakSha1 | kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnWeakSha1 | kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"10_md5_sig.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
-         IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
+         IntegrityStatus::WeakAlgorithm, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnWeakAlgorithm | kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::CannotVerify},
         {"11_unsupported_rsa1024.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
-         IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
+         IntegrityStatus::WeakKey, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-1024"},
+         kVerifierWarnWeakKey | kVerifierWarnOfflineNoRevocation, "RSA-1024",
+         TopLevelBadge::ValidWithWarnings},
         {"12_rfc3161_timestamped.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::VerifiedTimestamp, TimestampStatus::VerifiedTrusted,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::VerifiedOffline},
         {"13_two_sequential_sigs.pdf", 2, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::VerifiedOffline},
         {"14_docmdp_cert_p1.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::VerifiedOffline},
         {"15_corrupted_cms.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::ChainError, TrustFailureReason::CertSignatureInvalid,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"16_truncated_cms.pdf", 1, false, VerifierErrorCode::DerBoundsRejected, DerBoundsStatus::InvalidZeroTag,
-         IntegrityStatus::MalformedCms, SignerTrustStatus::ChainError, TrustFailureReason::NotEvaluated,
+         IntegrityStatus::MalformedCms, SignerTrustStatus::NotEvaluated, TrustFailureReason::NotEvaluated,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, ""},
+         kVerifierWarnOfflineNoRevocation, "",
+         TopLevelBadge::Invalid},
         {"17_corrupted_signerinfo_sig.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidDigest, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"18_corrupted_signed_attrs.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidDigest, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"19_corrupted_msg_digest_attr.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidDigest, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"20_weak_chain_rsa1024_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"21_weak_chain_sha1_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"22_weak_chain_md5_ca.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::Intact, SignerTrustStatus::WeakChain, TrustFailureReason::WeakChain,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::ValidWithWarnings},
         {"23_two_signer_infos.pdf", 1, false, VerifierErrorCode::InvalidSignerInfoCount, DerBoundsStatus::Valid,
-         IntegrityStatus::MalformedCms, SignerTrustStatus::ChainError, TrustFailureReason::NotEvaluated,
+         IntegrityStatus::MalformedCms, SignerTrustStatus::NotEvaluated, TrustFailureReason::NotEvaluated,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, ""},
+         kVerifierWarnOfflineNoRevocation, "",
+         TopLevelBadge::Invalid},
         {"24_missing_content_type.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidContentType, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
         {"25_wrong_content_type.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::InvalidContentType, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
-         kVerifierWarnOfflineNoRevocation, "RSA-2048"},
+         kVerifierWarnOfflineNoRevocation, "RSA-2048",
+         TopLevelBadge::Invalid},
     }};
 
     for (const auto& fx : table) {
@@ -568,6 +602,34 @@ void testPromotedFixtureTable(const std::string& helperPath,
             REQUIRE_EQ_FX(r.evalTimeBasis, fx.timeBasis, fxLabel);
             REQUIRE_EQ_FX(r.timestampStatus, fx.tsStatus, fxLabel);
             REQUIRE_FX((r.warningFlags & fx.requiredWarnings) == fx.requiredWarnings, fxLabel);
+
+            {
+                BadgeInput bi{};
+                bi.integrity = r.integrity;
+                bi.trust = r.trust;
+                bi.revocation = r.revocation;
+                bi.signingTimeKind = r.signingTimeKind;
+                bi.evalTimeBasis = r.evalTimeBasis;
+                bi.coverage = CoverageStatus::WholeDocument;
+                bi.totalSignatureCount = fx.sigCount;
+                const auto derived = deriveSignatureBadge(bi);
+                REQUIRE_EQ_FX(derived.badge, fx.expectedBadge, fxLabel);
+            }
+
+            // Negative control on 11_unsupported_rsa1024.pdf: if the digest is tampered, RSA-1024
+            // MUST report InvalidDigest (red Invalid), NOT WeakKey (amber)!
+            if (std::strcmp(fx.name, "11_unsupported_rsa1024.pdf") == 0) {
+                auto tamperedReq = req;
+                tamperedReq.sha256[0] ^= 0xFFU;
+                const auto tamperedRun = runSigVerifierOnce(opts, tamperedReq, caFd);
+                REQUIRE_EQ_FX(tamperedRun.status, RunnerStatus::Ok, fxLabel + "@tampered");
+                REQUIRE_EQ_FX(tamperedRun.response.integrity, IntegrityStatus::InvalidDigest, fxLabel + "@tampered");
+                BadgeInput tbi{};
+                tbi.integrity = tamperedRun.response.integrity;
+                tbi.trust = tamperedRun.response.trust;
+                tbi.coverage = CoverageStatus::WholeDocument;
+                REQUIRE_EQ_FX(deriveSignatureBadge(tbi).badge, TopLevelBadge::Invalid, fxLabel + "@tampered");
+            }
 
             if (fx.errorCode == VerifierErrorCode::Ok) {
                 REQUIRE_FX(!r.signerSubject.empty(), fxLabel);
@@ -646,7 +708,7 @@ void testPromotedFixtureTable(const std::string& helperPath,
             {"rw_05_endesive_pkcs7_sha512.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
             {"rw_06_pdfbox_bc_der_rsa2048.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "RSA-2048"},
             {"rw_07_pdfbox_bc_der_ecdsa_p256.pdf", ContentsExtractStatus::Ok, IntegrityStatus::Intact, TrustFailureReason::Trusted, "ECDSA-P256"},
-            {"rw_08_pdfbox_bc_default_ber.pdf", ContentsExtractStatus::IndefiniteLengthUnsupported, IntegrityStatus::MalformedCms, TrustFailureReason::NotEvaluated, ""},
+            {"rw_08_pdfbox_bc_default_ber.pdf", ContentsExtractStatus::IndefiniteLengthUnsupported, IntegrityStatus::UnsupportedEncoding, TrustFailureReason::NotEvaluated, ""},
         }};
         for (const auto& rw : rwTable) {
             std::ifstream f(rwDir / rw.name, std::ios::binary);
@@ -658,7 +720,14 @@ void testPromotedFixtureTable(const std::string& helperPath,
             const auto ext = extractContentsFromGap(reader, brs[0], pdf.size());
             REQUIRE_EQ_FX(ext.status, rw.expectedExtract, rw.name);
             if (!ext.ok()) {
-                std::cout << "  " << rw.name << ": extract=IndefiniteLengthUnsupported (BER fail-closed)\n";
+                const IntegrityStatus mapped = mapExtractFailureToIntegrity(ext.status);
+                REQUIRE_EQ_FX(mapped, rw.expectedIntegrity, rw.name);
+                BadgeInput rwBi{};
+                rwBi.integrity = mapped;
+                rwBi.trust = SignerTrustStatus::NotEvaluated;
+                rwBi.coverage = CoverageStatus::WholeDocument;
+                REQUIRE_EQ_FX(deriveSignatureBadge(rwBi).badge, TopLevelBadge::CannotVerify, rw.name);
+                std::cout << "  " << rw.name << ": extract=IndefiniteLengthUnsupported -> UnsupportedEncoding/CannotVerify\n";
                 continue;
             }
             const auto req = buildRequestForSignedBytes(
@@ -762,7 +831,14 @@ void testSyntheticPolicyAndChainDepth(const std::string& helperPath) {
 
         REQUIRE_EQ(run.status, RunnerStatus::Ok);
         REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::UnsupportedLegacyCms);
+        REQUIRE_EQ(run.response.integrity, IntegrityStatus::UnsupportedLegacyCms);
+        REQUIRE_EQ(run.response.trust, SignerTrustStatus::NotEvaluated);
         REQUIRE((run.response.warningFlags & kVerifierWarnUnsupportedLegacyNoSignedAttrs) != 0U);
+        BadgeInput bi{};
+        bi.integrity = run.response.integrity;
+        bi.trust = run.response.trust;
+        bi.coverage = CoverageStatus::WholeDocument;
+        REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::CannotVerify);
     }
 
     // 2c. Unknown issuer (signed by leaf whose CA is NOT in the passed CA store).
@@ -821,12 +897,17 @@ void testSyntheticPolicyAndChainDepth(const std::string& helperPath) {
             const auto run = runSigVerifierOnce(opts, req, caFd);
             REQUIRE_EQ(run.status, RunnerStatus::Ok);
             REQUIRE_EQ(run.response.integrity, IntegrityStatus::UnsupportedAlgorithm);
+            BadgeInput bi{};
+            bi.integrity = run.response.integrity;
+            bi.trust = run.response.trust;
+            bi.coverage = CoverageStatus::WholeDocument;
+            REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::CannotVerify);
         }
 
         close(caFd);
     }
 
-    // 2e. Zero-SignerInfo CMS SignedData (certs-only) -> InvalidSignerInfoCount.
+    // 2e. Zero-SignerInfo CMS SignedData (certs-only) -> InvalidSignerInfoCount / MalformedCms (red Invalid).
     {
         CMS_ContentInfo* certsOnly = CMS_sign(nullptr, nullptr, nullptr, nullptr, CMS_DETACHED | CMS_BINARY | CMS_PARTIAL);
         REQUIRE(certsOnly != nullptr);
@@ -842,7 +923,66 @@ void testSyntheticPolicyAndChainDepth(const std::string& helperPath) {
         REQUIRE_EQ(run.status, RunnerStatus::Ok);
         REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::InvalidSignerInfoCount);
         REQUIRE_EQ(run.response.integrity, IntegrityStatus::MalformedCms);
+        REQUIRE_EQ(run.response.trust, SignerTrustStatus::NotEvaluated);
+        BadgeInput bi{};
+        bi.integrity = run.response.integrity;
+        bi.trust = run.response.trust;
+        bi.coverage = CoverageStatus::WholeDocument;
+        REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::Invalid);
     }
+
+    // 2f. BER UnsupportedEncoding vs MalformedCms split over live helper wire protocol v2.
+    {
+        const std::array<std::pair<std::vector<uint8_t>, DerBoundsStatus>, 3> berBlobs = {{
+            {{0x30U, 0x80U, 0x05U, 0x00U, 0x00U, 0x00U}, DerBoundsStatus::IndefiniteLengthUnsupported},
+            {{0x30U, 0x81U, 0x02U, 0x05U, 0x00U}, DerBoundsStatus::NonMinimalLength},
+            {{0x1FU, 0x1EU, 0x00U}, DerBoundsStatus::NonMinimalTagEncoding},
+        }};
+        for (const auto& [blob, expectedDer] : berBlobs) {
+            const auto req = buildRequestForSignedBytes(blob, doc.data(), doc.size(), nullptr, 0, kFixedEvalTimeUnix, false);
+            const auto run = runSigVerifierOnce(opts, req, -1);
+            REQUIRE_EQ(run.status, RunnerStatus::Ok);
+            REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::UnsupportedEncoding);
+            REQUIRE_EQ(run.response.derBoundsStatus, expectedDer);
+            REQUIRE_EQ(run.response.integrity, IntegrityStatus::UnsupportedEncoding);
+            REQUIRE_EQ(run.response.trust, SignerTrustStatus::NotEvaluated);
+            BadgeInput bi{};
+            bi.integrity = run.response.integrity;
+            bi.trust = run.response.trust;
+            bi.coverage = CoverageStatus::WholeDocument;
+            REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::CannotVerify);
+        }
+
+        const std::array<std::pair<std::vector<uint8_t>, DerBoundsStatus>, 2> malformedBlobs = {{
+            {{0x00U, 0x00U}, DerBoundsStatus::InvalidZeroTag},
+            {{0x30U, 0x05U, 0x02U, 0x01U}, DerBoundsStatus::DeclaredLengthExceedsParent},
+        }};
+        for (const auto& [blob, expectedDer] : malformedBlobs) {
+            const auto req = buildRequestForSignedBytes(blob, doc.data(), doc.size(), nullptr, 0, kFixedEvalTimeUnix, false);
+            const auto run = runSigVerifierOnce(opts, req, -1);
+            REQUIRE_EQ(run.status, RunnerStatus::Ok);
+            REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::DerBoundsRejected);
+            REQUIRE_EQ(run.response.derBoundsStatus, expectedDer);
+            REQUIRE_EQ(run.response.integrity, IntegrityStatus::MalformedCms);
+            REQUIRE_EQ(run.response.trust, SignerTrustStatus::NotEvaluated);
+            BadgeInput bi{};
+            bi.integrity = run.response.integrity;
+            bi.trust = run.response.trust;
+            bi.coverage = CoverageStatus::WholeDocument;
+            REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::Invalid);
+        }
+    }
+}
+
+void testDefaultCaPathMode(const std::string& helperPath) {
+    std::cout << "[2b] Testing pdf_sig_verifier --default-ca-path and CA discovery integration...\n";
+    const std::string helperDefaultPath = queryVerifierDefaultCaPath(helperPath, 2000);
+    REQUIRE(!helperDefaultPath.empty());
+    REQUIRE(helperDefaultPath[0] == '/');
+    const auto discovered = discoverCaBundle(CaBundleEnv{}, helperDefaultPath, probeCaBundleFileOnDisk);
+    std::cout << "  --default-ca-path=" << helperDefaultPath
+              << " discovered=" << (discovered.found ? discovered.path : "<none>")
+              << " source=" << caBundleSourceLabel(discovered.source) << "\n";
 }
 
 // ============================================================================
@@ -910,8 +1050,8 @@ void testFrameHardening(const std::string& helperPath,
         REQUIRE_EQ(run.response.errorCode, VerifierErrorCode::WrongMagic);
     }
 
-    // 3e. Wrong version (version = 2 and version = 0) — kills skip-version-check mutation!
-    for (uint16_t badVer : {uint16_t{0}, uint16_t{2}}) {
+    // 3e. Wrong version (version = 0, 1, and kVerifierProtocolVersion + 1) — kills skip-version-check mutation!
+    for (uint16_t badVer : {uint16_t{0}, uint16_t{1}, static_cast<uint16_t>(kVerifierProtocolVersion + 1)}) {
         std::vector<uint8_t> badVerFrame = goodFrame;
         badVerFrame[4] = static_cast<uint8_t>(badVer & 0xFFU);
         badVerFrame[5] = static_cast<uint8_t>((badVer >> 8U) & 0xFFU);
@@ -942,7 +1082,8 @@ void testFrameHardening(const std::string& helperPath,
         badDig.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 8U) & 0xFFU));
         badDig.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 16U) & 0xFFU));
         badDig.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 24U) & 0xFFU));
-        badDig.push_back(1); badDig.push_back(0);       // version = 1
+        badDig.push_back(static_cast<uint8_t>(kVerifierProtocolVersion & 0xFFU));
+        badDig.push_back(static_cast<uint8_t>((kVerifierProtocolVersion >> 8U) & 0xFFU));
         badDig.push_back(1); badDig.push_back(0);       // kind = Request
         const uint32_t pl = static_cast<uint32_t>(pay.size());
         badDig.push_back(static_cast<uint8_t>(pl & 0xFFU));
@@ -982,7 +1123,8 @@ void testFrameHardening(const std::string& helperPath,
         frame.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 8U) & 0xFFU));
         frame.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 16U) & 0xFFU));
         frame.push_back(static_cast<uint8_t>((kVerifierWireMagic >> 24U) & 0xFFU));
-        frame.push_back(1); frame.push_back(0);
+        frame.push_back(static_cast<uint8_t>(kVerifierProtocolVersion & 0xFFU));
+        frame.push_back(static_cast<uint8_t>((kVerifierProtocolVersion >> 8U) & 0xFFU));
         frame.push_back(1); frame.push_back(0);
         const uint32_t pl = static_cast<uint32_t>(pay.size());
         REQUIRE(pl <= kMaxVerifierRequestPayloadBytes);
@@ -1209,6 +1351,7 @@ int main(int argc, char* argv[]) {
     printHelperOpenSslVersion(helperPath);
     testPromotedFixtureTable(helperPath, fixtureDir, maxElapsedMs, maxPeakRssKb, validCms);
     testSyntheticPolicyAndChainDepth(helperPath);
+    testDefaultCaPathMode(helperPath);
     testFrameHardening(helperPath, fixtureDir, validCms);
     testSandboxIsolation(helperPath);
     testResourceLimitsTimeoutAndFdHygiene(helperPath, selfExePath, validCms);

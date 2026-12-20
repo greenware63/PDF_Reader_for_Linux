@@ -11,6 +11,9 @@ namespace pdf::sig {
 // Returns the runtime OpenSSL library version string (e.g. "OpenSSL 3.0.13 30 Jan 2024").
 std::string verifierOpenSslVersionString();
 
+// Returns OpenSSL's compiled-in default certificate file path (`X509_get_default_cert_file()`).
+std::string verifierDefaultCaFilePath();
+
 // Initializes OpenSSL without loading any config file and warms up providers,
 // digests, ASN.1/CMS/TS objects, and CSPRNG BEFORE the sandbox is applied.
 bool warmupOpenSslForSandbox();

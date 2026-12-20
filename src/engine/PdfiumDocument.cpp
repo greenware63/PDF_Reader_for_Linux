@@ -1268,10 +1268,135 @@ bool PdfiumDocument::saveAsCopy(int writeFd, bool incremental, uint64_t& outByte
     return outBytesWritten > 0;
 }
 
+namespace {
+
+constexpr unsigned long kMaxRawSignatureAsciiBytes = 4096;
+constexpr unsigned long kMaxRawSignatureReasonBytes = 512UL * 1024UL;  // 512 KiB UTF-16LE read cap
+
+std::string truncateUtf8Boundary(const std::string& utf8, size_t maxBytes) {
+    if (utf8.size() <= maxBytes) {
+        return utf8;
+    }
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(utf8[cut]) & 0xC0U) == 0x80U) {
+        --cut;
+    }
+    return utf8.substr(0, cut);
+}
+
+std::string trimAndCapAscii(const std::string& raw, size_t maxBytes) {
+    const size_t nulPos = raw.find('\0');
+    const size_t len = (nulPos == std::string::npos) ? raw.size() : nulPos;
+    return raw.substr(0, std::min(len, maxBytes));
+}
+
+}  // namespace
+
 int PdfiumDocument::signatureCount() const {
     std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
     if (!m_doc) return 0;
     return FPDF_GetSignatureCount(m_doc.get());
+}
+
+bool PdfiumDocument::signatureInfo(int index, SignatureMetadata& out) const {
+    out = SignatureMetadata{};
+    std::lock_guard<std::recursive_mutex> lock(getPdfiumMutex());
+    if (!m_doc || index < 0) {
+        return false;
+    }
+    const int total = FPDF_GetSignatureCount(m_doc.get());
+    if (total <= 0 || index >= total) {
+        return false;
+    }
+    FPDF_SIGNATURE sig = FPDF_GetSignatureObject(m_doc.get(), index);
+    if (!sig) {
+        return false;
+    }
+
+    out.index = index;
+
+    // 1. ByteRange (four integers; validate bounds/order/non-negativity; failure isolated to this field).
+    {
+        const unsigned long brCount = FPDFSignatureObj_GetByteRange(sig, nullptr, 0);
+        if (brCount == 4UL) {
+            int rawBr[4] = {0, 0, 0, 0};
+            const unsigned long got = FPDFSignatureObj_GetByteRange(sig, rawBr, 4UL);
+            if (got == 4UL) {
+                uint64_t maxEnd = kMaxSignatureByteRangeOffset;
+                if (!m_isStreamedSource && m_sourceBuffer && !m_sourceBuffer->empty()) {
+                    maxEnd = std::min<uint64_t>(m_sourceBuffer->size(), kMaxSignatureByteRangeOffset);
+                }
+                const int64_t off0 = static_cast<int64_t>(rawBr[0]);
+                const int64_t len0 = static_cast<int64_t>(rawBr[1]);
+                const int64_t off1 = static_cast<int64_t>(rawBr[2]);
+                const int64_t len1 = static_cast<int64_t>(rawBr[3]);
+                if (isValidSignatureByteRange(off0, len0, off1, len1, maxEnd)) {
+                    out.hasValidByteRange = true;
+                    out.byteRange = {off0, len0, off1, len1};
+                }
+            }
+        }
+    }
+
+    // 2. SubFilter (7-bit ASCII NUL-terminated; failure isolated to this field).
+    {
+        const unsigned long sfLen = FPDFSignatureObj_GetSubFilter(sig, nullptr, 0);
+        if (sfLen > 1UL && sfLen <= kMaxRawSignatureAsciiBytes) {
+            std::string buf(static_cast<size_t>(sfLen), '\0');
+            if (FPDFSignatureObj_GetSubFilter(sig, buf.data(), sfLen) == sfLen) {
+                out.subFilter = trimAndCapAscii(buf, kMaxSignatureSubFilterBytes);
+            }
+        }
+    }
+
+    // 3. Reason (UTF-16LE NUL-terminated -> UTF-8 capped cleanly at UTF-8 boundary; isolated).
+    {
+        const unsigned long reasonBytes = FPDFSignatureObj_GetReason(sig, nullptr, 0);
+        if (reasonBytes > 2UL && reasonBytes <= kMaxRawSignatureReasonBytes && (reasonBytes % 2UL) == 0UL) {
+            std::vector<uint8_t> raw(static_cast<size_t>(reasonBytes), 0);
+            if (FPDFSignatureObj_GetReason(sig, raw.data(), reasonBytes) == reasonBytes) {
+                const size_t codeUnits = raw.size() / 2;
+                std::vector<char16_t> u16;
+                u16.reserve(codeUnits);
+                for (size_t i = 0; i < codeUnits; ++i) {
+                    const char16_t ch = static_cast<char16_t>(
+                        static_cast<uint16_t>(raw[2 * i]) |
+                        (static_cast<uint16_t>(raw[2 * i + 1]) << 8U));
+                    if (ch == 0) {
+                        break;
+                    }
+                    u16.push_back(ch);
+                }
+                if (!u16.empty()) {
+                    const QByteArray utf8 =
+                        QString::fromUtf16(u16.data(), static_cast<qsizetype>(u16.size())).toUtf8();
+                    out.reason = truncateUtf8Boundary(
+                        std::string(utf8.constData(), static_cast<size_t>(utf8.size())),
+                        kMaxSignatureReasonBytes);
+                }
+            }
+        }
+    }
+
+    // 4. Claimed signing time string (7-bit ASCII NUL-terminated; isolated).
+    {
+        const unsigned long timeLen = FPDFSignatureObj_GetTime(sig, nullptr, 0);
+        if (timeLen > 1UL && timeLen <= kMaxRawSignatureAsciiBytes) {
+            std::string buf(static_cast<size_t>(timeLen), '\0');
+            if (FPDFSignatureObj_GetTime(sig, buf.data(), timeLen) == timeLen) {
+                out.claimedTime = trimAndCapAscii(buf, kMaxSignatureTimeBytes);
+            }
+        }
+    }
+
+    // 5. DocMDP permission (1..3, or 0 if absent/error; isolated).
+    {
+        const unsigned int perm = FPDFSignatureObj_GetDocMDPPermission(sig);
+        out.docMdpPermission = (perm >= 1U && perm <= 3U) ? static_cast<uint32_t>(perm) : 0U;
+    }
+
+    // Never call FPDFSignatureObj_GetContents here: the UI reads `/Contents` directly from the file.
+    return true;
 }
 
 OrganizeResult PdfiumDocument::organizePages(

@@ -2053,4 +2053,198 @@ QDataStream& operator>>(QDataStream& in, SetPageGeometryResponse& res) {
     return in;
 }
 
+namespace {
+
+bool writeBoundedUtf8(QDataStream& out, const std::string& s, size_t maxBytes) {
+    if (s.size() > maxBytes) {
+        out.setStatus(QDataStream::WriteFailed);
+        return false;
+    }
+    out << static_cast<quint32>(s.size());
+    if (!s.empty()) {
+        const int written = out.writeRawData(s.data(), static_cast<int>(s.size()));
+        if (written != static_cast<int>(s.size())) {
+            out.setStatus(QDataStream::WriteFailed);
+            return false;
+        }
+    }
+    return out.status() == QDataStream::Ok;
+}
+
+bool readBoundedUtf8(QDataStream& in, std::string& out, size_t maxBytes) {
+    out.clear();
+    quint32 len = 0;
+    in >> len;
+    if (in.status() != QDataStream::Ok || len > maxBytes) {
+        in.setStatus(QDataStream::ReadCorruptData);
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (in.device() && in.device()->bytesAvailable() < static_cast<qint64>(len)) {
+        in.setStatus(QDataStream::ReadCorruptData);
+        return false;
+    }
+    out.resize(len);
+    const int got = in.readRawData(out.data(), static_cast<int>(len));
+    if (got != static_cast<int>(len)) {
+        out.clear();
+        in.setStatus(QDataStream::ReadCorruptData);
+        return false;
+    }
+    return true;
+}
+
+bool isValidSignatureInfoResponse(const SignatureInfoResponse& res) noexcept {
+    if (res.totalCount < 0 || res.signatures.size() > pdf::kMaxSignatureMetadataEntries ||
+        res.errorMessage.size() > 4096) {
+        return false;
+    }
+    if (static_cast<uint64_t>(res.signatures.size()) > static_cast<uint64_t>(res.totalCount)) {
+        return false;
+    }
+    if (res.success) {
+        if (res.documentId <= 0) {
+            return false;
+        }
+        const size_t expectedCount =
+            std::min<size_t>(static_cast<size_t>(res.totalCount), pdf::kMaxSignatureMetadataEntries);
+        if (res.signatures.size() != expectedCount) {
+            return false;
+        }
+        for (size_t i = 0; i < res.signatures.size(); ++i) {
+            if (res.signatures[i].index != static_cast<int>(i) ||
+                !res.signatures[i].isValidForWire()) {
+                return false;
+            }
+        }
+    } else {
+        if (res.totalCount != 0 || !res.signatures.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+// SignatureInfoRequest
+QDataStream& operator<<(QDataStream& out, const SignatureInfoRequest& req) {
+    if (req.documentId <= 0) {
+        out.setStatus(QDataStream::WriteFailed);
+        return out;
+    }
+    out << static_cast<qint64>(req.documentId);
+    return out;
+}
+
+QDataStream& operator>>(QDataStream& in, SignatureInfoRequest& req) {
+    qint64 documentId = 0;
+    in >> documentId;
+    req.documentId = documentId;
+    if (in.status() != QDataStream::Ok || documentId <= 0) {
+        in.setStatus(QDataStream::ReadCorruptData);
+    }
+    return in;
+}
+
+// SignatureInfoResponse
+QDataStream& operator<<(QDataStream& out, const SignatureInfoResponse& res) {
+    if (!isValidSignatureInfoResponse(res)) {
+        out.setStatus(QDataStream::WriteFailed);
+        return out;
+    }
+    out << static_cast<qint64>(res.documentId)
+        << res.success
+        << static_cast<qint32>(res.totalCount)
+        << res.errorMessage
+        << static_cast<quint32>(res.signatures.size());
+    for (const auto& sig : res.signatures) {
+        out << sig;
+        if (out.status() != QDataStream::Ok) {
+            return out;
+        }
+    }
+    return out;
+}
+
+QDataStream& operator>>(QDataStream& in, SignatureInfoResponse& res) {
+    qint64 documentId = 0;
+    qint32 totalCount = 0;
+    in >> documentId >> res.success >> totalCount >> res.errorMessage;
+    res.documentId = documentId;
+    res.totalCount = totalCount;
+
+    quint32 entryCount = 0;
+    in >> entryCount;
+    res.signatures.clear();
+    if (in.status() != QDataStream::Ok || totalCount < 0 || res.errorMessage.size() > 4096 ||
+        !validateCollection(in, entryCount, static_cast<quint32>(pdf::kMaxSignatureMetadataEntries), 16)) {
+        if (in.status() == QDataStream::Ok) {
+            in.setStatus(QDataStream::ReadCorruptData);
+        }
+        return in;
+    }
+    res.signatures.reserve(entryCount);
+    for (quint32 i = 0; i < entryCount; ++i) {
+        pdf::SignatureMetadata meta;
+        in >> meta;
+        if (in.status() != QDataStream::Ok) {
+            return in;
+        }
+        res.signatures.push_back(std::move(meta));
+    }
+    if (!isValidSignatureInfoResponse(res)) {
+        res.signatures.clear();
+        in.setStatus(QDataStream::ReadCorruptData);
+    }
+    return in;
+}
+
 } // namespace pdf::ipc
+
+namespace pdf {
+
+QDataStream& operator<<(QDataStream& out, const SignatureMetadata& meta) {
+    if (!meta.isValidForWire()) {
+        out.setStatus(QDataStream::WriteFailed);
+        return out;
+    }
+    out << static_cast<qint32>(meta.index)
+        << meta.hasValidByteRange
+        << static_cast<qint64>(meta.byteRange[0])
+        << static_cast<qint64>(meta.byteRange[1])
+        << static_cast<qint64>(meta.byteRange[2])
+        << static_cast<qint64>(meta.byteRange[3])
+        << static_cast<quint32>(meta.docMdpPermission);
+    if (!pdf::ipc::writeBoundedUtf8(out, meta.subFilter, kMaxSignatureSubFilterBytes) ||
+        !pdf::ipc::writeBoundedUtf8(out, meta.reason, kMaxSignatureReasonBytes) ||
+        !pdf::ipc::writeBoundedUtf8(out, meta.claimedTime, kMaxSignatureTimeBytes)) {
+        return out;
+    }
+    return out;
+}
+
+QDataStream& operator>>(QDataStream& in, SignatureMetadata& meta) {
+    meta = SignatureMetadata{};
+    qint32 idx = 0;
+    qint64 br0 = 0, br1 = 0, br2 = 0, br3 = 0;
+    quint32 docMdp = 0;
+    in >> idx >> meta.hasValidByteRange >> br0 >> br1 >> br2 >> br3 >> docMdp;
+    meta.index = idx;
+    meta.byteRange = {br0, br1, br2, br3};
+    meta.docMdpPermission = docMdp;
+    if (in.status() != QDataStream::Ok ||
+        !pdf::ipc::readBoundedUtf8(in, meta.subFilter, kMaxSignatureSubFilterBytes) ||
+        !pdf::ipc::readBoundedUtf8(in, meta.reason, kMaxSignatureReasonBytes) ||
+        !pdf::ipc::readBoundedUtf8(in, meta.claimedTime, kMaxSignatureTimeBytes) ||
+        !meta.isValidForWire()) {
+        if (in.status() == QDataStream::Ok) {
+            in.setStatus(QDataStream::ReadCorruptData);
+        }
+    }
+    return in;
+}
+
+} // namespace pdf

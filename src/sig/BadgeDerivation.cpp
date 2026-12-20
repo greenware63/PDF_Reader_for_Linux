@@ -29,21 +29,33 @@ struct CoverageRow {
 };
 
 // Table-driven mappings from docs/SIGNATURE_VERIFICATION_RFC.md
-// (Decision 1: Status Vocabulary & Exact User-Facing Wording).
-constexpr std::array<IntegrityRow, 8> kIntegrityTable = {{
+// (Decision 1: Status Vocabulary & Exact User-Facing Wording, updated in T60 to separate
+// provably broken red Invalid from neutral CannotVerify).
+constexpr std::array<IntegrityRow, 13> kIntegrityTable = {{
     {IntegrityStatus::Intact, TopLevelBadge::VerifiedOffline, "Signed bytes intact"},
     {IntegrityStatus::InvalidDigest, TopLevelBadge::Invalid, "Document was altered or signature is corrupt"},
     {IntegrityStatus::WrappingMismatch, TopLevelBadge::Invalid, "Invalid signature structure (ByteRange mismatch)"},
-    {IntegrityStatus::MalformedCms, TopLevelBadge::Invalid, "Document was altered or signature is corrupt"},
-    {IntegrityStatus::UnsupportedAlgorithm, TopLevelBadge::Invalid, "Unsupported or disallowed signature algorithm"},
+    {IntegrityStatus::MalformedCms, TopLevelBadge::Invalid, "Signature data is malformed or corrupt"},
+    {IntegrityStatus::UnsupportedAlgorithm, TopLevelBadge::CannotVerify,
+     "Signature uses an unsupported cryptographic algorithm that this viewer cannot verify — this does not mean the signature is invalid"},
     {IntegrityStatus::WeakSha1, TopLevelBadge::ValidWithWarnings, "Signature uses deprecated SHA-1 digest"},
     {IntegrityStatus::DocumentChangedOnDisk, TopLevelBadge::ValidWithWarnings,
      "Document changed on disk — signatures not verified"},
     {IntegrityStatus::InvalidContentType, TopLevelBadge::Invalid,
      "Signature signed content-type attribute is missing or invalid"},
+    {IntegrityStatus::UnsupportedEncoding, TopLevelBadge::CannotVerify,
+     "Signature uses an unsupported encoding (non-DER / BER) that this viewer cannot verify — this does not mean the signature is invalid"},
+    {IntegrityStatus::UnsupportedLegacyCms, TopLevelBadge::CannotVerify,
+     "Signature uses a legacy CMS format without signed attributes that this viewer cannot verify — this does not mean the signature is invalid"},
+    {IntegrityStatus::UnsupportedSubFilter, TopLevelBadge::CannotVerify,
+     "Signature uses an unsupported signature format (SubFilter) that this viewer cannot verify — this does not mean the signature is invalid"},
+    {IntegrityStatus::WeakAlgorithm, TopLevelBadge::CannotVerify,
+     "Signature uses a weak algorithm (MD5) that this viewer does not verify — this does not mean the signature is invalid"},
+    {IntegrityStatus::WeakKey, TopLevelBadge::ValidWithWarnings,
+     "Signature is intact, but uses a weak signing key (below minimum key strength)"},
 }};
 
-constexpr std::array<TrustRow, 8> kTrustTable = {{
+constexpr std::array<TrustRow, 9> kTrustTable = {{
     {SignerTrustStatus::TrustedSystemRoot, TopLevelBadge::VerifiedOffline, "Signer certificate chains to system roots"},
     {SignerTrustStatus::UnknownIssuer, TopLevelBadge::ValidWithWarnings,
      "Signer identity could not be verified (issuer not in system trust store)"},
@@ -56,6 +68,7 @@ constexpr std::array<TrustRow, 8> kTrustTable = {{
     {SignerTrustStatus::ChainError, TopLevelBadge::Invalid, "Certificate chain validation failed"},
     {SignerTrustStatus::WeakChain, TopLevelBadge::ValidWithWarnings,
      "Certificate chain uses a weak key or digest algorithm"},
+    {SignerTrustStatus::NotEvaluated, TopLevelBadge::CannotVerify, "Certificate trust was not evaluated"},
 }};
 
 constexpr std::array<RevocationRow, 3> kRevocationTable = {{
@@ -81,10 +94,12 @@ int badgeRank(TopLevelBadge b) {
             return 0;
         case TopLevelBadge::ValidWithWarnings:
             return 1;
-        case TopLevelBadge::Invalid:
+        case TopLevelBadge::CannotVerify:
             return 2;
+        case TopLevelBadge::Invalid:
+            return 3;
     }
-    return 2;
+    return 3;
 }
 
 TopLevelBadge worstBadge(TopLevelBadge a, TopLevelBadge b) {
@@ -165,6 +180,8 @@ const char* badgeLabelFor(TopLevelBadge b) {
             return "Signature Intact (Offline)";
         case TopLevelBadge::ValidWithWarnings:
             return "Signature Unverified / Warning";
+        case TopLevelBadge::CannotVerify:
+            return "Signature Cannot Be Verified";
         case TopLevelBadge::Invalid:
             return "Invalid Signature";
     }

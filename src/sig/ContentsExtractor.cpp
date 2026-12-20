@@ -201,4 +201,28 @@ ContentsExtractResult extractContentsFromGap(IPositionalReader& reader,
     return result;
 }
 
+IntegrityStatus mapExtractFailureToIntegrity(ContentsExtractStatus status) noexcept {
+    switch (status) {
+        case ContentsExtractStatus::Ok:
+            return IntegrityStatus::Intact;
+        case ContentsExtractStatus::IndefiniteLengthUnsupported:
+            return IntegrityStatus::UnsupportedEncoding;
+        case ContentsExtractStatus::EmptyContents:
+        case ContentsExtractStatus::DecodedSizeExceedsLimit:
+        case ContentsExtractStatus::DerHeaderInvalid:
+        case ContentsExtractStatus::DerDeclaredLengthExceedsBuffer:
+            return IntegrityStatus::MalformedCms;
+        case ContentsExtractStatus::InvalidByteRange:
+        case ContentsExtractStatus::ReadFailed:
+        case ContentsExtractStatus::GapTooSmall:
+        case ContentsExtractStatus::MissingOpenDelimiter:
+        case ContentsExtractStatus::MissingCloseDelimiter:
+        case ContentsExtractStatus::InvalidHexCharacter:
+        case ContentsExtractStatus::OddHexDigits:
+        case ContentsExtractStatus::NonZeroTrailingPadding:
+            return IntegrityStatus::WrappingMismatch;
+    }
+    return IntegrityStatus::MalformedCms;
+}
+
 }  // namespace pdf::sig

@@ -278,6 +278,11 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (argc >= 2 && std::strcmp(argv[1], "--default-ca-path") == 0) {
+        std::cout << verifierDefaultCaFilePath() << "\n";
+        return 0;
+    }
+
     if (argc >= 2 && std::strcmp(argv[1], "--isolation-selftest") == 0) {
         return runVerifierIsolationSelftest();
     }

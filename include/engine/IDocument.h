@@ -4,6 +4,7 @@
 #include "OutlineTypes.h"
 #include "PageOrganizationTypes.h"
 #include "PageGeometry.h"
+#include "SignatureMetadata.h"
 #include <memory>
 #include <string>
 #include <cstdint>
@@ -205,6 +206,17 @@ public:
      */
     virtual int signatureCount() const {
         return 0;
+    }
+
+    /**
+     * @brief Reads metadata for the @p index-th signature (0-based) using engine accessors.
+     * Never returns `/Contents` bytes; accessor errors are isolated per field.
+     * @return true if the signature object exists, false if out of range or document closed.
+     */
+    virtual bool signatureInfo(int index, SignatureMetadata& out) const {
+        (void)index;
+        (void)out;
+        return false;
     }
 
     /**

@@ -105,8 +105,8 @@ void fuzzOneInput(const uint8_t* data, size_t size) {
             const uint8_t b = data[(3 + i) % size];
             sigs[i].byteRangeValid = (b & 0x01U) != 0;
             sigs[i].signedEnd = (b & 0x02U) ? fileSize : (1ULL + ((static_cast<uint64_t>(b) * 13ULL) % fileSize));
-            sigs[i].integrity = static_cast<IntegrityStatus>((b >> 2) % 8);
-            sigs[i].trust = static_cast<SignerTrustStatus>((b >> 5) % 8);
+            sigs[i].integrity = static_cast<IntegrityStatus>((b >> 2) % 13);
+            sigs[i].trust = static_cast<SignerTrustStatus>((b >> 4) % 9);
             sigs[i].signerDisplayName = "FuzzSigner";
         }
         const auto cov = analyzeDocumentCoverage(sigs, fileSize, totalCount);

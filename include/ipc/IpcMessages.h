@@ -8,6 +8,7 @@
 #include "engine/OutlineTypes.h"
 #include "engine/AnnotationTypes.h"
 #include "engine/FormFieldTypes.h"
+#include "engine/SignatureMetadata.h"
 #include "engine/RenderWorker.h"
 #include "cache/TileCache.h"
 
@@ -48,6 +49,9 @@ QDataStream& operator>>(QDataStream& in, PageText& text);
 
 QDataStream& operator<<(QDataStream& out, const SearchMatch& match);
 QDataStream& operator>>(QDataStream& in, SearchMatch& match);
+
+QDataStream& operator<<(QDataStream& out, const SignatureMetadata& meta);
+QDataStream& operator>>(QDataStream& in, SignatureMetadata& meta);
 
 } // namespace pdf
 
@@ -481,6 +485,19 @@ struct SetPageGeometryResponse {
     pdf::PageGeometry geometry;
 };
 
+// Digital Signatures (T60)
+struct SignatureInfoRequest {
+    int64_t documentId{0};
+};
+
+struct SignatureInfoResponse {
+    int64_t documentId{0};
+    bool success{false};
+    int totalCount{0};
+    std::vector<pdf::SignatureMetadata> signatures;
+    QString errorMessage;
+};
+
 
 // Message stream operators
 QDataStream& operator<<(QDataStream& out, const ExtractPagesRequest& req);
@@ -647,6 +664,11 @@ QDataStream& operator>>(QDataStream& in, SetPageGeometryRequest& req);
 QDataStream& operator<<(QDataStream& out, const SetPageGeometryResponse& res);
 QDataStream& operator>>(QDataStream& in, SetPageGeometryResponse& res);
 
+QDataStream& operator<<(QDataStream& out, const SignatureInfoRequest& req);
+QDataStream& operator>>(QDataStream& in, SignatureInfoRequest& req);
+QDataStream& operator<<(QDataStream& out, const SignatureInfoResponse& res);
+QDataStream& operator>>(QDataStream& in, SignatureInfoResponse& res);
+
 // --- Serialization Templates ---
 
 template <typename T>
@@ -689,3 +711,5 @@ inline QByteArray buildPacket(MessageType type, const QByteArray& payload) {
 }
 
 } // namespace pdf::ipc
+
+Q_DECLARE_METATYPE(pdf::ipc::SignatureInfoResponse)

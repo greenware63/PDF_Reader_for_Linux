@@ -1,5 +1,6 @@
 #include "sig/BadgeDerivation.h"
 #include "sig/ByteRangeValidator.h"
+#include "sig/CaBundleDiscovery.h"
 #include "sig/ContentsExtractor.h"
 #include "sig/CoverageAnalyzer.h"
 #include "sig/DerBoundsScanner.h"
@@ -857,11 +858,64 @@ void testCoverageAndTrustArithmetic() {
             REQUIRE_EQ(sum.perSignature[1].status, CoverageStatus::WholeDocument);
             REQUIRE_EQ(sum.perSignature[1].uncoveredTrailingBytes, 0ULL);
         }
+
+        // WeakKey (e.g. RSA-1024 intact): counts as intact for coverage (WholeDocument),
+        // but NEVER counts as a trusted extension for an earlier signature.
+        {
+            const auto sum = analyzeDocumentCoverage(
+                {
+                    {true, 1000, IntegrityStatus::Intact, SignerTrustStatus::TrustedSystemRoot, "Alice"},
+                    {true, 2000, IntegrityStatus::WeakKey, SignerTrustStatus::WeakChain, "WeakBob"},
+                },
+                2000, 2);
+            REQUIRE_EQ(sum.perSignature[0].status, CoverageStatus::ExtendedByLaterUntrustedSignature);
+            REQUIRE_EQ(sum.perSignature[0].laterSignerName, std::string("WeakBob"));
+            REQUIRE_EQ(sum.perSignature[1].status, CoverageStatus::WholeDocument);
+        }
     }
 }
 
 void testBadgeDerivation() {
-    std::cout << "[6] Testing BadgeDerivation table...\n";
+    std::cout << "[6] Testing BadgeDerivation table and MalformedCms/UnsupportedEncoding split...\n";
+
+    // 6a. DER bounds & ContentsExtract split: valid BER -> UnsupportedEncoding, truly malformed -> MalformedCms.
+    {
+        for (DerBoundsStatus berStatus : {DerBoundsStatus::IndefiniteLengthUnsupported,
+                                          DerBoundsStatus::NonMinimalLength,
+                                          DerBoundsStatus::NonMinimalTagEncoding}) {
+            REQUIRE(isUnsupportedDerEncoding(berStatus));
+            REQUIRE_EQ(mapDerBoundsToIntegrity(berStatus), IntegrityStatus::UnsupportedEncoding);
+        }
+        for (DerBoundsStatus badStatus : {DerBoundsStatus::EmptyInput,
+                                          DerBoundsStatus::ExceedsMaxBytes,
+                                          DerBoundsStatus::MaxDepthExceeded,
+                                          DerBoundsStatus::TruncatedTagOrLength,
+                                          DerBoundsStatus::LengthBytesOverflow,
+                                          DerBoundsStatus::DeclaredLengthExceedsParent,
+                                          DerBoundsStatus::TrailingBytesAfterRoot,
+                                          DerBoundsStatus::InvalidZeroTag}) {
+            REQUIRE(!isUnsupportedDerEncoding(badStatus));
+            REQUIRE_EQ(mapDerBoundsToIntegrity(badStatus), IntegrityStatus::MalformedCms);
+        }
+        REQUIRE_EQ(mapDerBoundsToIntegrity(DerBoundsStatus::Valid), IntegrityStatus::Intact);
+
+        REQUIRE_EQ(mapExtractFailureToIntegrity(ContentsExtractStatus::IndefiniteLengthUnsupported),
+                   IntegrityStatus::UnsupportedEncoding);
+        for (ContentsExtractStatus mal : {ContentsExtractStatus::EmptyContents,
+                                          ContentsExtractStatus::DecodedSizeExceedsLimit,
+                                          ContentsExtractStatus::DerHeaderInvalid,
+                                          ContentsExtractStatus::DerDeclaredLengthExceedsBuffer}) {
+            REQUIRE_EQ(mapExtractFailureToIntegrity(mal), IntegrityStatus::MalformedCms);
+        }
+        for (ContentsExtractStatus wrap : {ContentsExtractStatus::InvalidByteRange,
+                                           ContentsExtractStatus::MissingOpenDelimiter,
+                                           ContentsExtractStatus::MissingCloseDelimiter,
+                                           ContentsExtractStatus::InvalidHexCharacter,
+                                           ContentsExtractStatus::OddHexDigits,
+                                           ContentsExtractStatus::NonZeroTrailingPadding}) {
+            REQUIRE_EQ(mapExtractFailureToIntegrity(wrap), IntegrityStatus::WrappingMismatch);
+        }
+    }
 
     BadgeInput base{};
     base.integrity = IntegrityStatus::Intact;
@@ -873,7 +927,7 @@ void testBadgeDerivation() {
     base.coverage = CoverageStatus::WholeDocument;
     base.totalSignatureCount = 1;
 
-    // Green baseline.
+    // 6b. Green baseline.
     {
         const auto r = deriveSignatureBadge(base);
         REQUIRE_EQ(r.badge, TopLevelBadge::VerifiedOffline);
@@ -904,9 +958,20 @@ void testBadgeDerivation() {
         REQUIRE(r.coverageText.find("untrusted") != std::string::npos);
     }
 
-    // Amber warning rows: Expired, NotYetValid (clock hint!), UnknownIssuer, SelfSigned, WeakSha1,
-    // ModifiedAfterSigning, DocumentChangedOnDisk, and > 64 signatures cap.
+    // 6c. Amber warning rows: RSA-1024/WeakKey, WeakChain, SHA-1, Expired, NotYetValid (clock hint!),
+    // UnknownIssuer, SelfSigned, ModifiedAfterSigning, DocumentChangedOnDisk, and > 64 signatures cap.
     {
+        BadgeInput weakKey = base;
+        weakKey.integrity = IntegrityStatus::WeakKey;
+        const auto rWeakKey = deriveSignatureBadge(weakKey);
+        REQUIRE_EQ(rWeakKey.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE(rWeakKey.integrityText.find("weak signing key") != std::string::npos);
+
+        // WeakKey + WeakChain (typical RSA-1024 fixture result) stays amber, NOT CannotVerify or red Invalid.
+        BadgeInput weakKeyAndChain = weakKey;
+        weakKeyAndChain.trust = SignerTrustStatus::WeakChain;
+        REQUIRE_EQ(deriveSignatureBadge(weakKeyAndChain).badge, TopLevelBadge::ValidWithWarnings);
+
         BadgeInput expired = base;
         expired.trust = SignerTrustStatus::ExpiredAtEvalTime;
         REQUIRE_EQ(deriveSignatureBadge(expired).badge, TopLevelBadge::ValidWithWarnings);
@@ -948,7 +1013,6 @@ void testBadgeDerivation() {
         REQUIRE_EQ(rOver64.badge, TopLevelBadge::ValidWithWarnings);
         REQUIRE(!rOver64.truncationWarning.empty());
 
-        // WeakChain trust status -> amber warning (like UnknownIssuer).
         BadgeInput weakChain = base;
         weakChain.trust = SignerTrustStatus::WeakChain;
         const auto rWeak = deriveSignatureBadge(weakChain);
@@ -956,9 +1020,45 @@ void testBadgeDerivation() {
         REQUIRE(rWeak.trustText.find("weak") != std::string::npos);
     }
 
-    // Red invalid rows: integrity MUST override TrustedSystemRoot + WholeDocument.
-    for (IntegrityStatus badIntegrity : {IntegrityStatus::InvalidDigest, IntegrityStatus::WrappingMismatch,
-                                         IntegrityStatus::MalformedCms, IntegrityStatus::UnsupportedAlgorithm,
+    // 6d. Neutral CannotVerify rows (all 5 distinct reasons: unsupported encoding, unsupported algorithm,
+    // legacy CMS, unsupported SubFilter, weak algorithm / MD5). Every reason must state explicitly that
+    // it does NOT mean the signature is invalid, and must NOT produce red Invalid even when trust is NotEvaluated.
+    {
+        struct CannotVerifyCase {
+            IntegrityStatus status;
+            SignerTrustStatus trust;
+            const char* expectedSubstring;
+        };
+        const std::array<CannotVerifyCase, 6> cases = {{
+            {IntegrityStatus::UnsupportedEncoding, SignerTrustStatus::NotEvaluated, "non-DER / BER"},
+            {IntegrityStatus::UnsupportedEncoding, SignerTrustStatus::TrustedSystemRoot, "non-DER / BER"},
+            {IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::TrustedSystemRoot, "unsupported cryptographic algorithm"},
+            {IntegrityStatus::UnsupportedLegacyCms, SignerTrustStatus::NotEvaluated, "legacy CMS"},
+            {IntegrityStatus::UnsupportedSubFilter, SignerTrustStatus::NotEvaluated, "SubFilter"},
+            {IntegrityStatus::WeakAlgorithm, SignerTrustStatus::TrustedSystemRoot, "MD5"},
+        }};
+        for (const auto& c : cases) {
+            BadgeInput in = base;
+            in.integrity = c.status;
+            in.trust = c.trust;
+            in.coverage = CoverageStatus::WholeDocument;
+            const auto r = deriveSignatureBadge(in);
+            REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature Cannot Be Verified"));
+            REQUIRE(r.integrityText.find(c.expectedSubstring) != std::string::npos);
+            REQUIRE(r.integrityText.find("does not mean the signature is invalid") != std::string::npos);
+        }
+
+        // NotEvaluated trust with Intact integrity must never yield green VerifiedOffline.
+        BadgeInput intactNotEval = base;
+        intactNotEval.trust = SignerTrustStatus::NotEvaluated;
+        REQUIRE_EQ(deriveSignatureBadge(intactNotEval).badge, TopLevelBadge::CannotVerify);
+    }
+
+    // 6e. Red invalid rows: provably broken integrity MUST override TrustedSystemRoot + WholeDocument.
+    for (IntegrityStatus badIntegrity : {IntegrityStatus::InvalidDigest,
+                                         IntegrityStatus::WrappingMismatch,
+                                         IntegrityStatus::MalformedCms,
                                          IntegrityStatus::InvalidContentType}) {
         BadgeInput in = base;
         in.trust = SignerTrustStatus::TrustedSystemRoot;
@@ -977,6 +1077,158 @@ void testBadgeDerivation() {
         BadgeInput revoked = base;
         revoked.revocation = RevocationStatus::CheckedEmbeddedRevoked;
         REQUIRE_EQ(deriveSignatureBadge(revoked).badge, TopLevelBadge::Invalid);
+    }
+    {
+        BadgeInput unverifiedBr = base;
+        unverifiedBr.coverage = CoverageStatus::UnverifiedByteRange;
+        REQUIRE_EQ(deriveSignatureBadge(unverifiedBr).badge, TopLevelBadge::Invalid);
+    }
+}
+
+void testCaBundleDiscovery() {
+    std::cout << "[6b] Testing pure CA bundle discovery precedence and validation...\n";
+
+    struct FakeEntry {
+        bool isRegular = true;
+        uint64_t size = 1024;
+    };
+
+    auto makeProbe = [](const std::vector<std::pair<std::string, FakeEntry>>& files) -> CaBundleProbeFn {
+        return [files](const std::string& p) -> CaBundleProbeResult {
+            for (const auto& kv : files) {
+                if (kv.first == p) {
+                    return CaBundleProbeResult{true, kv.second.isRegular, kv.second.size};
+                }
+            }
+            return CaBundleProbeResult{false, false, 0};
+        };
+    };
+
+    // 1. SSL_CERT_FILE wins over helperDefaultPath and all system fallbacks.
+    {
+        auto probe = makeProbe({
+            {"/custom/env.pem", {true, 2048}},
+            {"/helper/default.pem", {true, 4096}},
+            {"/etc/ssl/certs/ca-certificates.crt", {true, 8192}},
+            {"/etc/pki/tls/certs/ca-bundle.crt", {true, 8192}},
+            {"/etc/ssl/cert.pem", {true, 8192}},
+            {"/etc/pki/tls/cert.pem", {true, 8192}},
+        });
+        const auto res = discoverCaBundle(CaBundleEnv{"/custom/env.pem"}, "/helper/default.pem", probe);
+        REQUIRE(res.found);
+        REQUIRE_EQ(res.source, CaBundleSource::EnvSslCertFile);
+        REQUIRE_EQ(res.path, std::string("/custom/env.pem"));
+        REQUIRE_EQ(res.sizeBytes, 2048ULL);
+    }
+
+    // 2. Empty/missing SSL_CERT_FILE -> helper default path wins over all system fallbacks.
+    {
+        auto probe = makeProbe({
+            {"/helper/default.pem", {true, 4096}},
+            {"/etc/ssl/certs/ca-certificates.crt", {true, 8192}},
+            {"/etc/pki/tls/certs/ca-bundle.crt", {true, 8192}},
+            {"/etc/ssl/cert.pem", {true, 8192}},
+            {"/etc/pki/tls/cert.pem", {true, 8192}},
+        });
+        const auto res = discoverCaBundle(CaBundleEnv{""}, "/helper/default.pem", probe);
+        REQUIRE(res.found);
+        REQUIRE_EQ(res.source, CaBundleSource::HelperDefaultPath);
+        REQUIRE_EQ(res.path, std::string("/helper/default.pem"));
+        REQUIRE_EQ(res.sizeBytes, 4096ULL);
+    }
+
+    // 3. Non-regular file (directory/FIFO) and oversized (> 4 MiB) and 0-byte empty files MUST be rejected.
+    {
+        auto probe = makeProbe({
+            {"/env/dir_or_fifo", {false, 4096}},
+            {"/helper/oversized.pem", {true, kMaxCaBundleBytes + 1}},
+            {"/etc/ssl/certs/ca-certificates.crt", {true, 0}},
+            {"/etc/pki/tls/certs/ca-bundle.crt", {true, kMaxCaBundleBytes}},  // exact 4 MiB cap is accepted!
+        });
+        const auto res = discoverCaBundle(CaBundleEnv{"/env/dir_or_fifo"}, "/helper/oversized.pem", probe);
+        REQUIRE(res.found);
+        REQUIRE_EQ(res.source, CaBundleSource::FallbackRedHatFedora);
+        REQUIRE_EQ(res.path, std::string("/etc/pki/tls/certs/ca-bundle.crt"));
+        REQUIRE_EQ(res.sizeBytes, kMaxCaBundleBytes);
+
+        // When ONLY a non-regular file or ONLY an oversized file exists, discovery MUST return found=false.
+        auto onlyNonReg = makeProbe({{"/env/fifo", {false, 512}}});
+        REQUIRE(!discoverCaBundle(CaBundleEnv{"/env/fifo"}, "", onlyNonReg).found);
+
+        auto onlyOversized = makeProbe({{"/env/huge.pem", {true, kMaxCaBundleBytes + 1}}});
+        REQUIRE(!discoverCaBundle(CaBundleEnv{"/env/huge.pem"}, "", onlyOversized).found);
+    }
+
+    // 4. Exact fallback precedence across all four standard Linux paths.
+    {
+        auto p1 = makeProbe({
+            {"/etc/ssl/certs/ca-certificates.crt", {true, 100}},
+            {"/etc/pki/tls/certs/ca-bundle.crt", {true, 100}},
+            {"/etc/ssl/cert.pem", {true, 100}},
+            {"/etc/pki/tls/cert.pem", {true, 100}},
+        });
+        const auto r1 = discoverCaBundle(CaBundleEnv{}, "", p1);
+        REQUIRE(r1.found);
+        REQUIRE_EQ(r1.source, CaBundleSource::FallbackDebianUbuntu);
+        REQUIRE_EQ(r1.path, std::string("/etc/ssl/certs/ca-certificates.crt"));
+
+        auto p2 = makeProbe({
+            {"/etc/pki/tls/certs/ca-bundle.crt", {true, 100}},
+            {"/etc/ssl/cert.pem", {true, 100}},
+            {"/etc/pki/tls/cert.pem", {true, 100}},
+        });
+        const auto r2 = discoverCaBundle(CaBundleEnv{}, "", p2);
+        REQUIRE(r2.found);
+        REQUIRE_EQ(r2.source, CaBundleSource::FallbackRedHatFedora);
+        REQUIRE_EQ(r2.path, std::string("/etc/pki/tls/certs/ca-bundle.crt"));
+
+        auto p3 = makeProbe({
+            {"/etc/ssl/cert.pem", {true, 100}},
+            {"/etc/pki/tls/cert.pem", {true, 100}},
+        });
+        const auto r3 = discoverCaBundle(CaBundleEnv{}, "", p3);
+        REQUIRE(r3.found);
+        REQUIRE_EQ(r3.source, CaBundleSource::FallbackSslCertPem);
+        REQUIRE_EQ(r3.path, std::string("/etc/ssl/cert.pem"));
+
+        auto p4 = makeProbe({
+            {"/etc/pki/tls/cert.pem", {true, 100}},
+        });
+        const auto r4 = discoverCaBundle(CaBundleEnv{}, "", p4);
+        REQUIRE(r4.found);
+        REQUIRE_EQ(r4.source, CaBundleSource::FallbackPkiCertPem);
+        REQUIRE_EQ(r4.path, std::string("/etc/pki/tls/cert.pem"));
+    }
+
+    // 5. None found and null probe callback fail closed.
+    {
+        auto emptyProbe = makeProbe({});
+        const auto none = discoverCaBundle(CaBundleEnv{"/missing/a"}, "/missing/b", emptyProbe);
+        REQUIRE(!none.found);
+        REQUIRE_EQ(none.source, CaBundleSource::None);
+        REQUIRE(none.path.empty());
+
+        const auto nullFn = discoverCaBundle(CaBundleEnv{"/a"}, "/b", CaBundleProbeFn{});
+        REQUIRE(!nullFn.found);
+    }
+
+    // 6. Labels are non-empty for every enum value.
+    for (CaBundleSource src : {CaBundleSource::None, CaBundleSource::EnvSslCertFile,
+                               CaBundleSource::HelperDefaultPath, CaBundleSource::FallbackDebianUbuntu,
+                               CaBundleSource::FallbackRedHatFedora, CaBundleSource::FallbackSslCertPem,
+                               CaBundleSource::FallbackPkiCertPem}) {
+        REQUIRE(caBundleSourceLabel(src) != nullptr);
+        REQUIRE(std::strlen(caBundleSourceLabel(src)) > 0);
+    }
+
+    // 7. Real filesystem probe sanity check: directory is non-regular, nonexistent does not exist.
+    {
+        const auto dirProbe = probeCaBundleFileOnDisk(std::filesystem::temp_directory_path().string());
+        REQUIRE(dirProbe.exists);
+        REQUIRE(!dirProbe.isRegularFile);
+
+        const auto missingProbe = probeCaBundleFileOnDisk("/nonexistent_t60_ca_bundle_path_987654.pem");
+        REQUIRE(!missingProbe.exists);
     }
 }
 
@@ -1296,6 +1548,7 @@ int main(int argc, char* argv[]) {
     testDigestSessionMemoryCancelAndIdentity();
     testCoverageAndTrustArithmetic();
     testBadgeDerivation();
+    testCaBundleDiscovery();
     testPromotedFixtures(std::filesystem::path(argv[1]));
     testPropertyRandomizedInvariants();
 

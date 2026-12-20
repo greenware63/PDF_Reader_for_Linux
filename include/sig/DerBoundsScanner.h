@@ -15,4 +15,13 @@ namespace pdf::sig {
 // strictly contained within their parent container.
 DerBoundsResult scanDerBounds(const uint8_t* data, size_t size);
 
+// Returns true when `status` represents valid BER rejected only by our strict DER policy
+// (indefinite lengths, non-minimal lengths, non-minimal high-tag encodings) rather than
+// structurally malformed ASN.1/CMS data.
+bool isUnsupportedDerEncoding(DerBoundsStatus status) noexcept;
+
+// Maps a non-Valid DerBoundsStatus to IntegrityStatus::UnsupportedEncoding (unverifiable BER)
+// or IntegrityStatus::MalformedCms (provably malformed CMS).
+IntegrityStatus mapDerBoundsToIntegrity(DerBoundsStatus status) noexcept;
+
 }  // namespace pdf::sig
