@@ -931,7 +931,7 @@ void testBadgeDerivation() {
     {
         const auto r = deriveSignatureBadge(base);
         REQUIRE_EQ(r.badge, TopLevelBadge::VerifiedOffline);
-        REQUIRE_EQ(r.badgeLabel, std::string("Signature Intact (Offline)"));
+        REQUIRE_EQ(r.badgeLabel, std::string("Signature intact (offline check)"));
         REQUIRE_EQ(r.offlineNotice, std::string("Offline check only — revocation is not checked."));
         REQUIRE(r.timeBasisText.find("TSA trusted") != std::string::npos);
         REQUIRE(r.truncationWarning.empty());
@@ -954,17 +954,20 @@ void testBadgeDerivation() {
         in.laterSignerName = "Mallory";
         const auto r = deriveSignatureBadge(in);
         REQUIRE_EQ(r.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE_EQ(r.badgeLabel, std::string("Signature intact, with warnings"));
         REQUIRE(r.coverageText.find("Mallory") != std::string::npos);
         REQUIRE(r.coverageText.find("untrusted") != std::string::npos);
     }
 
     // 6c. Amber warning rows: RSA-1024/WeakKey, WeakChain, SHA-1, Expired, NotYetValid (clock hint!),
-    // UnknownIssuer, SelfSigned, ModifiedAfterSigning, DocumentChangedOnDisk, and > 64 signatures cap.
+    // UnknownIssuer, SelfSigned, InvalidKeyUsage, ChainError (depth/CA constraint), ModifiedAfterSigning,
+    // and > 64 signatures cap.
     {
         BadgeInput weakKey = base;
         weakKey.integrity = IntegrityStatus::WeakKey;
         const auto rWeakKey = deriveSignatureBadge(weakKey);
         REQUIRE_EQ(rWeakKey.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE_EQ(rWeakKey.badgeLabel, std::string("Signature intact, with warnings"));
         REQUIRE(rWeakKey.integrityText.find("weak signing key") != std::string::npos);
 
         // WeakKey + WeakChain (typical RSA-1024 fixture result) stays amber, NOT CannotVerify or red Invalid.
@@ -984,11 +987,27 @@ void testBadgeDerivation() {
 
         BadgeInput unknown = base;
         unknown.trust = SignerTrustStatus::UnknownIssuer;
-        REQUIRE_EQ(deriveSignatureBadge(unknown).badge, TopLevelBadge::ValidWithWarnings);
+        const auto rUnknown = deriveSignatureBadge(unknown);
+        REQUIRE_EQ(rUnknown.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE_EQ(rUnknown.badgeLabel, std::string("Signature intact, with warnings"));
 
         BadgeInput selfSigned = base;
         selfSigned.trust = SignerTrustStatus::SelfSigned;
         REQUIRE_EQ(deriveSignatureBadge(selfSigned).badge, TopLevelBadge::ValidWithWarnings);
+
+        // Certificate policy/chain-depth issues are amber warnings, never red Invalid.
+        BadgeInput invalidKu = base;
+        invalidKu.trust = SignerTrustStatus::InvalidKeyUsage;
+        const auto rInvalidKu = deriveSignatureBadge(invalidKu);
+        REQUIRE_EQ(rInvalidKu.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE_EQ(rInvalidKu.badgeLabel, std::string("Signature intact, with warnings"));
+        REQUIRE(rInvalidKu.trustText.find("not authorized for signing") != std::string::npos);
+
+        BadgeInput chainErr = base;
+        chainErr.trust = SignerTrustStatus::ChainError;
+        const auto rChainErr = deriveSignatureBadge(chainErr);
+        REQUIRE_EQ(rChainErr.badge, TopLevelBadge::ValidWithWarnings);
+        REQUIRE_EQ(rChainErr.badgeLabel, std::string("Signature intact, with warnings"));
 
         BadgeInput sha1 = base;
         sha1.integrity = IntegrityStatus::WeakSha1;
@@ -1000,12 +1019,6 @@ void testBadgeDerivation() {
         const auto rMod = deriveSignatureBadge(mod);
         REQUIRE_EQ(rMod.badge, TopLevelBadge::ValidWithWarnings);
         REQUIRE(rMod.coverageText.find("181") != std::string::npos);
-
-        BadgeInput changed = base;
-        changed.integrity = IntegrityStatus::DocumentChangedOnDisk;
-        const auto rChanged = deriveSignatureBadge(changed);
-        REQUIRE_EQ(rChanged.badge, TopLevelBadge::ValidWithWarnings);
-        REQUIRE(rChanged.integrityText.find("Document changed on disk") != std::string::npos);
 
         BadgeInput over64 = base;
         over64.totalSignatureCount = kMaxSignaturesPerDocument + 1;
@@ -1020,22 +1033,23 @@ void testBadgeDerivation() {
         REQUIRE(rWeak.trustText.find("weak") != std::string::npos);
     }
 
-    // 6d. Neutral CannotVerify rows (all 5 distinct reasons: unsupported encoding, unsupported algorithm,
-    // legacy CMS, unsupported SubFilter, weak algorithm / MD5). Every reason must state explicitly that
-    // it does NOT mean the signature is invalid, and must NOT produce red Invalid even when trust is NotEvaluated.
+    // 6d. Neutral CannotVerify rows: all 5 unverifiable crypto/format reasons plus DocumentChangedOnDisk
+    // (nothing was verified; tells user to reopen the document) and unknown/out-of-range enum fallbacks.
+    // Every reason must state explicitly that it does NOT mean the signature is invalid.
     {
         struct CannotVerifyCase {
             IntegrityStatus status;
             SignerTrustStatus trust;
             const char* expectedSubstring;
         };
-        const std::array<CannotVerifyCase, 6> cases = {{
+        const std::array<CannotVerifyCase, 7> cases = {{
             {IntegrityStatus::UnsupportedEncoding, SignerTrustStatus::NotEvaluated, "non-DER / BER"},
             {IntegrityStatus::UnsupportedEncoding, SignerTrustStatus::TrustedSystemRoot, "non-DER / BER"},
             {IntegrityStatus::UnsupportedAlgorithm, SignerTrustStatus::TrustedSystemRoot, "unsupported cryptographic algorithm"},
             {IntegrityStatus::UnsupportedLegacyCms, SignerTrustStatus::NotEvaluated, "legacy CMS"},
             {IntegrityStatus::UnsupportedSubFilter, SignerTrustStatus::NotEvaluated, "SubFilter"},
             {IntegrityStatus::WeakAlgorithm, SignerTrustStatus::TrustedSystemRoot, "MD5"},
+            {IntegrityStatus::DocumentChangedOnDisk, SignerTrustStatus::NotEvaluated, "reopen the document"},
         }};
         for (const auto& c : cases) {
             BadgeInput in = base;
@@ -1044,18 +1058,61 @@ void testBadgeDerivation() {
             in.coverage = CoverageStatus::WholeDocument;
             const auto r = deriveSignatureBadge(in);
             REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
-            REQUIRE_EQ(r.badgeLabel, std::string("Signature Cannot Be Verified"));
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature cannot be verified"));
             REQUIRE(r.integrityText.find(c.expectedSubstring) != std::string::npos);
             REQUIRE(r.integrityText.find("does not mean the signature is invalid") != std::string::npos);
+        }
+
+        // DocumentChangedOnDisk must stay CannotVerify even with stale trust/coverage fields.
+        {
+            BadgeInput changed = base;
+            changed.integrity = IntegrityStatus::DocumentChangedOnDisk;
+            changed.trust = SignerTrustStatus::TrustedSystemRoot;
+            const auto rChanged = deriveSignatureBadge(changed);
+            REQUIRE_EQ(rChanged.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(rChanged.badgeLabel, std::string("Signature cannot be verified"));
+            REQUIRE(rChanged.integrityText.find("Document changed on disk") != std::string::npos);
+            REQUIRE(rChanged.integrityText.find("reopen the document") != std::string::npos);
         }
 
         // NotEvaluated trust with Intact integrity must never yield green VerifiedOffline.
         BadgeInput intactNotEval = base;
         intactNotEval.trust = SignerTrustStatus::NotEvaluated;
         REQUIRE_EQ(deriveSignatureBadge(intactNotEval).badge, TopLevelBadge::CannotVerify);
+
+        // Unknown / out-of-range enum values must fall back to CannotVerify, NEVER red Invalid.
+        {
+            BadgeInput unkIntegrity = base;
+            unkIntegrity.integrity = static_cast<IntegrityStatus>(99);
+            const auto r = deriveSignatureBadge(unkIntegrity);
+            REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature cannot be verified"));
+        }
+        {
+            BadgeInput unkTrust = base;
+            unkTrust.trust = static_cast<SignerTrustStatus>(99);
+            const auto r = deriveSignatureBadge(unkTrust);
+            REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature cannot be verified"));
+        }
+        {
+            BadgeInput unkRev = base;
+            unkRev.revocation = static_cast<RevocationStatus>(99);
+            const auto r = deriveSignatureBadge(unkRev);
+            REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature cannot be verified"));
+        }
+        {
+            BadgeInput unkCov = base;
+            unkCov.coverage = static_cast<CoverageStatus>(99);
+            const auto r = deriveSignatureBadge(unkCov);
+            REQUIRE_EQ(r.badge, TopLevelBadge::CannotVerify);
+            REQUIRE_EQ(r.badgeLabel, std::string("Signature cannot be verified"));
+        }
     }
 
-    // 6e. Red invalid rows: provably broken integrity MUST override TrustedSystemRoot + WholeDocument.
+    // 6e. Red invalid rows: provably broken integrity MUST override TrustedSystemRoot + WholeDocument
+    // and unknown trust values; among certificate trust errors, ONLY CertSignatureInvalid is red.
     for (IntegrityStatus badIntegrity : {IntegrityStatus::InvalidDigest,
                                          IntegrityStatus::WrappingMismatch,
                                          IntegrityStatus::MalformedCms,
@@ -1066,12 +1123,21 @@ void testBadgeDerivation() {
         in.integrity = badIntegrity;
         const auto r = deriveSignatureBadge(in);
         REQUIRE_EQ(r.badge, TopLevelBadge::Invalid);
-        REQUIRE_EQ(r.badgeLabel, std::string("Invalid Signature"));
+        REQUIRE_EQ(r.badgeLabel, std::string("Signature invalid"));
     }
-    for (SignerTrustStatus badTrust : {SignerTrustStatus::InvalidKeyUsage, SignerTrustStatus::ChainError}) {
-        BadgeInput in = base;
-        in.trust = badTrust;
-        REQUIRE_EQ(deriveSignatureBadge(in).badge, TopLevelBadge::Invalid);
+    {
+        BadgeInput brokenWithUnknownTrust = base;
+        brokenWithUnknownTrust.integrity = IntegrityStatus::InvalidDigest;
+        brokenWithUnknownTrust.trust = static_cast<SignerTrustStatus>(99);
+        REQUIRE_EQ(deriveSignatureBadge(brokenWithUnknownTrust).badge, TopLevelBadge::Invalid);
+    }
+    {
+        BadgeInput badCertSig = base;
+        badCertSig.trust = SignerTrustStatus::CertSignatureInvalid;
+        const auto r = deriveSignatureBadge(badCertSig);
+        REQUIRE_EQ(r.badge, TopLevelBadge::Invalid);
+        REQUIRE_EQ(r.badgeLabel, std::string("Signature invalid"));
+        REQUIRE(r.trustText.find("cryptographically invalid") != std::string::npos);
     }
     {
         BadgeInput revoked = base;

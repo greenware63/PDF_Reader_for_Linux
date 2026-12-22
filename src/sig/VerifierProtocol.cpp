@@ -378,10 +378,10 @@ VerifierErrorCode decodeVerifierResponsePayload(const uint8_t* payload, size_t p
 
     if (errRaw > static_cast<uint16_t>(VerifierErrorCode::UnsupportedEncoding) ||
         derRaw > static_cast<uint16_t>(DerBoundsStatus::NonMinimalTagEncoding) ||
-        intRaw > static_cast<uint16_t>(IntegrityStatus::WeakKey) ||
-        trustRaw > static_cast<uint16_t>(SignerTrustStatus::NotEvaluated) ||
+        intRaw >= static_cast<uint16_t>(kIntegrityStatusCount) ||
+        trustRaw >= static_cast<uint16_t>(kSignerTrustStatusCount) ||
         reasonRaw > static_cast<uint16_t>(TrustFailureReason::WeakChain) ||
-        revRaw > static_cast<uint16_t>(RevocationStatus::CheckedEmbeddedRevoked) ||
+        revRaw >= static_cast<uint16_t>(kRevocationStatusCount) ||
         basisRaw > static_cast<uint16_t>(EvalTimeBasis::CurrentSystemTime) ||
         kindRaw > static_cast<uint16_t>(SigningTimeKind::None) ||
         tsRaw > static_cast<uint16_t>(TimestampStatus::UnsupportedAlgorithm)) {

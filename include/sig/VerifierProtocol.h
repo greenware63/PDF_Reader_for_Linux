@@ -10,8 +10,8 @@
 namespace pdf::sig {
 
 inline constexpr uint32_t kVerifierWireMagic = 0x50535631U;  // "PSV1"
-// v2 splits MalformedCms from UnsupportedEncoding and adds unverifiable/weak-key IntegrityStatus
-// values and SignerTrustStatus::NotEvaluated (T60).
+// v2 splits MalformedCms from UnsupportedEncoding, splits CertSignatureInvalid from ChainError,
+// and adds unverifiable/weak-key IntegrityStatus values and SignerTrustStatus::NotEvaluated (T60).
 inline constexpr uint16_t kVerifierProtocolVersion = 2;
 inline constexpr uint16_t kVerifierFrameKindRequest = 1;
 inline constexpr uint16_t kVerifierFrameKindResponse = 2;

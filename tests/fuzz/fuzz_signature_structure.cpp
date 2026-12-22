@@ -105,8 +105,8 @@ void fuzzOneInput(const uint8_t* data, size_t size) {
             const uint8_t b = data[(3 + i) % size];
             sigs[i].byteRangeValid = (b & 0x01U) != 0;
             sigs[i].signedEnd = (b & 0x02U) ? fileSize : (1ULL + ((static_cast<uint64_t>(b) * 13ULL) % fileSize));
-            sigs[i].integrity = static_cast<IntegrityStatus>((b >> 2) % 13);
-            sigs[i].trust = static_cast<SignerTrustStatus>((b >> 4) % 9);
+            sigs[i].integrity = static_cast<IntegrityStatus>((b >> 2) % kIntegrityStatusCount);
+            sigs[i].trust = static_cast<SignerTrustStatus>((b >> 4) % kSignerTrustStatusCount);
             sigs[i].signerDisplayName = "FuzzSigner";
         }
         const auto cov = analyzeDocumentCoverage(sigs, fileSize, totalCount);
@@ -128,10 +128,20 @@ void fuzzOneInput(const uint8_t* data, size_t size) {
                 std::abort();
             }
             if (bi.integrity == IntegrityStatus::DocumentChangedOnDisk &&
-                br.badge == TopLevelBadge::VerifiedOffline) {
-                std::cerr << "FUZZ INVARIANT VIOLATION: DocumentChangedOnDisk produced green badge\n";
+                br.badge != TopLevelBadge::CannotVerify) {
+                std::cerr << "FUZZ INVARIANT VIOLATION: DocumentChangedOnDisk must map to CannotVerify\n";
                 std::abort();
             }
+        }
+
+        // Also fuzz out-of-range enum fallback: must always fall back to CannotVerify, never red Invalid.
+        BadgeInput unk{};
+        unk.integrity = IntegrityStatus::Intact;
+        unk.trust = static_cast<SignerTrustStatus>(kSignerTrustStatusCount + (data[0] % 50));
+        unk.coverage = CoverageStatus::WholeDocument;
+        if (deriveSignatureBadge(unk).badge != TopLevelBadge::CannotVerify) {
+            std::cerr << "FUZZ INVARIANT VIOLATION: unknown trust enum did not fall back to CannotVerify\n";
+            std::abort();
         }
     }
 }

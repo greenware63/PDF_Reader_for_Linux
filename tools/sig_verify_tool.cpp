@@ -249,6 +249,7 @@ const char* trustName(SignerTrustStatus s) {
         case SignerTrustStatus::ChainError: return "ChainError";
         case SignerTrustStatus::WeakChain: return "WeakChain";
         case SignerTrustStatus::NotEvaluated: return "NotEvaluated";
+        case SignerTrustStatus::CertSignatureInvalid: return "CertSignatureInvalid";
     }
     return "Unknown";
 }

@@ -391,7 +391,7 @@ void mapCertVerifyError(int err, SignerTrustStatus& outTrust, TrustFailureReason
             outReason = TrustFailureReason::WrongKeyUsage;
             break;
         case X509_V_ERR_CERT_SIGNATURE_FAILURE:
-            outTrust = SignerTrustStatus::ChainError;
+            outTrust = SignerTrustStatus::CertSignatureInvalid;
             outReason = TrustFailureReason::CertSignatureInvalid;
             break;
         case X509_V_ERR_CA_KEY_TOO_SMALL:

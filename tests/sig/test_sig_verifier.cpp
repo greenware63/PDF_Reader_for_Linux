@@ -472,7 +472,7 @@ void testPromotedFixtureTable(const std::string& helperPath,
          IntegrityStatus::Intact, SignerTrustStatus::InvalidKeyUsage, TrustFailureReason::WrongKeyUsage,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
          kVerifierWarnOfflineNoRevocation, "RSA-2048",
-         TopLevelBadge::Invalid},
+         TopLevelBadge::ValidWithWarnings},
         {"09_sha1_sig.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
          IntegrityStatus::WeakSha1, SignerTrustStatus::TrustedSystemRoot, TrustFailureReason::Trusted,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
@@ -504,7 +504,7 @@ void testPromotedFixtureTable(const std::string& helperPath,
          kVerifierWarnOfflineNoRevocation, "RSA-2048",
          TopLevelBadge::VerifiedOffline},
         {"15_corrupted_cms.pdf", 1, false, VerifierErrorCode::Ok, DerBoundsStatus::Valid,
-         IntegrityStatus::Intact, SignerTrustStatus::ChainError, TrustFailureReason::CertSignatureInvalid,
+         IntegrityStatus::Intact, SignerTrustStatus::CertSignatureInvalid, TrustFailureReason::CertSignatureInvalid,
          EvalTimeBasis::CurrentSystemTime, TimestampStatus::None,
          kVerifierWarnOfflineNoRevocation, "RSA-2048",
          TopLevelBadge::Invalid},
@@ -810,6 +810,11 @@ void testSyntheticPolicyAndChainDepth(const std::string& helperPath) {
         REQUIRE_EQ(run.response.integrity, IntegrityStatus::Intact);
         REQUIRE_EQ(run.response.trust, SignerTrustStatus::ChainError);
         REQUIRE_EQ(run.response.trustReason, TrustFailureReason::ChainTooDeep);
+        BadgeInput bi{};
+        bi.integrity = run.response.integrity;
+        bi.trust = run.response.trust;
+        bi.coverage = CoverageStatus::WholeDocument;
+        REQUIRE_EQ(deriveSignatureBadge(bi).badge, TopLevelBadge::ValidWithWarnings);
     }
 
     // 2b. Legacy detached CMS without signedAttrs (CMS_NOATTR) -> UnsupportedLegacyCms.

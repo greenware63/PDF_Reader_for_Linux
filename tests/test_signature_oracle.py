@@ -237,11 +237,11 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "08_wrong_key_usage.pdf",
-        "ours": [("Ok", "Ok", "Intact", "WrongKeyUsage", "WholeDocument", "Invalid")],
+        "ours": [("Ok", "Ok", "Intact", "WrongKeyUsage", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "INTENTIONAL_DISAGREEMENT",
-        "reason": "pdfsig -nocert ignores key usage; both our explicit KU/EKU check and `openssl -CAfile` reject serverAuth/keyEncipherment-only cert.",
+        "reason": "pdfsig -nocert ignores key usage; both our explicit KU/EKU check and `openssl -CAfile` reject serverAuth/keyEncipherment-only cert (surfaced as amber warning, not red invalid).",
     },
     {
         "file": "09_sha1_sig.pdf",
