@@ -50,6 +50,7 @@ bool isRequestType(uint32_t type) {
         case ipc::MessageType::RemoveAnnotationRequest:
         case ipc::MessageType::SaveDocumentRequest:
         case ipc::MessageType::OrganizePagesRequest:
+        case ipc::MessageType::SignatureInfoRequest:
         case ipc::MessageType::SharedMemoryAck:
         case ipc::MessageType::WorkerControlRequest:
             return true;
@@ -134,6 +135,8 @@ WorkerServer::WorkerServer(const QString& serverName, QObject* parent)
             this, &WorkerServer::onDocumentSaveFailed, Qt::QueuedConnection);
     connect(&m_engineWorker, &pdf::RenderWorker::pagesOrganized,
             this, &WorkerServer::onPagesOrganized, Qt::QueuedConnection);
+    connect(&m_engineWorker, &pdf::RenderWorker::signatureInfoReady,
+            this, &WorkerServer::onSignatureInfoReady, Qt::QueuedConnection);
     connect(&m_engineWorker, &pdf::RenderWorker::idle,
             this, &WorkerServer::onIdle, Qt::QueuedConnection);
 }
@@ -855,6 +858,20 @@ void WorkerServer::dispatchMessage(ipc::MessageType type, const QByteArray& payl
             break;
         }
 
+        case ipc::MessageType::SignatureInfoRequest: {
+            ipc::SignatureInfoRequest req;
+            if (ipc::deserialize(payload, req)) {
+                m_engineWorker.requestSignatureInfo(req.documentId);
+            } else {
+                ipc::SignatureInfoResponse fail;
+                fail.documentId = 0;
+                fail.success = false;
+                fail.errorMessage = QStringLiteral("Malformed SignatureInfoRequest");
+                onSignatureInfoReady(fail);
+            }
+            break;
+        }
+
         case ipc::MessageType::RedactDocumentRequest: {
             ipc::RedactDocumentRequest req;
             if (ipc::deserialize(payload, req)) {
@@ -1334,6 +1351,18 @@ void WorkerServer::onPagesOrganized(int64_t documentId, const pdf::OrganizeResul
     res.outputPath = result.outputPath;
     res.errorMessage = errorMessage;
     sendPacket(ipc::MessageType::OrganizePagesResponse, ipc::serialize(res));
+}
+
+void WorkerServer::onSignatureInfoReady(const pdf::ipc::SignatureInfoResponse& response) {
+    QByteArray encoded = ipc::serialize(response);
+    if (encoded.isEmpty()) {
+        ipc::SignatureInfoResponse fail;
+        fail.documentId = response.documentId;
+        fail.success = false;
+        fail.errorMessage = QStringLiteral("SignatureInfoResponse failed wire validation");
+        encoded = ipc::serialize(fail);
+    }
+    sendPacket(ipc::MessageType::SignatureInfoResponse, encoded);
 }
 
 } // namespace pdf::worker

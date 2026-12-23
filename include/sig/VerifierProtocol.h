@@ -10,7 +10,9 @@
 namespace pdf::sig {
 
 inline constexpr uint32_t kVerifierWireMagic = 0x50535631U;  // "PSV1"
-inline constexpr uint16_t kVerifierProtocolVersion = 1;
+// v2 splits MalformedCms from UnsupportedEncoding, splits CertSignatureInvalid from ChainError,
+// and adds unverifiable/weak-key IntegrityStatus values and SignerTrustStatus::NotEvaluated (T60).
+inline constexpr uint16_t kVerifierProtocolVersion = 2;
 inline constexpr uint16_t kVerifierFrameKindRequest = 1;
 inline constexpr uint16_t kVerifierFrameKindResponse = 2;
 
@@ -49,6 +51,7 @@ enum class VerifierErrorCode : uint16_t {
     UnsupportedLegacyCms = 11,
     InternalError = 12,
     InvalidSignerInfoCount = 13,
+    UnsupportedEncoding = 14,
 };
 
 enum class TrustFailureReason : uint16_t {
@@ -84,6 +87,8 @@ inline constexpr uint32_t kVerifierWarnTimestampInvalid = 1U << 2U;
 inline constexpr uint32_t kVerifierWarnClaimedTimeIgnored = 1U << 3U;
 inline constexpr uint32_t kVerifierWarnOfflineNoRevocation = 1U << 4U;
 inline constexpr uint32_t kVerifierWarnUnsupportedLegacyNoSignedAttrs = 1U << 5U;
+inline constexpr uint32_t kVerifierWarnWeakKey = 1U << 6U;
+inline constexpr uint32_t kVerifierWarnWeakAlgorithm = 1U << 7U;
 
 struct VerifierRequest {
     bool hasEvalTime = false;
@@ -101,7 +106,7 @@ struct VerifierResponse {
     VerifierErrorCode errorCode = VerifierErrorCode::InternalError;
     DerBoundsStatus derBoundsStatus = DerBoundsStatus::Valid;
     IntegrityStatus integrity = IntegrityStatus::MalformedCms;
-    SignerTrustStatus trust = SignerTrustStatus::ChainError;
+    SignerTrustStatus trust = SignerTrustStatus::NotEvaluated;
     TrustFailureReason trustReason = TrustFailureReason::NotEvaluated;
     RevocationStatus revocation = RevocationStatus::NotCheckedOffline;
     EvalTimeBasis evalTimeBasis = EvalTimeBasis::CurrentSystemTime;

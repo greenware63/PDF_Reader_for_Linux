@@ -150,8 +150,14 @@ std::string digestNidLabel(int nid) {
     }
 }
 
+enum class KeyPolicyKind {
+    Allowed,
+    WeakKey,
+    Unsupported,
+};
+
 struct KeyPolicyResult {
-    bool allowed = false;
+    KeyPolicyKind kind = KeyPolicyKind::Unsupported;
     uint32_t bits = 0;
     std::string algorithmLabel;
     std::string rejectReason;
@@ -176,12 +182,17 @@ KeyPolicyResult checkPublicKeyPolicy(X509* cert) {
     if (baseId == EVP_PKEY_RSA || baseId == EVP_PKEY_RSA_PSS) {
         const std::string prefix = (baseId == EVP_PKEY_RSA_PSS) ? "RSA-PSS-" : "RSA-";
         res.algorithmLabel = prefix + std::to_string(res.bits);
+        if (bits <= 0) {
+            res.kind = KeyPolicyKind::Unsupported;
+            res.rejectReason = "Invalid RSA key length";
+            return res;
+        }
         if (bits < kMinRsaKeyBits) {
-            res.allowed = false;
+            res.kind = KeyPolicyKind::WeakKey;
             res.rejectReason = "RSA key smaller than 2048 bits (" + std::to_string(bits) + " bits)";
             return res;
         }
-        res.allowed = true;
+        res.kind = KeyPolicyKind::Allowed;
         return res;
     }
 
@@ -194,45 +205,55 @@ KeyPolicyResult checkPublicKeyPolicy(X509* cert) {
         const std::string curve = gotGroup ? std::string(groupName) : std::string{};
         if ((curve == "prime256v1" || curve == "P-256") && bits == 256) {
             res.algorithmLabel = "ECDSA-P256";
-            res.allowed = true;
+            res.kind = KeyPolicyKind::Allowed;
             return res;
         }
         if ((curve == "secp384r1" || curve == "P-384") && bits == 384) {
             res.algorithmLabel = "ECDSA-P384";
-            res.allowed = true;
+            res.kind = KeyPolicyKind::Allowed;
             return res;
         }
         res.algorithmLabel = "ECDSA-" + (curve.empty() ? std::to_string(bits) : curve);
-        res.allowed = false;
+        if (bits > 0 && bits < 256) {
+            res.kind = KeyPolicyKind::WeakKey;
+            res.rejectReason = "Weak EC curve: " + res.algorithmLabel;
+            return res;
+        }
+        res.kind = KeyPolicyKind::Unsupported;
         res.rejectReason = "Unsupported EC curve: " + res.algorithmLabel;
         return res;
     }
 
     const char* sn = OBJ_nid2sn(baseId);
     res.algorithmLabel = (sn != nullptr) ? std::string(sn) : std::string("unknown");
-    res.allowed = false;
+    res.kind = KeyPolicyKind::Unsupported;
     res.rejectReason = "Unsupported public key algorithm: " + res.algorithmLabel;
     return res;
 }
 
-bool isDigestPolicyAllowed(int digNid, bool& outWeakSha1, std::string& outRejectReason) {
-    outWeakSha1 = false;
+enum class DigestPolicyKind {
+    Allowed,
+    WeakSha1,
+    WeakMd5,
+    Unsupported,
+};
+
+DigestPolicyKind checkDigestPolicy(int digNid, std::string& outRejectReason) {
     if (digNid == NID_md5) {
-        outRejectReason = "Disallowed digest algorithm: MD5";
-        return false;
+        outRejectReason = "Weak digest algorithm (MD5) is not verified";
+        return DigestPolicyKind::WeakMd5;
     }
     if (digNid == NID_sha1) {
-        outWeakSha1 = true;
-        return true;
+        return DigestPolicyKind::WeakSha1;
     }
     if (digNid == NID_sha256 || digNid == NID_sha384 || digNid == NID_sha512) {
-        return true;
+        return DigestPolicyKind::Allowed;
     }
     outRejectReason = "Unsupported digest algorithm: " + digestNidLabel(digNid);
-    return false;
+    return DigestPolicyKind::Unsupported;
 }
 
-bool isSigAlgPolicyAllowed(int sigNid, bool& ioWeakSha1, std::string& outRejectReason) {
+DigestPolicyKind checkSigAlgPolicy(int sigNid, std::string& outRejectReason) {
     switch (sigNid) {
         case NID_rsaEncryption:
         case NID_rsassaPss:
@@ -242,19 +263,18 @@ bool isSigAlgPolicyAllowed(int sigNid, bool& ioWeakSha1, std::string& outRejectR
         case NID_ecdsa_with_SHA256:
         case NID_ecdsa_with_SHA384:
         case NID_ecdsa_with_SHA512:
-            return true;
+            return DigestPolicyKind::Allowed;
         case NID_sha1WithRSAEncryption:
         case NID_ecdsa_with_SHA1:
-            ioWeakSha1 = true;
-            return true;
+            return DigestPolicyKind::WeakSha1;
         case NID_md5WithRSAEncryption:
         case NID_md5WithRSA:
-            outRejectReason = "Disallowed signature algorithm: MD5";
-            return false;
+            outRejectReason = "Weak signature algorithm (MD5) is not verified";
+            return DigestPolicyKind::WeakMd5;
         default: {
             const char* sn = OBJ_nid2sn(sigNid);
             outRejectReason = std::string("Unsupported signature algorithm: ") + (sn ? sn : "unknown");
-            return false;
+            return DigestPolicyKind::Unsupported;
         }
     }
 }
@@ -371,7 +391,7 @@ void mapCertVerifyError(int err, SignerTrustStatus& outTrust, TrustFailureReason
             outReason = TrustFailureReason::WrongKeyUsage;
             break;
         case X509_V_ERR_CERT_SIGNATURE_FAILURE:
-            outTrust = SignerTrustStatus::ChainError;
+            outTrust = SignerTrustStatus::CertSignatureInvalid;
             outReason = TrustFailureReason::CertSignatureInvalid;
             break;
         case X509_V_ERR_CA_KEY_TOO_SMALL:
@@ -454,18 +474,22 @@ TimestampVerifyOutcome verifyRfc3161Timestamp(CMS_SignerInfo* si, X509_STORE* st
     X509_ALGOR* tsaSigAlg = nullptr;
     CMS_SignerInfo_get0_algs(tsaSi, nullptr, &tsaCert, &tsaDigAlg, &tsaSigAlg);
 
-    bool tsaWeakSha1 = false;
     std::string algReject;
     const int tsaDigNid = (tsaDigAlg && tsaDigAlg->algorithm) ? OBJ_obj2nid(tsaDigAlg->algorithm) : NID_undef;
     const int tsaSigNid = (tsaSigAlg && tsaSigAlg->algorithm) ? OBJ_obj2nid(tsaSigAlg->algorithm) : NID_undef;
     const KeyPolicyResult tsaKeyPol = checkPublicKeyPolicy(tsaCert);
-    if (!tsaKeyPol.allowed ||
-        !isDigestPolicyAllowed(tsaDigNid, tsaWeakSha1, algReject) ||
-        !isSigAlgPolicyAllowed(tsaSigNid, tsaWeakSha1, algReject)) {
+    const DigestPolicyKind tsaDigPol = checkDigestPolicy(tsaDigNid, algReject);
+    const DigestPolicyKind tsaSigPol =
+        (tsaDigPol == DigestPolicyKind::Allowed || tsaDigPol == DigestPolicyKind::WeakSha1)
+            ? checkSigAlgPolicy(tsaSigNid, algReject)
+            : DigestPolicyKind::Unsupported;
+    if (tsaKeyPol.kind != KeyPolicyKind::Allowed ||
+        (tsaDigPol != DigestPolicyKind::Allowed && tsaDigPol != DigestPolicyKind::WeakSha1) ||
+        (tsaSigPol != DigestPolicyKind::Allowed && tsaSigPol != DigestPolicyKind::WeakSha1)) {
         sk_X509_pop_free(tsCerts, X509_free);
         CMS_ContentInfo_free(tsCms);
         out.status = TimestampStatus::UnsupportedAlgorithm;
-        out.detail = !tsaKeyPol.allowed ? tsaKeyPol.rejectReason : algReject;
+        out.detail = (tsaKeyPol.kind != KeyPolicyKind::Allowed) ? tsaKeyPol.rejectReason : algReject;
         return out;
     }
 
@@ -530,9 +554,9 @@ TimestampVerifyOutcome verifyRfc3161Timestamp(CMS_SignerInfo* si, X509_STORE* st
     const ASN1_OCTET_STRING* impDigest = (imprint != nullptr) ? TS_MSG_IMPRINT_get_msg(imprint) : nullptr;
     const int impNid = (impAlg != nullptr && impAlg->algorithm != nullptr) ? OBJ_obj2nid(impAlg->algorithm) : NID_undef;
 
-    bool impWeak = false;
     std::string impReject;
-    if (!isDigestPolicyAllowed(impNid, impWeak, impReject)) {
+    const DigestPolicyKind impDigPol = checkDigestPolicy(impNid, impReject);
+    if (impDigPol != DigestPolicyKind::Allowed && impDigPol != DigestPolicyKind::WeakSha1) {
         TS_TST_INFO_free(tstInfo);
         BIO_free(tstBio);
         sk_X509_pop_free(tsCerts, X509_free);
@@ -616,6 +640,11 @@ TimestampVerifyOutcome verifyRfc3161Timestamp(CMS_SignerInfo* si, X509_STORE* st
 std::string verifierOpenSslVersionString() {
     const char* v = OpenSSL_version(OPENSSL_VERSION);
     return (v != nullptr) ? std::string(v) : std::string("unknown");
+}
+
+std::string verifierDefaultCaFilePath() {
+    const char* p = X509_get_default_cert_file();
+    return (p != nullptr) ? std::string(p) : std::string{};
 }
 
 bool warmupOpenSslForSandbox() {
@@ -703,7 +732,7 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
     resp.errorCode = VerifierErrorCode::Ok;
     resp.derBoundsStatus = DerBoundsStatus::Valid;
     resp.integrity = IntegrityStatus::MalformedCms;
-    resp.trust = SignerTrustStatus::ChainError;
+    resp.trust = SignerTrustStatus::NotEvaluated;
     resp.trustReason = TrustFailureReason::NotEvaluated;
     resp.revocation = RevocationStatus::NotCheckedOffline;
     resp.evalTimeBasis = EvalTimeBasis::CurrentSystemTime;
@@ -722,9 +751,15 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
     const DerBoundsResult derRes = scanDerBounds(request.cmsBytes.data(), request.cmsBytes.size());
     resp.derBoundsStatus = derRes.status;
     if (!derRes.ok()) {
-        resp.errorCode = VerifierErrorCode::DerBoundsRejected;
-        resp.integrity = IntegrityStatus::MalformedCms;
-        resp.diagnosticDetail = std::string("DER pre-parse rejected: ") + derBoundsStatusName(derRes.status);
+        resp.integrity = mapDerBoundsToIntegrity(derRes.status);
+        if (resp.integrity == IntegrityStatus::UnsupportedEncoding) {
+            resp.errorCode = VerifierErrorCode::UnsupportedEncoding;
+            resp.diagnosticDetail =
+                std::string("Unsupported non-DER (BER) encoding: ") + derBoundsStatusName(derRes.status);
+        } else {
+            resp.errorCode = VerifierErrorCode::DerBoundsRejected;
+            resp.diagnosticDetail = std::string("DER pre-parse rejected: ") + derBoundsStatusName(derRes.status);
+        }
         return resp;
     }
 
@@ -812,7 +847,7 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
         sk_X509_pop_free(certs, X509_free);
         CMS_ContentInfo_free(cms);
         resp.errorCode = VerifierErrorCode::UnsupportedLegacyCms;
-        resp.integrity = IntegrityStatus::UnsupportedAlgorithm;
+        resp.integrity = IntegrityStatus::UnsupportedLegacyCms;
         resp.warningFlags |= kVerifierWarnUnsupportedLegacyNoSignedAttrs;
         resp.diagnosticDetail = "Unsupported legacy detached CMS without signedAttrs";
         return resp;
@@ -832,18 +867,17 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
         }
     }
 
-    // 5. Algorithm policy enforcement (MD5 rejected, SHA-1 flagged weak, RSA >= 2048, ECDSA P-256/P-384).
-    bool weakSha1 = false;
-    std::string algRejectReason;
-    bool algAllowed = true;
-    if (!isDigestPolicyAllowed(digNid, weakSha1, algRejectReason)) {
-        algAllowed = false;
-    } else if (!keyPolicy.allowed) {
-        algAllowed = false;
-        algRejectReason = keyPolicy.rejectReason;
-    } else if (!isSigAlgPolicyAllowed(sigNid, weakSha1, algRejectReason)) {
-        algAllowed = false;
-    }
+    // 5. Algorithm policy enforcement:
+    //    - MD5: unverifiable (UI does not compute MD5 digests -> WeakAlgorithm / CannotVerify).
+    //    - Unsupported digest/sig/key (e.g. ECDSA P-521, DSA): UnsupportedAlgorithm / CannotVerify.
+    //    - Weak key (e.g. RSA-1024): verify digest and signature first; if intact -> WeakKey (amber),
+    //      otherwise -> InvalidDigest / InvalidContentType (red Invalid).
+    //    - SHA-1: verify digest and signature; if intact -> WeakSha1 (amber).
+    std::string digRejectReason;
+    std::string sigRejectReason;
+    const DigestPolicyKind digPol = checkDigestPolicy(digNid, digRejectReason);
+    const DigestPolicyKind sigPol = checkSigAlgPolicy(sigNid, sigRejectReason);
+    const bool weakSha1 = (digPol == DigestPolicyKind::WeakSha1 || sigPol == DigestPolicyKind::WeakSha1);
 
     if (weakSha1) {
         resp.warningFlags |= kVerifierWarnWeakSha1;
@@ -851,9 +885,19 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
 
     // 6. Verify signed content-type attribute (must equal id-data), messageDigest against
     //    caller-computed digest, and cryptographic signature over signedAttrs.
-    if (!algAllowed) {
+    if (digPol == DigestPolicyKind::WeakMd5 || sigPol == DigestPolicyKind::WeakMd5) {
+        resp.integrity = IntegrityStatus::WeakAlgorithm;
+        resp.warningFlags |= kVerifierWarnWeakAlgorithm;
+        resp.diagnosticDetail = capString(!digRejectReason.empty() ? digRejectReason : sigRejectReason);
+    } else if (digPol == DigestPolicyKind::Unsupported) {
         resp.integrity = IntegrityStatus::UnsupportedAlgorithm;
-        resp.diagnosticDetail = capString(algRejectReason);
+        resp.diagnosticDetail = capString(digRejectReason);
+    } else if (sigPol == DigestPolicyKind::Unsupported) {
+        resp.integrity = IntegrityStatus::UnsupportedAlgorithm;
+        resp.diagnosticDetail = capString(sigRejectReason);
+    } else if (keyPolicy.kind == KeyPolicyKind::Unsupported) {
+        resp.integrity = IntegrityStatus::UnsupportedAlgorithm;
+        resp.diagnosticDetail = capString(keyPolicy.rejectReason);
     } else {
         const auto* ctAttr = static_cast<const ASN1_OBJECT*>(
             CMS_signed_get0_data_by_OBJ(si, OBJ_nid2obj(NID_pkcs9_contentType), -3, V_ASN1_OBJECT));
@@ -901,6 +945,10 @@ VerifierResponse verifyCmsRequest(const VerifierRequest& request,
                 } else if (sigVerifyOk != 1) {
                     resp.integrity = IntegrityStatus::InvalidDigest;
                     resp.diagnosticDetail = "CMS SignerInfo cryptographic signature verification failed";
+                } else if (keyPolicy.kind == KeyPolicyKind::WeakKey) {
+                    resp.integrity = IntegrityStatus::WeakKey;
+                    resp.warningFlags |= kVerifierWarnWeakKey;
+                    resp.diagnosticDetail = capString(keyPolicy.rejectReason);
                 } else {
                     resp.integrity = weakSha1 ? IntegrityStatus::WeakSha1 : IntegrityStatus::Intact;
                 }

@@ -21,9 +21,10 @@ constexpr uint32_t IPC_MAGIC = 0x50444657; // 'PDFW'
 // v18 added validated PageGeometry records; v19 marks page-local error placeholders.
 // v20 adds persistent per-page rotate/crop mutations.
 // v21 carries mediaBoxUnresolved on PageGeometry and adds SetPageGeometryAction::Resolve.
+// v22 adds SignatureInfoRequest, SignatureInfoResponse, and WorkerOp::SignatureInfo (T60).
 // Bump this whenever a serialised layout changes: the frame-level version check is the only thing
 // that turns a wire mismatch into a clean rejection instead of silent garbage.
-constexpr uint32_t IPC_PROTOCOL_VERSION = 21;
+constexpr uint32_t IPC_PROTOCOL_VERSION = 22;
 constexpr uint32_t MAX_IPC_PAYLOAD_SIZE = 64 * 1024 * 1024;
 
 enum class WorkerOp : uint32_t {
@@ -37,7 +38,8 @@ enum class WorkerOp : uint32_t {
     Redact,
     Annotate,
     Save,
-    Organize
+    Organize,
+    SignatureInfo
 };
 
 enum class MessageType : uint32_t {
@@ -120,6 +122,10 @@ enum class MessageType : uint32_t {
     // Page Organization (M6)
     OrganizePagesRequest = 120,
     OrganizePagesResponse = 121,
+
+    // Digital Signatures (T60)
+    SignatureInfoRequest = 122,
+    SignatureInfoResponse = 123,
 
     // Error / Diagnostic
     WorkerError = 99

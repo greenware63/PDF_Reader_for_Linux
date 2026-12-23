@@ -51,6 +51,7 @@ public:
         std::function<void(uint64_t)> progressCallback = nullptr,
         const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& secondaryBuffers = {}) const override;
     int signatureCount() const override;
+    bool signatureInfo(int index, SignatureMetadata& out) const override;
     void close() override;
     bool isOpen() const override { return m_doc != nullptr; }
     DocumentError lastError() const override { return m_lastError; }

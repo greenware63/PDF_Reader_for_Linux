@@ -181,7 +181,7 @@ def run_openssl_cms_oracle(pdf_path: str, ca_bundle: str) -> list[tuple[str, str
 SYNTHETIC_EXPECTATIONS = [
     {
         "file": "01_valid.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -189,7 +189,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "02_tampered_content.pdf",
-        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["DIGEST_MISMATCH"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "AGREE",
@@ -197,7 +197,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "03_appended_incremental.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "ModifiedAfterSigning")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "ModifiedAfterSigning", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -205,7 +205,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "04_wrapping_mismatch.pdf",
-        "ours": [("MissingOpenDelimiter", "NotInvoked", "WrappingMismatch", "NotEvaluated", "UnverifiedByteRange")],
+        "ours": [("MissingOpenDelimiter", "NotInvoked", "WrappingMismatch", "NotEvaluated", "UnverifiedByteRange", "Invalid")],
         "pdfsig": ["VALID"],
         "ossl": [("BAD_GAP", "BAD_GAP")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -213,7 +213,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "05_expired_cert.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Expired", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Expired", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "AGREE",
@@ -221,7 +221,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "06_not_yet_valid_cert.pdf",
-        "ours": [("Ok", "Ok", "Intact", "NotYetValid", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "NotYetValid", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "AGREE",
@@ -229,7 +229,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "07_self_signed.pdf",
-        "ours": [("Ok", "Ok", "Intact", "SelfSigned", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "SelfSigned", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "AGREE",
@@ -237,15 +237,15 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "08_wrong_key_usage.pdf",
-        "ours": [("Ok", "Ok", "Intact", "WrongKeyUsage", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "WrongKeyUsage", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "INTENTIONAL_DISAGREEMENT",
-        "reason": "pdfsig -nocert ignores key usage; both our explicit KU/EKU check and `openssl -CAfile` reject serverAuth/keyEncipherment-only cert.",
+        "reason": "pdfsig -nocert ignores key usage; both our explicit KU/EKU check and `openssl -CAfile` reject serverAuth/keyEncipherment-only cert (surfaced as amber warning, not red invalid).",
     },
     {
         "file": "09_sha1_sig.pdf",
-        "ours": [("Ok", "Ok", "WeakSha1", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "WeakSha1", "Trusted", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -253,23 +253,23 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "10_md5_sig.pdf",
-        "ours": [("Ok", "Ok", "UnsupportedAlgorithm", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "WeakAlgorithm", "Trusted", "WholeDocument", "CannotVerify")],
         "pdfsig": ["DIGEST_MISMATCH"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
-        "reason": "openssl cms -verify accepts MD5; our policy rejects MD5 as UnsupportedAlgorithm (red Invalid).",
+        "reason": "openssl cms -verify accepts MD5; UI does not compute MD5 digests, so our policy reports WeakAlgorithm with neutral CannotVerify badge.",
     },
     {
         "file": "11_unsupported_rsa1024.pdf",
-        "ours": [("Ok", "Ok", "UnsupportedAlgorithm", "WeakChain", "WholeDocument")],
+        "ours": [("Ok", "Ok", "WeakKey", "WeakChain", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
-        "reason": "pdfsig and default openssl cms accept RSA-1024; our policy rejects <2048-bit RSA as UnsupportedAlgorithm and auth_level=2 flags WeakChain.",
+        "reason": "pdfsig and default openssl cms accept RSA-1024 without warning; our verifier confirms intact digest/signature and flags WeakKey + WeakChain (amber ValidWithWarnings).",
     },
     {
         "file": "12_rfc3161_timestamped.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -278,8 +278,8 @@ SYNTHETIC_EXPECTATIONS = [
     {
         "file": "13_two_sequential_sigs.pdf",
         "ours": [
-            ("Ok", "Ok", "Intact", "Trusted", "ExtendedByLaterTrustedSignature"),
-            ("Ok", "Ok", "Intact", "Trusted", "WholeDocument"),
+            ("Ok", "Ok", "Intact", "Trusted", "ExtendedByLaterTrustedSignature", "VerifiedOffline"),
+            ("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline"),
         ],
         "pdfsig": ["VALID", "VALID"],
         "ossl": [("PASS", "PASS"), ("PASS", "PASS")],
@@ -288,7 +288,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "14_docmdp_cert_p1.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -296,7 +296,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "15_corrupted_cms.pdf",
-        "ours": [("Ok", "Ok", "Intact", "CertSignatureInvalid", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "CertSignatureInvalid", "WholeDocument", "Invalid")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "FAIL")],
         "relation": "AGREE",
@@ -304,7 +304,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "16_truncated_cms.pdf",
-        "ours": [("Ok", "DerBoundsRejected", "MalformedCms", "NotEvaluated", "WholeDocument")],
+        "ours": [("Ok", "DerBoundsRejected", "MalformedCms", "NotEvaluated", "WholeDocument", "Invalid")],
         "pdfsig": ["FAIL"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "AGREE",
@@ -312,7 +312,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "17_corrupted_signerinfo_sig.pdf",
-        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["INVALID"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "AGREE",
@@ -320,7 +320,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "18_corrupted_signed_attrs.pdf",
-        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["INVALID"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "AGREE",
@@ -328,7 +328,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "19_corrupted_msg_digest_attr.pdf",
-        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidDigest", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["DIGEST_MISMATCH"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "AGREE",
@@ -336,7 +336,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "20_weak_chain_rsa1024_ca.pdf",
-        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -344,7 +344,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "21_weak_chain_sha1_ca.pdf",
-        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -352,7 +352,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "22_weak_chain_md5_ca.pdf",
-        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "WeakChain", "WholeDocument", "ValidWithWarnings")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -360,7 +360,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "23_two_signer_infos.pdf",
-        "ours": [("Ok", "InvalidSignerInfoCount", "MalformedCms", "NotEvaluated", "WholeDocument")],
+        "ours": [("Ok", "InvalidSignerInfoCount", "MalformedCms", "NotEvaluated", "WholeDocument", "Invalid")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -368,7 +368,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "24_missing_content_type.pdf",
-        "ours": [("Ok", "Ok", "InvalidContentType", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidContentType", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["VALID"],
         "ossl": [("FAIL", "FAIL")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -376,7 +376,7 @@ SYNTHETIC_EXPECTATIONS = [
     },
     {
         "file": "25_wrong_content_type.pdf",
-        "ours": [("Ok", "Ok", "InvalidContentType", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "InvalidContentType", "Trusted", "WholeDocument", "Invalid")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
@@ -387,7 +387,7 @@ SYNTHETIC_EXPECTATIONS = [
 REAL_WORLD_EXPECTATIONS = [
     {
         "file": "rw_01_pyhanko_pkcs7_rsa2048.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -395,7 +395,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_02_pyhanko_cades_ecdsa_p256.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -403,7 +403,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_03_pyhanko_sha384_lf_tail.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -411,7 +411,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_04_endesive_pkcs7_rsa2048.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -419,7 +419,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_05_endesive_pkcs7_sha512.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -427,7 +427,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_06_pdfbox_bc_der_rsa2048.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -435,7 +435,7 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_07_pdfbox_bc_der_ecdsa_p256.pdf",
-        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument")],
+        "ours": [("Ok", "Ok", "Intact", "Trusted", "WholeDocument", "VerifiedOffline")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "AGREE",
@@ -443,11 +443,11 @@ REAL_WORLD_EXPECTATIONS = [
     },
     {
         "file": "rw_08_pdfbox_bc_default_ber.pdf",
-        "ours": [("IndefiniteLengthUnsupported", "NotInvoked", "MalformedCms", "NotEvaluated", "UnverifiedByteRange")],
+        "ours": [("IndefiniteLengthUnsupported", "NotInvoked", "UnsupportedEncoding", "NotEvaluated", "WholeDocument", "CannotVerify")],
         "pdfsig": ["VALID"],
         "ossl": [("PASS", "PASS")],
         "relation": "INTENTIONAL_DISAGREEMENT",
-        "reason": "BouncyCastle default getEncoded() emits BER indefinite-length (0x30 0x80); pdfsig and openssl accept BER, whereas our fail-closed strict DER scanner intentionally rejects it.",
+        "reason": "BouncyCastle default getEncoded() emits BER indefinite-length (0x30 0x80); pdfsig and openssl accept BER, whereas our strict DER gate reports UnsupportedEncoding with neutral CannotVerify badge (not red Invalid).",
     },
 ]
 
@@ -471,6 +471,7 @@ def check_suite(label: str, directory: str, expectations: list[dict], tool_path:
                 s["integrity"],
                 s["trust_reason"],
                 s["coverage"],
+                s["badge"],
             )
             for s in our_json["signatures"]
         ]
@@ -491,7 +492,7 @@ def check_suite(label: str, directory: str, expectations: list[dict], tool_path:
             )
 
         print(
-            f"  {row['file']:36s} | {row['relation']:24s} | ours={our_tuples[0][2]}/{our_tuples[0][3]} | "
+            f"  {row['file']:36s} | {row['relation']:24s} | ours={our_tuples[0][2]}/{our_tuples[0][3]}/{our_tuples[0][5]} | "
             f"pdfsig={pdfsig_res[0]} | ossl={ossl_res[0][0]}/{ossl_res[0][1]}"
         )
 

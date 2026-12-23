@@ -4326,8 +4326,8 @@ int main(int argc, char* argv[]) {
     // --- TEST 44: Page Organization over IPC (protocol v20) ---
     std::cout << "[TEST 44] Testing OrganizePages over IPC (round-trip, guards, descriptor hygiene, malformed, watchdog)..." << std::endl;
     {
-        if (pdf::ipc::IPC_PROTOCOL_VERSION != 21) {
-            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 21" << std::endl;
+        if (pdf::ipc::IPC_PROTOCOL_VERSION != 22) {
+            std::cerr << "[FAIL] 44: IPC_PROTOCOL_VERSION must be 22" << std::endl;
             return 1;
         }
 

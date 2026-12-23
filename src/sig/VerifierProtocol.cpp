@@ -135,7 +135,7 @@ VerifierResponse makeVerifierErrorResponse(VerifierErrorCode code, const std::st
     resp.errorCode = code;
     resp.derBoundsStatus = DerBoundsStatus::Valid;
     resp.integrity = IntegrityStatus::MalformedCms;
-    resp.trust = SignerTrustStatus::ChainError;
+    resp.trust = SignerTrustStatus::NotEvaluated;
     resp.trustReason = TrustFailureReason::NotEvaluated;
     resp.revocation = RevocationStatus::NotCheckedOffline;
     resp.evalTimeBasis = EvalTimeBasis::CurrentSystemTime;
@@ -376,12 +376,12 @@ VerifierErrorCode decodeVerifierResponsePayload(const uint8_t* payload, size_t p
         return VerifierErrorCode::MalformedFrame;
     }
 
-    if (errRaw > static_cast<uint16_t>(VerifierErrorCode::InvalidSignerInfoCount) ||
+    if (errRaw > static_cast<uint16_t>(VerifierErrorCode::UnsupportedEncoding) ||
         derRaw > static_cast<uint16_t>(DerBoundsStatus::NonMinimalTagEncoding) ||
-        intRaw > static_cast<uint16_t>(IntegrityStatus::InvalidContentType) ||
-        trustRaw > static_cast<uint16_t>(SignerTrustStatus::WeakChain) ||
+        intRaw >= static_cast<uint16_t>(kIntegrityStatusCount) ||
+        trustRaw >= static_cast<uint16_t>(kSignerTrustStatusCount) ||
         reasonRaw > static_cast<uint16_t>(TrustFailureReason::WeakChain) ||
-        revRaw > static_cast<uint16_t>(RevocationStatus::CheckedEmbeddedRevoked) ||
+        revRaw >= static_cast<uint16_t>(kRevocationStatusCount) ||
         basisRaw > static_cast<uint16_t>(EvalTimeBasis::CurrentSystemTime) ||
         kindRaw > static_cast<uint16_t>(SigningTimeKind::None) ||
         tsRaw > static_cast<uint16_t>(TimestampStatus::UnsupportedAlgorithm)) {

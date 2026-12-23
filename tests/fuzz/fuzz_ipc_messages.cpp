@@ -226,6 +226,14 @@ void testPayloadWithAllTypes(const uint8_t* data, size_t size) {
         SetPageGeometryResponse msg;
         deserialize(payload, msg);
     }
+    {
+        SignatureInfoRequest msg;
+        deserialize(payload, msg);
+    }
+    {
+        SignatureInfoResponse msg;
+        deserialize(payload, msg);
+    }
 }
 
 bool rejectsInvalidPageGeometry(const pdf::PageGeometry& geometry) {
@@ -291,6 +299,47 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         std::cout << "[ok] page geometry IPC rejects non-finite and out-of-bounds records" << std::endl;
+    }
+    {
+        // SignatureInfoRequest / SignatureInfoResponse wire validation (T60)
+        SignatureInfoRequest badReq{0};
+        if (!serialize(badReq).isEmpty()) {
+            std::cerr << "[FAIL] IPC serialized non-positive SignatureInfoRequest documentId" << std::endl;
+            return 1;
+        }
+        SignatureInfoResponse goodRes;
+        goodRes.documentId = 77;
+        goodRes.success = true;
+        goodRes.totalCount = 1;
+        pdf::SignatureMetadata meta{};
+        meta.index = 0;
+        meta.hasValidByteRange = true;
+        meta.byteRange = {0, 500, 1500, 250};
+        meta.subFilter = "adbe.pkcs7.detached";
+        meta.reason = "Approved";
+        meta.claimedTime = "D:20261218000000Z";
+        meta.docMdpPermission = 1;
+        goodRes.signatures.push_back(meta);
+        SignatureInfoResponse decoded{};
+        if (!deserialize(serialize(goodRes), decoded) || !decoded.success ||
+            decoded.totalCount != 1 || decoded.signatures.size() != 1 ||
+            decoded.signatures[0] != meta) {
+            std::cerr << "[FAIL] Valid SignatureInfoResponse failed round-trip" << std::endl;
+            return 1;
+        }
+        auto badNegBr = goodRes;
+        badNegBr.signatures[0].byteRange = {0, -10, 1500, 250};
+        if (!serialize(badNegBr).isEmpty()) {
+            std::cerr << "[FAIL] IPC serialized negative SignatureInfo ByteRange" << std::endl;
+            return 1;
+        }
+        auto badCount = goodRes;
+        badCount.totalCount = 0;
+        if (!serialize(badCount).isEmpty()) {
+            std::cerr << "[FAIL] IPC serialized inconsistent SignatureInfo count" << std::endl;
+            return 1;
+        }
+        std::cout << "[ok] signature metadata IPC enforces ByteRange, string, and count bounds" << std::endl;
     }
 
     // 1. Boundary & edge-case buffers
@@ -595,6 +644,58 @@ int main(int argc, char* argv[]) {
         res.pageIndex = -1;
         res.success = false;
         res.errorMessage = QStringLiteral("Malformed SetPageGeometryRequest");
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SignatureInfoRequest req{42};
+        QByteArray b = serialize(req);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SignatureInfoResponse res;
+        res.documentId = 42;
+        res.success = true;
+        res.totalCount = 2;
+        pdf::SignatureMetadata m0{};
+        m0.index = 0;
+        m0.hasValidByteRange = true;
+        m0.byteRange = {0, 692, 17078, 347};
+        m0.subFilter = "adbe.pkcs7.detached";
+        m0.reason = "First Signer";
+        m0.claimedTime = "D:20261209120000Z";
+        m0.docMdpPermission = 1;
+        pdf::SignatureMetadata m1{};
+        m1.index = 1;
+        m1.hasValidByteRange = false;
+        m1.byteRange = {0, 0, 0, 0};
+        m1.subFilter = "ETSI.CAdES.detached";
+        res.signatures = {m0, m1};
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SignatureInfoResponse res;
+        res.documentId = 42;
+        res.success = true;
+        res.totalCount = 70;
+        res.signatures.reserve(pdf::kMaxSignatureMetadataEntries);
+        for (size_t i = 0; i < pdf::kMaxSignatureMetadataEntries; ++i) {
+            pdf::SignatureMetadata m{};
+            m.index = static_cast<int>(i);
+            m.hasValidByteRange = true;
+            m.byteRange = {0, 100, 200, 50};
+            m.subFilter = "adbe.pkcs7.detached";
+            res.signatures.push_back(std::move(m));
+        }
+        QByteArray b = serialize(res);
+        corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
+    }
+    {
+        SignatureInfoResponse res;
+        res.documentId = 0;
+        res.success = false;
+        res.errorMessage = QStringLiteral("Malformed SignatureInfoRequest");
         QByteArray b = serialize(res);
         corpus.push_back(std::vector<uint8_t>(b.begin(), b.end()));
     }

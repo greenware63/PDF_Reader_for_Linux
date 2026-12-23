@@ -143,7 +143,13 @@ enum class IntegrityStatus {
     WeakSha1,
     DocumentChangedOnDisk,
     InvalidContentType,
+    UnsupportedEncoding,
+    UnsupportedLegacyCms,
+    UnsupportedSubFilter,
+    WeakAlgorithm,
+    WeakKey,
 };
+inline constexpr size_t kIntegrityStatusCount = 13;
 
 enum class SignerTrustStatus {
     TrustedSystemRoot,
@@ -154,13 +160,17 @@ enum class SignerTrustStatus {
     InvalidKeyUsage,
     ChainError,
     WeakChain,
+    NotEvaluated,
+    CertSignatureInvalid,
 };
+inline constexpr size_t kSignerTrustStatusCount = 10;
 
 enum class RevocationStatus {
     NotCheckedOffline,
     CheckedEmbeddedGood,
     CheckedEmbeddedRevoked,
 };
+inline constexpr size_t kRevocationStatusCount = 3;
 
 enum class SigningTimeKind {
     VerifiedTimestamp,
@@ -181,11 +191,14 @@ enum class CoverageStatus {
     ModifiedAfterSigning,
     UnverifiedByteRange,
 };
+inline constexpr size_t kCoverageStatusCount = 5;
 
 enum class TopLevelBadge {
     VerifiedOffline,
     ValidWithWarnings,
+    CannotVerify,
     Invalid,
 };
+inline constexpr size_t kTopLevelBadgeCount = 4;
 
 }  // namespace pdf::sig

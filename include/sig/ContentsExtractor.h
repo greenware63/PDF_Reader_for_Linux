@@ -25,4 +25,10 @@ ContentsExtractResult extractContentsFromGap(IPositionalReader& reader,
                                              const ByteRange& br,
                                              uint64_t fileSize);
 
+// Maps a ContentsExtractStatus failure to IntegrityStatus:
+//   - IndefiniteLengthUnsupported -> UnsupportedEncoding (unverifiable BER, not red Invalid)
+//   - EmptyContents / DecodedSizeExceedsLimit / DerHeaderInvalid / DerDeclaredLengthExceedsBuffer -> MalformedCms
+//   - ByteRange / delimiter / hex / trailing-padding violations -> WrappingMismatch
+IntegrityStatus mapExtractFailureToIntegrity(ContentsExtractStatus status) noexcept;
+
 }  // namespace pdf::sig

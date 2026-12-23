@@ -148,6 +148,7 @@ add_library(pdf_sig_structure STATIC
     include/sig/DigestSession.h
     include/sig/CoverageAnalyzer.h
     include/sig/BadgeDerivation.h
+    include/sig/CaBundleDiscovery.h
     include/sig/VerifierProtocol.h
     src/sig/ByteRangeValidator.cpp
     src/sig/ContentsExtractor.cpp
@@ -155,6 +156,7 @@ add_library(pdf_sig_structure STATIC
     src/sig/DigestSession.cpp
     src/sig/CoverageAnalyzer.cpp
     src/sig/BadgeDerivation.cpp
+    src/sig/CaBundleDiscovery.cpp
     src/sig/VerifierProtocol.cpp
 )
 
@@ -242,6 +244,7 @@ add_library(pdf_engine STATIC
     include/engine/PageText.h
     include/engine/SearchTypes.h
     include/engine/OutlineTypes.h
+    include/engine/SignatureMetadata.h
     include/engine/RenderWorker.h
     src/engine/SearchText.h
     src/engine/SearchText.cpp
@@ -873,6 +876,26 @@ target_link_libraries(fuzz_signature_structure PRIVATE
     pdf_sig_structure
 )
 
+# Worker signature metadata engine & IPC test suite (T60)
+add_executable(test_sig_metadata_ipc
+    tests/sig/test_sig_metadata_ipc.cpp
+)
+if(ENABLE_TEST_HOOKS)
+    target_compile_definitions(test_sig_metadata_ipc PRIVATE PDF_WORKER_TEST_HOOKS=1)
+endif()
+target_include_directories(test_sig_metadata_ipc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_sig_metadata_ipc PRIVATE
+    pdf_engine
+    pdf_ipc
+    pdf_sig_structure
+    Qt6::Core
+    Qt6::Network
+)
+add_dependencies(test_sig_metadata_ipc pdf_worker)
+
 if(UNIX)
     # Sandboxed signature verifier integration, fixture, hardening, sandbox, and timeout suite (T58)
     add_executable(test_sig_verifier
@@ -1032,6 +1055,14 @@ add_test(
     COMMAND fuzz_signature_structure "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
 )
 
+add_test(
+    NAME SignatureMetadataIpcTestSuite
+    COMMAND test_sig_metadata_ipc
+            "$<TARGET_FILE:pdf_worker>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+            "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
+)
+
 if(UNIX)
     add_test(
         NAME SigVerifierTestSuite
@@ -1106,6 +1137,9 @@ if(WIN32)
     set_tests_properties(SignatureStructureFuzzTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${COMPILER_BIN_DIR}"
     )
+    set_tests_properties(SignatureMetadataIpcTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
+    )
 endif()
 
 # Scoped workaround specifically for Windows MinGW GCC >= 15 toolchain (CWG 2387 bug in Qt 6.7.2 qcomparehelpers.h)
@@ -1121,6 +1155,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
     target_link_options(test_redaction_rotation PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_page_geometry PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(test_viewer_characterization PRIVATE -Wl,--allow-multiple-definition)
+    target_link_options(test_sig_metadata_ipc PRIVATE -Wl,--allow-multiple-definition)
     target_link_options(capture_screenshots PRIVATE -Wl,--allow-multiple-definition)
 endif()
 
@@ -1168,6 +1203,12 @@ if(WIN32)
             "$<TARGET_FILE_DIR:pdf_worker>"
         COMMENT "Deploying pdfium.dll next to pdf_worker"
     )
+    add_custom_command(TARGET test_sig_metadata_ipc POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${pdfium_binaries_SOURCE_DIR}/bin/pdfium.dll"
+            "$<TARGET_FILE_DIR:test_sig_metadata_ipc>"
+        COMMENT "Deploying pdfium.dll next to test_sig_metadata_ipc"
+    )
 elseif(UNIX AND NOT APPLE)
     set_target_properties(test_render PROPERTIES
         BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
@@ -1194,6 +1235,10 @@ elseif(UNIX AND NOT APPLE)
         INSTALL_RPATH "$ORIGIN/../lib"
     )
     set_target_properties(pdf_worker PROPERTIES
+        BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
+        INSTALL_RPATH "$ORIGIN/../lib"
+    )
+    set_target_properties(test_sig_metadata_ipc PROPERTIES
         BUILD_RPATH "${pdfium_binaries_SOURCE_DIR}/lib"
         INSTALL_RPATH "$ORIGIN/../lib"
     )

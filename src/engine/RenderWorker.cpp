@@ -200,6 +200,7 @@ RenderWorker::RenderWorker(QObject* parent)
     qRegisterMetaType<pdf::OutlineItem>("pdf::OutlineItem");
     qRegisterMetaType<std::vector<pdf::OutlineItem>>("std::vector<pdf::OutlineItem>");
     qRegisterMetaType<pdf::ipc::RedactDocumentResponse>("pdf::ipc::RedactDocumentResponse");
+    qRegisterMetaType<pdf::ipc::SignatureInfoResponse>("pdf::ipc::SignatureInfoResponse");
 
     m_thread = std::thread(&RenderWorker::workerLoop, this);
 }
@@ -1505,6 +1506,59 @@ void RenderWorker::requestOrganizePages(int64_t documentId, int writeFd,
             }
         }
         Q_EMIT pagesOrganized(documentId, res, errMsg);
+    }});
+    m_cv.notify_one();
+}
+
+void RenderWorker::requestSignatureInfo(int64_t documentId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_running.load() || documentId <= 0 || documentId != m_activeDocumentId.load()) {
+        ipc::SignatureInfoResponse fail;
+        fail.documentId = documentId;
+        fail.success = false;
+        fail.errorMessage = QStringLiteral("Worker not running or document ID mismatch");
+        Q_EMIT signatureInfoReady(fail);
+        return;
+    }
+
+    m_controlQueue.push_back({[this, documentId]() {
+        ipc::SignatureInfoResponse resp;
+        resp.documentId = documentId;
+        if (!m_running.load() || documentId <= 0 || documentId != m_activeDocumentId.load() || !m_workerDocument) {
+            resp.success = false;
+            resp.errorMessage = QStringLiteral("Document is not open or document ID mismatch");
+            Q_EMIT signatureInfoReady(resp);
+            return;
+        }
+
+        noteProgress(ipc::WorkerOp::SignatureInfo);
+        struct SigInfoGuard {
+            RenderWorker* w;
+            ~SigInfoGuard() { w->noteProgress(ipc::WorkerOp::Idle); }
+        } guard{this};
+
+        const int rawCount = m_workerDocument->signatureCount();
+        if (rawCount < 0) {
+            resp.success = false;
+            resp.errorMessage = QStringLiteral("Failed to read signature count");
+            Q_EMIT signatureInfoReady(resp);
+            return;
+        }
+
+        resp.totalCount = rawCount;
+        const int capped = std::min<int>(rawCount, static_cast<int>(kMaxSignatureMetadataEntries));
+        resp.signatures.reserve(static_cast<size_t>(capped));
+        for (int i = 0; i < capped; ++i) {
+            SignatureMetadata meta{};
+            if (!m_workerDocument->signatureInfo(i, meta)) {
+                meta = SignatureMetadata{};
+                meta.index = i;
+                meta.hasValidByteRange = false;
+            }
+            resp.signatures.push_back(std::move(meta));
+        }
+        resp.success = true;
+        Q_EMIT signatureInfoReady(resp);
     }});
     m_cv.notify_one();
 }

@@ -58,4 +58,9 @@ VerifierRunResult runSigVerifierRawFrame(const VerifierRunOptions& options,
                                          const std::vector<uint8_t>& rawFrame,
                                          const std::vector<int>& fdsToSend = {});
 
+// Spawns `pdf_sig_verifier --default-ca-path` under a bounded wall-clock timeout and returns
+// OpenSSL's compiled-in default CA certificate file path (empty string on failure/timeout).
+std::string queryVerifierDefaultCaPath(const std::string& helperPath,
+                                       int timeoutMs = 2000);
+
 }  // namespace pdf::sig

@@ -60,6 +60,7 @@ bool isKnownMessageType(uint32_t type) {
         case MessageType::RemoveAnnotationResponse:
         case MessageType::SaveDocumentResponse:
         case MessageType::OrganizePagesResponse:
+        case MessageType::SignatureInfoResponse:
         case MessageType::WorkerError:
         case MessageType::WorkerControlResponse:
             return true;
@@ -845,6 +846,77 @@ SetPageGeometryResponse WorkerClient::setPageGeometrySync(
     disconnect(workerFailConn);
     if (!result.success && result.errorMessage.isEmpty()) {
         result.errorMessage = QStringLiteral("Timed out waiting for page geometry response");
+    }
+    return result;
+}
+
+void WorkerClient::requestSignatureInfo(int64_t documentId) {
+    if (m_stopping || m_failureReported) {
+        SignatureInfoResponse fail;
+        fail.documentId = documentId;
+        fail.success = false;
+        fail.errorMessage = tr("Worker is stopped or failed.");
+        Q_EMIT signatureInfoReady(fail);
+        return;
+    }
+    const QByteArray payload = serialize(SignatureInfoRequest{documentId});
+    if (payload.isEmpty()) {
+        SignatureInfoResponse fail;
+        fail.documentId = documentId;
+        fail.success = false;
+        fail.errorMessage = tr("Invalid signature info request.");
+        Q_EMIT signatureInfoReady(fail);
+        return;
+    }
+    sendMessage(MessageType::SignatureInfoRequest, payload);
+}
+
+SignatureInfoResponse WorkerClient::signatureInfoSync(int64_t documentId, int timeoutMs) {
+    SignatureInfoResponse result;
+    result.documentId = documentId;
+    result.success = false;
+
+    if (documentId <= 0) {
+        result.errorMessage = tr("Invalid document ID.");
+        return result;
+    }
+    if (!ensureConnected()) {
+        result.errorMessage = tr("Worker connection unavailable.");
+        return result;
+    }
+
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    bool received = false;
+
+    const auto readyConn = connect(this, &WorkerClient::signatureInfoReady, &loop,
+        [&](const SignatureInfoResponse& response) {
+            if (response.documentId == documentId || response.documentId == 0) {
+                result = response;
+                received = true;
+                loop.quit();
+            }
+        });
+    const auto workerFailConn = connect(this, &WorkerClient::workerFailed, &loop,
+        [&](const QString& error) {
+            result.success = false;
+            result.errorMessage = error;
+            loop.quit();
+        });
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+
+    requestSignatureInfo(documentId);
+    if (!received && !m_failureReported) {
+        timeout.start(timeoutMs);
+        loop.exec();
+    }
+
+    disconnect(readyConn);
+    disconnect(workerFailConn);
+
+    if (!received && result.errorMessage.isEmpty()) {
+        result.errorMessage = tr("Timed out waiting for signature info response from worker.");
     }
     return result;
 }
@@ -2007,6 +2079,20 @@ void WorkerClient::dispatchMessage(MessageType type, const QByteArray& payload) 
                 Q_EMIT pagesOrganized(response);
             } else {
                 Q_EMIT organizePagesFailed(0, tr("Failed to deserialize OrganizePagesResponse."));
+            }
+            break;
+        }
+
+        case MessageType::SignatureInfoResponse: {
+            SignatureInfoResponse response;
+            if (deserialize(payload, response)) {
+                Q_EMIT signatureInfoReady(response);
+            } else {
+                SignatureInfoResponse bad;
+                bad.documentId = 0;
+                bad.success = false;
+                bad.errorMessage = tr("Failed to deserialize SignatureInfoResponse.");
+                Q_EMIT signatureInfoReady(bad);
             }
             break;
         }

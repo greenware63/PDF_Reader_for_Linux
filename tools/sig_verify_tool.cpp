@@ -196,6 +196,7 @@ const char* errorCodeName(VerifierErrorCode c) {
         case VerifierErrorCode::UnsupportedLegacyCms: return "UnsupportedLegacyCms";
         case VerifierErrorCode::InternalError: return "InternalError";
         case VerifierErrorCode::InvalidSignerInfoCount: return "InvalidSignerInfoCount";
+        case VerifierErrorCode::UnsupportedEncoding: return "UnsupportedEncoding";
     }
     return "Unknown";
 }
@@ -228,6 +229,11 @@ const char* integrityName(IntegrityStatus s) {
         case IntegrityStatus::WeakSha1: return "WeakSha1";
         case IntegrityStatus::DocumentChangedOnDisk: return "DocumentChangedOnDisk";
         case IntegrityStatus::InvalidContentType: return "InvalidContentType";
+        case IntegrityStatus::UnsupportedEncoding: return "UnsupportedEncoding";
+        case IntegrityStatus::UnsupportedLegacyCms: return "UnsupportedLegacyCms";
+        case IntegrityStatus::UnsupportedSubFilter: return "UnsupportedSubFilter";
+        case IntegrityStatus::WeakAlgorithm: return "WeakAlgorithm";
+        case IntegrityStatus::WeakKey: return "WeakKey";
     }
     return "Unknown";
 }
@@ -242,6 +248,8 @@ const char* trustName(SignerTrustStatus s) {
         case SignerTrustStatus::InvalidKeyUsage: return "InvalidKeyUsage";
         case SignerTrustStatus::ChainError: return "ChainError";
         case SignerTrustStatus::WeakChain: return "WeakChain";
+        case SignerTrustStatus::NotEvaluated: return "NotEvaluated";
+        case SignerTrustStatus::CertSignatureInvalid: return "CertSignatureInvalid";
     }
     return "Unknown";
 }
@@ -280,6 +288,7 @@ const char* badgeName(TopLevelBadge b) {
     switch (b) {
         case TopLevelBadge::VerifiedOffline: return "VerifiedOffline";
         case TopLevelBadge::ValidWithWarnings: return "ValidWithWarnings";
+        case TopLevelBadge::CannotVerify: return "CannotVerify";
         case TopLevelBadge::Invalid: return "Invalid";
     }
     return "Unknown";
@@ -447,7 +456,9 @@ int main(int argc, char* argv[]) {
 
         rec.ext = extractContentsFromGap(reader, ref.br, openId.size);
         SignatureCoverageInput ci{};
-        ci.byteRangeValid = vr.ok() && rec.ext.ok();
+        const bool isUnsupportedBerExtract =
+            (rec.ext.status == ContentsExtractStatus::IndefiniteLengthUnsupported);
+        ci.byteRangeValid = vr.ok() && (rec.ext.ok() || isUnsupportedBerExtract);
         ci.signedEnd = vr.signedEnd;
 
         if (rec.ext.ok()) {
@@ -474,15 +485,15 @@ int main(int argc, char* argv[]) {
                     ci.signerDisplayName = rec.run.response.signerSubject;
                 } else {
                     ci.integrity = IntegrityStatus::MalformedCms;
-                    ci.trust = SignerTrustStatus::ChainError;
+                    ci.trust = SignerTrustStatus::NotEvaluated;
                 }
             } else {
                 ci.integrity = IntegrityStatus::DocumentChangedOnDisk;
-                ci.trust = SignerTrustStatus::ChainError;
+                ci.trust = SignerTrustStatus::NotEvaluated;
             }
         } else {
-            ci.integrity = IntegrityStatus::WrappingMismatch;
-            ci.trust = SignerTrustStatus::ChainError;
+            ci.integrity = mapExtractFailureToIntegrity(rec.ext.status);
+            ci.trust = SignerTrustStatus::NotEvaluated;
         }
 
         covInputs.push_back(ci);
@@ -526,14 +537,9 @@ int main(int argc, char* argv[]) {
             bi.evalTimeBasis = r.evalTimeBasis;
             bi.signingTimeText = !r.timestampTimeIso.empty() ? r.timestampTimeIso : r.claimedSigningTimeIso;
         } else {
-            const bool isDerExtractErr =
-                (rec.ext.status == ContentsExtractStatus::IndefiniteLengthUnsupported ||
-                 rec.ext.status == ContentsExtractStatus::DerHeaderInvalid ||
-                 rec.ext.status == ContentsExtractStatus::DerDeclaredLengthExceedsBuffer);
-            bi.integrity = isDerExtractErr ? IntegrityStatus::MalformedCms
-                                           : (rec.ext.ok() ? IntegrityStatus::MalformedCms
-                                                           : IntegrityStatus::WrappingMismatch);
-            bi.trust = SignerTrustStatus::ChainError;
+            bi.integrity = rec.ext.ok() ? IntegrityStatus::MalformedCms
+                                        : mapExtractFailureToIntegrity(rec.ext.status);
+            bi.trust = SignerTrustStatus::NotEvaluated;
         }
         const auto badge = deriveSignatureBadge(bi);
 

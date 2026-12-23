@@ -89,9 +89,16 @@ void fuzzOneInput(const uint8_t* data, size_t size) {
         }
     } else {
         const DerBoundsResult bounds = scanDerBounds(data, size);
-        if (!bounds.ok() && resp.errorCode != VerifierErrorCode::DerBoundsRejected) {
-            std::cerr << "FUZZ INVARIANT VIOLATION: DER bounds failure bypassed before OpenSSL\n";
-            std::abort();
+        if (!bounds.ok()) {
+            const VerifierErrorCode expectedCode =
+                isUnsupportedDerEncoding(bounds.status)
+                    ? VerifierErrorCode::UnsupportedEncoding
+                    : VerifierErrorCode::DerBoundsRejected;
+            if (resp.errorCode != expectedCode ||
+                resp.integrity != mapDerBoundsToIntegrity(bounds.status)) {
+                std::cerr << "FUZZ INVARIANT VIOLATION: DER bounds failure bypassed or misclassified before OpenSSL\n";
+                std::abort();
+            }
         }
     }
 

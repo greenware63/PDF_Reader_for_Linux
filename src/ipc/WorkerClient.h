@@ -80,6 +80,8 @@ public:
                                                 int rotationDegrees,
                                                 const PageRect& cropBox,
                                                 int timeoutMs = 10000);
+    void requestSignatureInfo(int64_t documentId);
+    SignatureInfoResponse signatureInfoSync(int64_t documentId, int timeoutMs = 10000);
     HitTestAnnotationResponse hitTestAnnotationSync(int64_t documentId, int pageIndex, double xPoints, double yPoints, int timeoutMs = 5000);
     std::shared_ptr<const PageText> getPageTextSync(int64_t documentId, int pageIndex);
     void startSearch(int64_t documentId, int64_t searchId, const QString& query,
@@ -214,6 +216,7 @@ Q_SIGNALS:
     void documentSaveFailed(int64_t documentId, const QString& errorMessage);
     void pagesOrganized(const pdf::ipc::OrganizePagesResponse& response);
     void organizePagesFailed(int64_t documentId, const QString& errorMessage);
+    void signatureInfoReady(const pdf::ipc::SignatureInfoResponse& response);
     /// The worker's engine heartbeat advanced while busy (observed through the watchdog ping).
     void engineProgressed();
 

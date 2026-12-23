@@ -7,7 +7,9 @@ namespace {
 
 bool isIntactForCoverage(const SignatureCoverageInput& s) {
     return s.byteRangeValid &&
-           (s.integrity == IntegrityStatus::Intact || s.integrity == IntegrityStatus::WeakSha1);
+           (s.integrity == IntegrityStatus::Intact ||
+            s.integrity == IntegrityStatus::WeakSha1 ||
+            s.integrity == IntegrityStatus::WeakKey);
 }
 
 bool isTrustedForExtension(const SignatureCoverageInput& s) {
