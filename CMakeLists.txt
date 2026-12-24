@@ -329,6 +329,8 @@ add_executable(pdf-reader
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
@@ -353,7 +355,12 @@ target_link_libraries(pdf-reader PRIVATE
     Qt6::Widgets
     Qt6::PrintSupport
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(pdf-reader PRIVATE pdf_sig_runner)
+    add_dependencies(pdf-reader pdf_sig_verifier)
+endif()
 add_dependencies(pdf-reader pdf_worker)
 
 # Backward-compatibility alias for CLion workspace
@@ -429,6 +436,8 @@ add_executable(test_widget
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 
@@ -443,7 +452,12 @@ target_link_libraries(test_widget PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_widget PRIVATE pdf_sig_runner)
+    add_dependencies(test_widget pdf_sig_verifier)
+endif()
 if(ENABLE_TEST_HOOKS)
     target_compile_definitions(test_widget PRIVATE PDF_WORKER_TEST_HOOKS=1)
 endif()
@@ -487,6 +501,8 @@ add_executable(test_redaction_rotation
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 target_include_directories(test_redaction_rotation PRIVATE
@@ -499,7 +515,12 @@ target_link_libraries(test_redaction_rotation PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_redaction_rotation PRIVATE pdf_sig_runner)
+    add_dependencies(test_redaction_rotation pdf_sig_verifier)
+endif()
 
 # Page-origin correctness, converter round trips, and PDFium mapping oracle.
 add_executable(test_page_geometry
@@ -541,6 +562,8 @@ add_executable(test_page_geometry
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 target_include_directories(test_page_geometry PRIVATE
@@ -553,7 +576,12 @@ target_link_libraries(test_page_geometry PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_page_geometry PRIVATE pdf_sig_runner)
+    add_dependencies(test_page_geometry pdf_sig_verifier)
+endif()
 add_dependencies(test_page_geometry pdf_worker)
 
 # Persistent page crop/rotation geometry conversions.
@@ -605,6 +633,8 @@ add_executable(test_persistent_crop_rotation
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 target_include_directories(test_persistent_crop_rotation PRIVATE
@@ -617,7 +647,12 @@ target_link_libraries(test_persistent_crop_rotation PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_persistent_crop_rotation PRIVATE pdf_sig_runner)
+    add_dependencies(test_persistent_crop_rotation pdf_sig_verifier)
+endif()
 if(ENABLE_TEST_HOOKS)
     target_compile_definitions(test_persistent_crop_rotation PRIVATE PDF_WORKER_TEST_HOOKS=1)
 endif()
@@ -672,6 +707,8 @@ add_executable(test_organize_pages
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 target_include_directories(test_organize_pages PRIVATE
@@ -684,7 +721,12 @@ target_link_libraries(test_organize_pages PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_organize_pages PRIVATE pdf_sig_runner)
+    add_dependencies(test_organize_pages pdf_sig_verifier)
+endif()
 if(ENABLE_TEST_HOOKS)
     target_compile_definitions(test_organize_pages PRIVATE PDF_WORKER_TEST_HOOKS=1)
 endif()
@@ -730,6 +772,8 @@ add_executable(test_viewer_characterization
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 target_include_directories(test_viewer_characterization PRIVATE
@@ -742,7 +786,12 @@ target_link_libraries(test_viewer_characterization PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_viewer_characterization PRIVATE pdf_sig_runner)
+    add_dependencies(test_viewer_characterization pdf_sig_verifier)
+endif()
 if(ENABLE_TEST_HOOKS)
     target_compile_definitions(test_viewer_characterization PRIVATE PDF_WORKER_TEST_HOOKS=1)
 endif()
@@ -786,6 +835,8 @@ add_executable(test_password_prompt
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
 )
 
@@ -800,7 +851,12 @@ target_link_libraries(test_password_prompt PRIVATE
     Qt6::PrintSupport
     pdf_engine
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(test_password_prompt PRIVATE pdf_sig_runner)
+    add_dependencies(test_password_prompt pdf_sig_verifier)
+endif()
 
 # Unit test for worker IPC, lifecycle, and process isolation
 add_executable(test_worker_ipc
@@ -941,6 +997,49 @@ if(UNIX)
         OpenSSL::Crypto
     )
     add_dependencies(sig_verify_tool pdf_sig_verifier)
+
+    # Off-thread signature orchestrator & PdfViewerWidget integration test suite (T61; Linux-only backend)
+    add_executable(test_signature_orchestrator
+        tests/ui/test_signature_orchestrator.cpp
+        src/ui/ColorMode.h
+        src/ui/ImageUtils.h
+        src/ui/FreeTextLayout.h
+        src/ui/FreeTextLayout.cpp
+        src/ui/ViewerLayoutController.h
+        src/ui/ViewerLayoutController.cpp
+        src/ui/ViewerTileController.h
+        src/ui/ViewerTileController.cpp
+        src/ui/ViewerSelectionController.h
+        src/ui/ViewerSelectionController.cpp
+        src/ui/ViewerSearchController.h
+        src/ui/ViewerSearchController.cpp
+        src/ui/ViewerRedactionController.h
+        src/ui/ViewerRedactionController.cpp
+        src/ui/ViewerCropController.h
+        src/ui/ViewerCropController.cpp
+        src/ui/ViewerInkController.cpp
+        src/ui/ViewerAnnotationBuilder.h
+        src/ui/ViewerAnnotationBuilder.cpp
+        src/ui/SignatureVerificationService.h
+        src/ui/SignatureVerificationService.cpp
+        src/ui/PdfViewerWidget.h
+        src/ui/PdfViewerWidget.cpp
+    )
+    if(ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_signature_orchestrator PRIVATE PDF_WORKER_TEST_HOOKS=1)
+    endif()
+    target_include_directories(test_signature_orchestrator PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(test_signature_orchestrator PRIVATE
+        Qt6::Widgets
+        Qt6::PrintSupport
+        pdf_ipc
+        pdf_sig_structure
+        pdf_sig_runner
+    )
+    add_dependencies(test_signature_orchestrator pdf_worker pdf_sig_verifier)
 endif()
 
 # CTest registration
@@ -1085,6 +1184,13 @@ if(UNIX)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
         )
     endif()
+    add_test(
+        NAME SignatureOrchestratorTestSuite
+        COMMAND test_signature_orchestrator
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+                "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/encrypted.pdf"
+    )
 endif()
 
 if(WIN32)
@@ -1294,6 +1400,8 @@ add_executable(capture_screenshots EXCLUDE_FROM_ALL
     src/ui/ViewerInkController.cpp
     src/ui/ViewerAnnotationBuilder.h
     src/ui/ViewerAnnotationBuilder.cpp
+    src/ui/SignatureVerificationService.h
+    src/ui/SignatureVerificationService.cpp
     src/ui/PdfViewerWidget.cpp
     src/ui/PageOrganizePlan.h
     src/ui/PageOrganizePlan.cpp
@@ -1316,7 +1424,12 @@ target_link_libraries(capture_screenshots PRIVATE
     Qt6::Widgets
     Qt6::PrintSupport
     pdf_ipc
+    pdf_sig_structure
 )
+if(UNIX)
+    target_link_libraries(capture_screenshots PRIVATE pdf_sig_runner)
+    add_dependencies(capture_screenshots pdf_sig_verifier)
+endif()
 add_dependencies(capture_screenshots pdf_worker)
 
 # Installation & Packaging

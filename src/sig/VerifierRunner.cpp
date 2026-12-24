@@ -2,6 +2,7 @@
 
 #ifdef __unix__
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -61,26 +62,45 @@ int remainingMs(std::chrono::steady_clock::time_point deadline) {
     return (ms > 0) ? static_cast<int>(ms) : 1;
 }
 
-bool waitForEvent(int fd, short events, std::chrono::steady_clock::time_point deadline, bool& timedOut, std::string& err) {
+bool waitForEvent(int fd,
+                  short events,
+                  std::chrono::steady_clock::time_point deadline,
+                  const std::atomic<bool>* cancelFlag,
+                  bool& timedOut,
+                  bool& cancelled,
+                  std::string& err) {
     timedOut = false;
+    cancelled = false;
     for (;;) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+            cancelled = true;
+            return false;
+        }
         const int rem = remainingMs(deadline);
         if (rem <= 0) {
             timedOut = true;
             return false;
         }
+        const int sliceMs = (cancelFlag != nullptr) ? std::min(rem, 25) : rem;
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = events;
-        const int rc = poll(&pfd, 1, rem);
+        const int rc = poll(&pfd, 1, sliceMs);
         if (rc < 0) {
             if (errno == EINTR) continue;
             err = std::string("poll failed: ") + std::strerror(errno);
             return false;
         }
         if (rc == 0) {
-            timedOut = true;
-            return false;
+            if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+                cancelled = true;
+                return false;
+            }
+            if (remainingMs(deadline) <= 0) {
+                timedOut = true;
+                return false;
+            }
+            continue;
         }
         if ((pfd.revents & POLLNVAL) != 0) {
             err = "Socket descriptor invalid (POLLNVAL)";
@@ -95,9 +115,12 @@ bool sendAllWithFds(int sockFd,
                     size_t len,
                     const std::vector<int>& fds,
                     std::chrono::steady_clock::time_point deadline,
+                    const std::atomic<bool>* cancelFlag,
                     bool& timedOut,
+                    bool& cancelled,
                     std::string& err) {
     timedOut = false;
+    cancelled = false;
     size_t sent = 0;
     bool fdsPending = !fds.empty();
 
@@ -106,7 +129,7 @@ bool sendAllWithFds(int sockFd,
     }
 
     while (sent < len || fdsPending) {
-        if (!waitForEvent(sockFd, POLLOUT, deadline, timedOut, err)) {
+        if (!waitForEvent(sockFd, POLLOUT, deadline, cancelFlag, timedOut, cancelled, err)) {
             return false;
         }
 
@@ -161,14 +184,17 @@ bool recvExact(int sockFd,
                uint8_t* dst,
                size_t len,
                std::chrono::steady_clock::time_point deadline,
+               const std::atomic<bool>* cancelFlag,
                bool& timedOut,
+               bool& cancelled,
                bool& eofReached,
                std::string& err) {
     timedOut = false;
+    cancelled = false;
     eofReached = false;
     size_t got = 0;
     while (got < len) {
-        if (!waitForEvent(sockFd, POLLIN, deadline, timedOut, err)) {
+        if (!waitForEvent(sockFd, POLLIN, deadline, cancelFlag, timedOut, cancelled, err)) {
             return false;
         }
         const ssize_t n = recv(sockFd, dst + got, len - got, 0);
@@ -243,6 +269,13 @@ VerifierRunResult runSigVerifierRawFrame(const VerifierRunOptions& options,
         const auto endTime = std::chrono::steady_clock::now();
         result.elapsedMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
     };
+
+    if (options.cancelFlag != nullptr && options.cancelFlag->load(std::memory_order_acquire)) {
+        result.status = RunnerStatus::Cancelled;
+        result.errorMessage = "Verification cancelled before spawning helper";
+        finishTiming();
+        return result;
+    }
 
     if (options.helperPath.empty()) {
         result.status = RunnerStatus::SpawnFailed;
@@ -330,12 +363,19 @@ VerifierRunResult runSigVerifierRawFrame(const VerifierRunOptions& options,
     result.helperPid = childPid;
 
     bool timedOut = false;
+    bool cancelled = false;
     std::string ioErr;
-    if (!sendAllWithFds(parentSock.get(), rawFrame.data(), rawFrame.size(), fdsToSend, deadline, timedOut, ioErr)) {
+    if (!sendAllWithFds(parentSock.get(), rawFrame.data(), rawFrame.size(), fdsToSend, deadline,
+                        options.cancelFlag, timedOut, cancelled, ioErr)) {
         parentSock.reset();
         killAndReap(childPid, true, result.helperPeakRssKb);
-        result.status = timedOut ? RunnerStatus::TimedOut : RunnerStatus::SendFailed;
-        result.errorMessage = timedOut ? "Timed out sending request to verifier helper" : ioErr;
+        if (cancelled) {
+            result.status = RunnerStatus::Cancelled;
+            result.errorMessage = "Cancelled while sending request to verifier helper";
+        } else {
+            result.status = timedOut ? RunnerStatus::TimedOut : RunnerStatus::SendFailed;
+            result.errorMessage = timedOut ? "Timed out sending request to verifier helper" : ioErr;
+        }
         finishTiming();
         return result;
     }
@@ -345,10 +385,14 @@ VerifierRunResult runSigVerifierRawFrame(const VerifierRunOptions& options,
 
     uint8_t respHeader[kVerifierFrameHeaderBytes]{};
     bool eofReached = false;
-    if (!recvExact(parentSock.get(), respHeader, sizeof(respHeader), deadline, timedOut, eofReached, ioErr)) {
+    if (!recvExact(parentSock.get(), respHeader, sizeof(respHeader), deadline,
+                   options.cancelFlag, timedOut, cancelled, eofReached, ioErr)) {
         parentSock.reset();
         killAndReap(childPid, true, result.helperPeakRssKb);
-        if (timedOut) {
+        if (cancelled) {
+            result.status = RunnerStatus::Cancelled;
+            result.errorMessage = "Cancelled while waiting for verifier helper response header";
+        } else if (timedOut) {
             result.status = RunnerStatus::TimedOut;
             result.errorMessage = "Timed out waiting for verifier helper response header";
         } else {
@@ -371,10 +415,14 @@ VerifierRunResult runSigVerifierRawFrame(const VerifierRunOptions& options,
     }
 
     std::vector<uint8_t> respPayload(respPayloadLen);
-    if (!recvExact(parentSock.get(), respPayload.data(), respPayload.size(), deadline, timedOut, eofReached, ioErr)) {
+    if (!recvExact(parentSock.get(), respPayload.data(), respPayload.size(), deadline,
+                   options.cancelFlag, timedOut, cancelled, eofReached, ioErr)) {
         parentSock.reset();
         killAndReap(childPid, true, result.helperPeakRssKb);
-        if (timedOut) {
+        if (cancelled) {
+            result.status = RunnerStatus::Cancelled;
+            result.errorMessage = "Cancelled while waiting for verifier helper response payload";
+        } else if (timedOut) {
             result.status = RunnerStatus::TimedOut;
             result.errorMessage = "Timed out waiting for verifier helper response payload";
         } else {
@@ -477,10 +525,11 @@ std::string queryVerifierDefaultCaPath(const std::string& helperPath, int timeou
     std::string out;
     char buf[512]{};
     bool timedOut = false;
+    bool cancelled = false;
     std::string ioErr;
 
     while (out.size() < kMaxPathOutputBytes) {
-        if (!waitForEvent(readEnd.get(), POLLIN, deadline, timedOut, ioErr)) {
+        if (!waitForEvent(readEnd.get(), POLLIN, deadline, nullptr, timedOut, cancelled, ioErr)) {
             break;
         }
         const ssize_t n = read(readEnd.get(), buf, sizeof(buf));

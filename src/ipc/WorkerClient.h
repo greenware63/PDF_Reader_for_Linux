@@ -50,6 +50,15 @@ public:
                                 const std::string& password = {});
     void openDocumentAsync(int64_t documentId, const std::string& filePath,
                            const std::string& password = {});
+    /// Opens a document using an already-open read-only descriptor @p docFd (Linux) and @p displayPath.
+    /// Takes ownership of @p docFd and closes it after sending to the worker or on any early failure.
+    OpenResult openDocumentFromFdSync(int64_t documentId, int docFd,
+                                      const std::string& displayPath,
+                                      const std::string& password = {});
+    /// Asynchronous descriptor-based open. Takes ownership of @p docFd and closes it after sending or on error.
+    void openDocumentFromFdAsync(int64_t documentId, int docFd,
+                                 const std::string& displayPath,
+                                 const std::string& password = {});
     void closeDocumentSync();
     void requestDocumentOutline(int64_t documentId);
     void setGeneration(uint64_t generation);

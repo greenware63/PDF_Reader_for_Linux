@@ -12,7 +12,11 @@ on:
       - '.github/workflows/flatpak.yml'
       - 'include/sig/**'
       - 'src/sig/**'
+      - 'src/ipc/WorkerClient.*'
+      - 'src/ui/SignatureVerificationService.*'
+      - 'src/ui/PdfViewerWidget.*'
       - 'tests/sig/**'
+      - 'tests/ui/test_signature_orchestrator.cpp'
       - 'tests/fixtures/signatures/**'
   schedule:
     - cron: '0 4 * * 1'
@@ -103,6 +107,73 @@ jobs:
               /tmp/test_sig_verifier_flatpak /app/bin/pdf_sig_verifier tests/fixtures/signatures
             ' | tee /tmp/flatpak-sig-verifier-suite.log
           grep -q '^ALL SIG VERIFIER TESTS PASSED!$' /tmp/flatpak-sig-verifier-suite.log
+
+      - name: Run Signature Orchestrator Suite Under Flatpak OpenSSL 3.5
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          flatpak-builder --run /tmp/flatpak-build-dir packaging/flatpak/org.greenware.PDFReader.yaml \
+            bash -lc '
+              set -euo pipefail
+              /app/bin/pdf_sig_verifier --version
+              WORKDIR=/tmp/flatpak-sig-orch
+              rm -rf "$WORKDIR"
+              mkdir -p "$WORKDIR/moc" "$WORKDIR/bin"
+              ln -sf /app/bin/pdf_worker "$WORKDIR/bin/pdf_worker"
+              ln -sf /app/bin/pdf_sig_verifier "$WORKDIR/bin/pdf_sig_verifier"
+              QT_CFLAGS=$(pkg-config --cflags Qt6Widgets Qt6Network Qt6PrintSupport Qt6Core | sed 's/-I/-isystem /g')
+              QT_LIBS=$(pkg-config --libs Qt6Widgets Qt6Network Qt6PrintSupport Qt6Core)
+              MOC=$(pkg-config --variable=libexecdir Qt6Core)/moc
+              if [ ! -x "$MOC" ]; then
+                MOC=$(command -v moc || command -v moc-qt6 || find /usr -name moc -type f 2>/dev/null | head -n 1)
+              fi
+              for hdr in \
+                include/engine/EditLog.h \
+                src/ipc/WorkerClient.h \
+                src/ui/SignatureVerificationService.h \
+                src/ui/PdfViewerWidget.h; do
+                base=$(basename "$hdr" .h)
+                "$MOC" -Iinclude -Isrc "$hdr" -o "$WORKDIR/moc/moc_${base}.cpp"
+              done
+              g++ -std=c++20 -O2 -fPIC -Wall -Wextra -Wpedantic -Wconversion \
+                -DQT_NO_KEYWORDS \
+                -Iinclude -Isrc $QT_CFLAGS \
+                src/layout/DocumentLayout.cpp \
+                src/cache/TileCache.cpp \
+                src/engine/EditLog.cpp \
+                src/ipc/IpcMessages.cpp \
+                src/ipc/WorkerClient.cpp \
+                src/sig/ByteRangeValidator.cpp \
+                src/sig/ContentsExtractor.cpp \
+                src/sig/DerBoundsScanner.cpp \
+                src/sig/DigestSession.cpp \
+                src/sig/CoverageAnalyzer.cpp \
+                src/sig/BadgeDerivation.cpp \
+                src/sig/CaBundleDiscovery.cpp \
+                src/sig/VerifierProtocol.cpp \
+                src/sig/VerifierRunner.cpp \
+                src/ui/FreeTextLayout.cpp \
+                src/ui/ViewerLayoutController.cpp \
+                src/ui/ViewerTileController.cpp \
+                src/ui/ViewerSelectionController.cpp \
+                src/ui/ViewerSearchController.cpp \
+                src/ui/ViewerRedactionController.cpp \
+                src/ui/ViewerCropController.cpp \
+                src/ui/ViewerInkController.cpp \
+                src/ui/ViewerAnnotationBuilder.cpp \
+                src/ui/SignatureVerificationService.cpp \
+                src/ui/PdfViewerWidget.cpp \
+                "$WORKDIR/moc/moc_EditLog.cpp" \
+                "$WORKDIR/moc/moc_WorkerClient.cpp" \
+                "$WORKDIR/moc/moc_SignatureVerificationService.cpp" \
+                "$WORKDIR/moc/moc_PdfViewerWidget.cpp" \
+                tests/ui/test_signature_orchestrator.cpp \
+                $QT_LIBS \
+                -o "$WORKDIR/bin/test_signature_orchestrator"
+              QT_QPA_PLATFORM=offscreen "$WORKDIR/bin/test_signature_orchestrator" \
+                tests/fixtures/signatures sample.pdf tests/fixtures/encrypted.pdf
+            ' | tee /tmp/flatpak-sig-orch-suite.log
+          grep -q '^ALL SIGNATURE ORCHESTRATOR TESTS PASSED!$' /tmp/flatpak-sig-orch-suite.log
 
       - name: Smoke-test Application Headless Launch and Third-Party Notices
         timeout-minutes: 5
