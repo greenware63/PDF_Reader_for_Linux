@@ -65,7 +65,8 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
     : QAbstractScrollArea(parent),
       m_layoutController(),
       m_cache(256 * 1024 * 1024), // 256 MB Tile Cache byte budget
-      m_renderWorker(this)
+      m_renderWorker(this),
+      m_signatureService(this)
 {
     viewport()->setAttribute(Qt::WA_OpaquePaintEvent);
     viewport()->setAttribute(Qt::WA_NoSystemBackground);
@@ -80,6 +81,16 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::tileFailed, this, &PdfViewerWidget::onTileFailed);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::documentOpened, this, &PdfViewerWidget::onDocumentOpened);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::documentOutlineReady, this, &PdfViewerWidget::onDocumentOutlineReady);
+    connect(&m_renderWorker, &pdf::ipc::WorkerClient::signatureInfoReady, this, &PdfViewerWidget::onSignatureInfoReady);
+    connect(&m_signatureService, &SignatureVerificationService::verificationFinished,
+            this, &PdfViewerWidget::onSignatureVerificationFinished);
+    connect(&m_signatureService, &SignatureVerificationService::verificationProgress, this,
+            [this](int64_t documentId, uint64_t generation, int completed, int total) {
+                if (m_hasDocument && documentId == m_currentDocumentId &&
+                    generation == m_activeSignatureGeneration) {
+                    Q_EMIT signatureVerificationProgress(completed, total);
+                }
+            });
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::pageTextReady, this, &PdfViewerWidget::onPageTextReady);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::searchMatchesFound, this, &PdfViewerWidget::onSearchMatchesFound);
     connect(&m_renderWorker, &pdf::ipc::WorkerClient::searchProgress, this, &PdfViewerWidget::onSearchProgress);
@@ -142,9 +153,12 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
             m_pendingOpenId = 0;
             m_pendingOpenPath.clear();
             m_pendingOpenPassword.clear();
+            m_pendingOpenFd.close();
             Q_EMIT loadingChanged(false, QFileInfo(failedPath).fileName());
             Q_EMIT documentOpenFailed(failedPath, pdf::DocumentError::InvalidFormat);
         }
+        resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
+        m_retainedDocFd.close();
         m_workerErrorMessage = message;
         m_hasDocument = false;
         m_currentFilePath.clear();
@@ -161,7 +175,10 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
 }
 
 PdfViewerWidget::~PdfViewerWidget() {
-    // Clean teardown: stop worker and flush memory without touching scrollbars or emitting pageChanged during destruction
+    // Clean teardown: cancel & join signature verification and close retained FDs before stopping worker.
+    m_signatureService.cancelAndWait();
+    m_pendingOpenFd.close();
+    m_retainedDocFd.close();
     m_renderWorker.stop();
     m_cache.clear();
     m_tileController.clearInFlight();
@@ -204,8 +221,16 @@ QString PdfViewerWidget::openErrorMessage(pdf::DocumentError error, const QStrin
     }
 }
 
-void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& filePath, const QString& password, const pdf::OpenResult& openResult) {
+void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& filePath, const QString& password,
+                                          const pdf::OpenResult& openResult, RetainedDocumentFd retainedFd) {
     m_workerErrorMessage.clear();
+    // Cancel any previous signature verification and swap the retained open-time descriptor atomically.
+    m_signatureService.cancel();
+    m_signatureMetadataPending = false;
+    m_activeSignatureGeneration = 0;
+    m_signatureReport = SignatureReport{};
+    m_retainedDocFd = std::move(retainedFd);
+
     // Success: atomically cancel worker work, flush previous cache, and advance epochs
     m_renderWorker.cancelAll();
     m_cache.invalidateDocument(m_currentDocumentId);
@@ -261,6 +286,13 @@ void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& file
     Q_EMIT pageChanged(1, m_pageCount);
     Q_EMIT zoomChanged(1.0);
 
+    if (m_signatureVerificationEnabled && !m_recovering) {
+        startSignatureVerification();
+    } else if (m_hadCompletedSignatureReport && !m_recovering) {
+        m_hadCompletedSignatureReport = false;
+        Q_EMIT signatureReportChanged();
+    }
+
     viewport()->update();
 }
 
@@ -278,15 +310,33 @@ pdf::DocumentError PdfViewerWidget::openDocument(const QString& filePath, const 
     cancelPendingOpen();
     QScopedValueRollback<bool> openGuard(m_editInProgress, true);
 
-    const int64_t nextDocId = m_currentDocumentId + 1;
-    // Open serially on the engine worker thread - 0 PDFium calls on UI thread!
-    auto openResult = m_renderWorker.openDocumentSync(nextDocId, filePath.toStdString(), password.toStdString());
-    if (openResult.error != pdf::DocumentError::None) {
-        Q_EMIT loadError(openErrorMessage(openResult.error, filePath));
-        return openResult.error; // Existing document state remains intact on failure
+    RetainedDocumentFd nextFd;
+    pdf::DocumentError openErr = pdf::DocumentError::None;
+    std::string absPath;
+    if (!RetainedDocumentFd::openRegularFile(filePath, nextFd, openErr, &absPath)) {
+        Q_EMIT loadError(openErrorMessage(openErr, filePath));
+        return openErr;
     }
 
-    applyOpenedDocument(nextDocId, filePath, password, openResult);
+    const int64_t nextDocId = m_currentDocumentId + 1;
+    // Open serially on the engine worker thread using a duplicate of the UI-retained descriptor
+    // so verification is strictly bound to the exact inode/open file the worker parsed.
+#ifdef Q_OS_LINUX
+    const int workerFd = nextFd.dupCloexec();
+    if (workerFd < 0) {
+        Q_EMIT loadError(openErrorMessage(pdf::DocumentError::InvalidFormat, filePath));
+        return pdf::DocumentError::InvalidFormat;
+    }
+    auto openResult = m_renderWorker.openDocumentFromFdSync(nextDocId, workerFd, absPath, password.toStdString());
+#else
+    auto openResult = m_renderWorker.openDocumentSync(nextDocId, filePath.toStdString(), password.toStdString());
+#endif
+    if (openResult.error != pdf::DocumentError::None) {
+        Q_EMIT loadError(openErrorMessage(openResult.error, filePath));
+        return openResult.error; // Existing document state and retained descriptor remain intact on failure
+    }
+
+    applyOpenedDocument(nextDocId, filePath, password, openResult, std::move(nextFd));
     return pdf::DocumentError::None;
 }
 
@@ -312,13 +362,43 @@ void PdfViewerWidget::openDocumentAsync(const QString& filePath, const QString& 
 
 void PdfViewerWidget::startAsyncOpen(const QString& filePath, const QString& password) {
     m_workerErrorMessage.clear();
+    m_pendingOpenFd.close();
     m_loading = true;
     m_pendingOpenId = m_currentDocumentId + 1;
     m_pendingOpenPath = filePath;
     m_pendingOpenPassword = password;
     Q_EMIT loadingChanged(true, QFileInfo(filePath).fileName());
     viewport()->update();
+
+    RetainedDocumentFd pendingFd;
+    pdf::DocumentError openErr = pdf::DocumentError::None;
+    std::string absPath;
+    if (!RetainedDocumentFd::openRegularFile(filePath, pendingFd, openErr, &absPath)) {
+        const int64_t failedId = m_pendingOpenId;
+        QTimer::singleShot(0, this, [this, failedId, openErr]() {
+            pdf::OpenResult res;
+            res.error = openErr;
+            onDocumentOpened(failedId, std::move(res));
+        });
+        return;
+    }
+
+#ifdef Q_OS_LINUX
+    const int workerFd = pendingFd.dupCloexec();
+    if (workerFd < 0) {
+        const int64_t failedId = m_pendingOpenId;
+        QTimer::singleShot(0, this, [this, failedId]() {
+            pdf::OpenResult res;
+            res.error = pdf::DocumentError::InvalidFormat;
+            onDocumentOpened(failedId, std::move(res));
+        });
+        return;
+    }
+    m_pendingOpenFd = std::move(pendingFd);
+    m_renderWorker.openDocumentFromFdAsync(m_pendingOpenId, workerFd, absPath, password.toStdString());
+#else
     m_renderWorker.openDocumentAsync(m_pendingOpenId, filePath.toStdString(), password.toStdString());
+#endif
 }
 
 void PdfViewerWidget::cancelPendingOpen() {
@@ -328,6 +408,7 @@ void PdfViewerWidget::cancelPendingOpen() {
     m_pendingOpenId = 0; // any result still in flight is ignored by onDocumentOpened()
     m_pendingOpenPath.clear();
     m_pendingOpenPassword.clear();
+    m_pendingOpenFd.close();
     m_hasQueuedOpen = false;
     m_queuedOpenPath.clear();
     m_queuedOpenPassword.clear();
@@ -344,6 +425,7 @@ void PdfViewerWidget::onDocumentOpened(int64_t documentId, pdf::OpenResult resul
 
     const QString path = m_pendingOpenPath;
     const QString password = m_pendingOpenPassword;
+    RetainedDocumentFd openedFd = std::move(m_pendingOpenFd);
     m_loading = false;
     m_pendingOpenId = 0;
     m_pendingOpenPath.clear();
@@ -353,7 +435,7 @@ void PdfViewerWidget::onDocumentOpened(int64_t documentId, pdf::OpenResult resul
         Q_EMIT documentOpenFailed(path, result.error);
         Q_EMIT loadError(openErrorMessage(result.error, path));
     } else {
-        applyOpenedDocument(documentId, path, password, result);
+        applyOpenedDocument(documentId, path, password, result, std::move(openedFd));
     }
 
     if (m_hasQueuedOpen) {
@@ -375,6 +457,9 @@ void PdfViewerWidget::closeDocument() {
         return;
     }
     QScopedValueRollback<bool> closeGuard(m_editInProgress, true);
+    resetSignatureVerification(/*emitIfPreviouslyReported=*/true);
+    m_pendingOpenFd.close();
+    m_retainedDocFd.close();
     clearStagedRedactions();
     m_redactionController.resetDrag();
     setCropMode(false);
@@ -3070,11 +3155,106 @@ void PdfViewerWidget::recoverAfterWorkerFailure() {
     refreshAfterEdit();
     m_recovering = false;
     if (ok) {
+        if (m_signatureVerificationEnabled) {
+            startSignatureVerification();
+        }
         Q_EMIT editsRecovered(applied);
     } else {
+        resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
+        m_retainedDocFd.close();
         m_hasDocument = false;
         Q_EMIT loadError(tr("The viewer process stopped; only some unsaved annotations could be restored."));
     }
+}
+
+void PdfViewerWidget::setSignatureVerificationEnabled(bool enabled) {
+    if (m_signatureVerificationEnabled == enabled) {
+        return;
+    }
+    m_signatureVerificationEnabled = enabled;
+    if (!enabled) {
+        resetSignatureVerification(/*emitIfPreviouslyReported=*/true);
+    } else if (m_hasDocument && !m_recovering) {
+        startSignatureVerification();
+    }
+}
+
+void PdfViewerWidget::resetSignatureVerification(bool emitIfPreviouslyReported) {
+    m_signatureService.cancel();
+    m_signatureMetadataPending = false;
+    m_activeSignatureGeneration = 0;
+    const bool hadCompleted = m_hadCompletedSignatureReport;
+    m_hadCompletedSignatureReport = false;
+    m_signatureReport = SignatureReport{};
+    if (emitIfPreviouslyReported && hadCompleted) {
+        Q_EMIT signatureReportChanged();
+    }
+}
+
+void PdfViewerWidget::startSignatureVerification() {
+    if (!m_hasDocument || !m_signatureVerificationEnabled || m_recovering) {
+        return;
+    }
+    m_signatureService.cancel();
+    m_signatureMetadataPending = true;
+    m_activeSignatureGeneration = 0;
+    m_signatureReport = SignatureReport{};
+    m_signatureReport.status = SignatureReportStatus::InProgress;
+    m_signatureReport.documentId = m_currentDocumentId;
+    m_signatureReport.openIdentity = m_retainedDocFd.identity();
+    m_renderWorker.requestSignatureInfo(m_currentDocumentId);
+}
+
+void PdfViewerWidget::onSignatureInfoReady(const pdf::ipc::SignatureInfoResponse& response) {
+    if (!m_hasDocument || !m_signatureVerificationEnabled || !m_signatureMetadataPending ||
+        response.documentId != m_currentDocumentId) {
+        return;
+    }
+    m_signatureMetadataPending = false;
+
+    if (!response.success) {
+        m_signatureReport = SignatureReport{};
+        m_signatureReport.status = SignatureReportStatus::MetadataFailed;
+        m_signatureReport.documentId = m_currentDocumentId;
+        m_signatureReport.openIdentity = m_retainedDocFd.identity();
+        m_signatureReport.documentBadge = pdf::sig::TopLevelBadge::CannotVerify;
+        m_signatureReport.documentBadgeLabel = "Signature cannot be verified";
+        m_signatureReport.summaryDetail = "Failed to query signature metadata from PDF worker";
+        m_hadCompletedSignatureReport = true;
+        Q_EMIT signatureReportChanged();
+        return;
+    }
+
+    if (response.totalCount <= 0) {
+        const bool hadCompleted = m_hadCompletedSignatureReport;
+        m_hadCompletedSignatureReport = false;
+        m_signatureReport = SignatureReport{};
+        m_signatureReport.status = SignatureReportStatus::NoSignatures;
+        m_signatureReport.documentId = m_currentDocumentId;
+        m_signatureReport.totalSignatureCount = 0;
+        m_signatureReport.openIdentity = m_retainedDocFd.identity();
+        if (hadCompleted) {
+            Q_EMIT signatureReportChanged();
+        }
+        return;
+    }
+
+    const int jobFd = m_retainedDocFd.dupCloexec();
+    m_activeSignatureGeneration = m_signatureService.verifyDocument(
+        m_currentDocumentId, jobFd, m_retainedDocFd.identity(),
+        response.totalCount, response.signatures);
+    m_signatureReport.generation = m_activeSignatureGeneration;
+}
+
+void PdfViewerWidget::onSignatureVerificationFinished(const ui::SignatureReport& report) {
+    if (!m_hasDocument || !m_signatureVerificationEnabled ||
+        report.documentId != m_currentDocumentId ||
+        report.generation != m_activeSignatureGeneration) {
+        return;
+    }
+    m_signatureReport = report;
+    m_hadCompletedSignatureReport = true;
+    Q_EMIT signatureReportChanged();
 }
 
 bool PdfViewerWidget::saveDocument(const QString& targetPath) {
@@ -3275,11 +3455,31 @@ bool PdfViewerWidget::saveDocument(const QString& targetPath) {
     m_editLog.markSaved();
 
     // The worker must use the committed revision as its base for the next incremental save.
-    // Keep the edit history (now clean) so undo remains available after saving.
+    // Keep the edit history (now clean) so undo remains available after saving, and bind a fresh
+    // retained descriptor + FileIdentity so signature verification re-runs on the saved file.
     const int64_t rebasedDocumentId = m_currentDocumentId + 1;
-    const auto rebased = m_renderWorker.openDocumentSync(rebasedDocumentId, destPath.toStdString(),
-                                                         m_currentPassword.toStdString());
+    RetainedDocumentFd rebasedFd;
+    pdf::DocumentError rebasedOpenErr = pdf::DocumentError::None;
+    std::string rebasedAbsPath;
+    pdf::OpenResult rebased;
+    rebased.error = pdf::DocumentError::InvalidFormat;
+    if (RetainedDocumentFd::openRegularFile(destPath, rebasedFd, rebasedOpenErr, &rebasedAbsPath)) {
+#ifdef Q_OS_LINUX
+        const int workerFd = rebasedFd.dupCloexec();
+        if (workerFd >= 0) {
+            rebased = m_renderWorker.openDocumentFromFdSync(
+                rebasedDocumentId, workerFd, rebasedAbsPath, m_currentPassword.toStdString());
+        }
+#else
+        rebased = m_renderWorker.openDocumentSync(
+            rebasedDocumentId, destPath.toStdString(), m_currentPassword.toStdString());
+#endif
+    } else {
+        rebased.error = rebasedOpenErr;
+    }
     if (rebased.error != pdf::DocumentError::None) {
+        resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
+        m_retainedDocFd.close();
         m_hasDocument = false;
         m_workerErrorMessage = openErrorMessage(rebased.error, destPath);
         Q_EMIT loadError(tr("The PDF was saved, but the viewer could not reload the saved revision. Reopen the file to continue."));
@@ -3290,7 +3490,7 @@ bool PdfViewerWidget::saveDocument(const QString& targetPath) {
     const int64_t savedScrollX = currentDocScrollX();
     const int64_t savedScrollY = currentDocScrollY();
     m_preserveEditLogOnOpen = true;
-    applyOpenedDocument(rebasedDocumentId, destPath, m_currentPassword, rebased);
+    applyOpenedDocument(rebasedDocumentId, destPath, m_currentPassword, rebased, std::move(rebasedFd));
     m_preserveEditLogOnOpen = false;
     restoreReadingPosition(savedPage, savedZoom, savedScrollX, savedScrollY);
     return true;

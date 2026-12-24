@@ -24,6 +24,7 @@
 #include "ViewerRedactionController.h"
 #include "ViewerCropController.h"
 #include "ViewerInkController.h"
+#include "SignatureVerificationService.h"
 #include "cache/TileCache.h"
 #include "ipc/WorkerClient.h"
 #include "engine/PageText.h"
@@ -79,6 +80,11 @@ public:
     bool isEditInProgress() const noexcept { return m_editInProgress || m_recovering; }
     QString currentFilePath() const noexcept { return m_currentFilePath; }
     int pageCount() const noexcept { return m_pageCount; }
+
+    /// Latest offline digital signature verification report for the currently open document (backend only).
+    const SignatureReport& signatureReport() const noexcept { return m_signatureReport; }
+    bool isSignatureVerificationEnabled() const noexcept { return m_signatureVerificationEnabled; }
+    void setSignatureVerificationEnabled(bool enabled);
     int currentPage() const noexcept { return m_layoutController.currentPage(); }
     double currentZoom() const noexcept { return m_layoutController.currentZoom(); }
     int64_t currentDocumentId() const noexcept { return m_currentDocumentId; }
@@ -239,6 +245,9 @@ public:
     /// Called with the worker-written temp file's path after validation and before the destination is written.
     void setBeforeCommitHookForTesting(std::function<void(const QString&)> hook) { m_beforeCommitHook = std::move(hook); }
     void setBeforeValidationHookForTesting(std::function<void(const QString&)> hook) { m_beforeValidationHook = std::move(hook); }
+    SignatureVerificationService& signatureServiceForTesting() noexcept { return m_signatureService; }
+    int retainedDocumentFdForTesting() const noexcept { return m_retainedDocFd.fd(); }
+    const pdf::sig::FileIdentity& retainedDocumentIdentityForTesting() const noexcept { return m_retainedDocFd.identity(); }
 #endif
 
     // Text selection & copy APIs
@@ -335,6 +344,8 @@ Q_SIGNALS:
     void pageGeometryChanged(int pageIndex, const pdf::PageGeometry& geometry);
     void formFieldsLoaded(int pageIndex);
     void formFieldEdited(int pageIndex, const QString& fieldName, int controlIndex);
+    void signatureReportChanged();
+    void signatureVerificationProgress(int completedSignatures, int totalSignatures);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -359,6 +370,8 @@ private Q_SLOTS:
     void onSearchProgress(int64_t documentId, int64_t searchId, int pagesSearched, int totalPages);
     void onSearchCompleted(int64_t documentId, int64_t searchId, int totalMatches, bool truncated);
     void onDocumentOutlineReady(int64_t documentId, const std::vector<pdf::OutlineItem>& outline);
+    void onSignatureInfoReady(const pdf::ipc::SignatureInfoResponse& response);
+    void onSignatureVerificationFinished(const ui::SignatureReport& report);
 
 private:
     using TextPosition = ui::TextPosition;
@@ -385,9 +398,12 @@ private:
     void scrollToMatch(const pdf::SearchMatch& match);
 
     QString openErrorMessage(pdf::DocumentError error, const QString& filePath) const;
-    void applyOpenedDocument(int64_t newDocumentId, const QString& filePath, const QString& password, const pdf::OpenResult& result);
+    void applyOpenedDocument(int64_t newDocumentId, const QString& filePath, const QString& password,
+                             const pdf::OpenResult& result, RetainedDocumentFd retainedFd = {});
     void startAsyncOpen(const QString& filePath, const QString& password);
     void cancelPendingOpen();
+    void startSignatureVerification();
+    void resetSignatureVerification(bool emitIfPreviouslyReported);
 
     ViewerLayoutController m_layoutController;
     pdf::TileCache m_cache;
@@ -398,9 +414,18 @@ private:
     int64_t m_pendingOpenId{0};
     QString m_pendingOpenPath;
     QString m_pendingOpenPassword;
+    RetainedDocumentFd m_pendingOpenFd;
     bool m_hasQueuedOpen{false};
     QString m_queuedOpenPath;
     QString m_queuedOpenPassword;
+
+    RetainedDocumentFd m_retainedDocFd;
+    SignatureVerificationService m_signatureService;
+    SignatureReport m_signatureReport;
+    bool m_signatureVerificationEnabled{true};
+    bool m_signatureMetadataPending{false};
+    bool m_hadCompletedSignatureReport{false};
+    uint64_t m_activeSignatureGeneration{0};
 
     bool m_hasDocument{false};
     bool m_outlineRequestPending{false};
