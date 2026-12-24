@@ -121,7 +121,7 @@ jobs:
               mkdir -p "$WORKDIR/moc" "$WORKDIR/bin"
               ln -sf /app/bin/pdf_worker "$WORKDIR/bin/pdf_worker"
               ln -sf /app/bin/pdf_sig_verifier "$WORKDIR/bin/pdf_sig_verifier"
-              QT_CFLAGS=$(pkg-config --cflags Qt6Widgets Qt6Network Qt6PrintSupport Qt6Core | sed 's/-I/-isystem /g')
+              QT_CFLAGS=$(pkg-config --cflags Qt6Widgets Qt6Network Qt6PrintSupport Qt6Core | sed "s/-I/-isystem /g")
               QT_LIBS=$(pkg-config --libs Qt6Widgets Qt6Network Qt6PrintSupport Qt6Core)
               MOC=$(pkg-config --variable=libexecdir Qt6Core)/moc
               if [ ! -x "$MOC" ]; then
