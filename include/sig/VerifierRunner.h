@@ -2,6 +2,7 @@
 
 #include "sig/VerifierProtocol.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@ struct VerifierRunOptions {
     std::string helperPath;
     int timeoutMs = kDefaultVerifierTimeoutMs;
     std::vector<std::string> extraArgs;
+    const std::atomic<bool>* cancelFlag = nullptr;
 };
 
 enum class RunnerStatus {
@@ -28,6 +30,7 @@ enum class RunnerStatus {
     SendFailed,
     ReceiveFailed,
     TimedOut,
+    Cancelled,
     ProtocolError,
     HelperExitedUnexpectedly,
 };

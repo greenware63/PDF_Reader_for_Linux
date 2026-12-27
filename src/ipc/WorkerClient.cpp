@@ -381,13 +381,10 @@ void WorkerClient::flushOutgoing() {
     m_outgoingBytes = 0;
 }
 
-OpenResult WorkerClient::openDocumentSync(int64_t documentId, const std::string& filePath,
-                                          const std::string& password) {
+OpenResult WorkerClient::openDocumentFromFdSync(int64_t documentId, int docFd,
+                                                const std::string& displayPath,
+                                                const std::string& password) {
 #ifdef Q_OS_LINUX
-    const QString qPath = QString::fromStdString(filePath);
-    const QFileInfo fileInfo(qPath);
-    const std::string absPath = fileInfo.exists() ? fileInfo.absoluteFilePath().toStdString() : filePath;
-    int docFd = ::open(absPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
     if (docFd < 0) {
         OpenResult res;
         res.error = DocumentError::FileNotFound;
@@ -397,11 +394,6 @@ OpenResult WorkerClient::openDocumentSync(int64_t documentId, const std::string&
         ::close(docFd);
         return failedOpenResult();
     }
-#else
-    if (!ensureConnected()) {
-        return failedOpenResult();
-    }
-#endif
     if (m_watchdogEnabled && m_socket.state() == QLocalSocket::ConnectedState && m_watchdogIntervalMs > 0) {
         m_missedPings = 0;
         if (!m_watchdogTimer.isActive()) {
@@ -423,15 +415,14 @@ OpenResult WorkerClient::openDocumentSync(int64_t documentId, const std::string&
         });
     const auto failedConnection = connect(this, &WorkerClient::workerFailed, &loop, &QEventLoop::quit);
     connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-#ifdef Q_OS_LINUX
-    OpenDocumentRequest request{documentId, QString::fromStdString(absPath),
+
+    OpenDocumentRequest request{documentId, QString::fromStdString(displayPath),
                                 QString::fromStdString(password)};
-    sendOpenDocumentPacket(request, docFd);
-#else
-    OpenDocumentRequest request{documentId, QString::fromStdString(filePath),
-                                QString::fromStdString(password)};
-    sendMessage(MessageType::OpenDocumentRequest, serialize(request));
-#endif
+    if (!sendOpenDocumentPacket(request, docFd)) {
+        disconnect(responseConnection);
+        disconnect(failedConnection);
+        return failedOpenResult();
+    }
     timeout.start(RESPONSE_TIMEOUT_MS);
     loop.exec();
     disconnect(responseConnection);
@@ -440,21 +431,28 @@ OpenResult WorkerClient::openDocumentSync(int64_t documentId, const std::string&
         failWorker(tr("Timed out waiting for the PDF worker to open the document."));
     }
     return result;
+#else
+    if (docFd >= 0) {
+#if defined(_WIN32)
+        ::_close(docFd);
+#else
+        ::close(docFd);
+#endif
+    }
+    return openDocumentSync(documentId, displayPath, password);
+#endif
 }
 
-void WorkerClient::openDocumentAsync(int64_t documentId, const std::string& filePath,
-                                     const std::string& password) {
+void WorkerClient::openDocumentFromFdAsync(int64_t documentId, int docFd,
+                                           const std::string& displayPath,
+                                           const std::string& password) {
+#ifdef Q_OS_LINUX
     if (m_watchdogEnabled && m_socket.state() == QLocalSocket::ConnectedState && m_watchdogIntervalMs > 0) {
         m_missedPings = 0;
         if (!m_watchdogTimer.isActive()) {
             m_watchdogTimer.start(m_watchdogIntervalMs);
         }
     }
-#ifdef Q_OS_LINUX
-    const QString qPath = QString::fromStdString(filePath);
-    const QFileInfo fileInfo(qPath);
-    const std::string absPath = fileInfo.exists() ? fileInfo.absoluteFilePath().toStdString() : filePath;
-    int docFd = ::open(absPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
     if (docFd < 0) {
         QTimer::singleShot(0, this, [this, documentId]() {
             OpenResult res;
@@ -463,10 +461,83 @@ void WorkerClient::openDocumentAsync(int64_t documentId, const std::string& file
         });
         return;
     }
-    OpenDocumentRequest request{documentId, QString::fromStdString(absPath),
+    OpenDocumentRequest request{documentId, QString::fromStdString(displayPath),
                                 QString::fromStdString(password)};
     sendOpenDocumentPacket(request, docFd);
 #else
+    if (docFd >= 0) {
+#if defined(_WIN32)
+        ::_close(docFd);
+#else
+        ::close(docFd);
+#endif
+    }
+    openDocumentAsync(documentId, displayPath, password);
+#endif
+}
+
+OpenResult WorkerClient::openDocumentSync(int64_t documentId, const std::string& filePath,
+                                          const std::string& password) {
+#ifdef Q_OS_LINUX
+    const QString qPath = QString::fromStdString(filePath);
+    const QFileInfo fileInfo(qPath);
+    const std::string absPath = fileInfo.exists() ? fileInfo.absoluteFilePath().toStdString() : filePath;
+    int docFd = ::open(absPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    return openDocumentFromFdSync(documentId, docFd, absPath, password);
+#else
+    if (!ensureConnected()) {
+        return failedOpenResult();
+    }
+    if (m_watchdogEnabled && m_socket.state() == QLocalSocket::ConnectedState && m_watchdogIntervalMs > 0) {
+        m_missedPings = 0;
+        if (!m_watchdogTimer.isActive()) {
+            m_watchdogTimer.start(m_watchdogIntervalMs);
+        }
+    }
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    OpenResult result = failedOpenResult();
+    bool received = false;
+    const auto responseConnection = connect(this, &WorkerClient::documentOpened, &loop,
+        [&](int64_t id, OpenResult response) {
+            if (id == documentId) {
+                result = std::move(response);
+                received = true;
+                loop.quit();
+            }
+        });
+    const auto failedConnection = connect(this, &WorkerClient::workerFailed, &loop, &QEventLoop::quit);
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    OpenDocumentRequest request{documentId, QString::fromStdString(filePath),
+                                QString::fromStdString(password)};
+    sendMessage(MessageType::OpenDocumentRequest, serialize(request));
+    timeout.start(RESPONSE_TIMEOUT_MS);
+    loop.exec();
+    disconnect(responseConnection);
+    disconnect(failedConnection);
+    if (!received && !m_failureReported) {
+        failWorker(tr("Timed out waiting for the PDF worker to open the document."));
+    }
+    return result;
+#endif
+}
+
+void WorkerClient::openDocumentAsync(int64_t documentId, const std::string& filePath,
+                                     const std::string& password) {
+#ifdef Q_OS_LINUX
+    const QString qPath = QString::fromStdString(filePath);
+    const QFileInfo fileInfo(qPath);
+    const std::string absPath = fileInfo.exists() ? fileInfo.absoluteFilePath().toStdString() : filePath;
+    int docFd = ::open(absPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    openDocumentFromFdAsync(documentId, docFd, absPath, password);
+#else
+    if (m_watchdogEnabled && m_socket.state() == QLocalSocket::ConnectedState && m_watchdogIntervalMs > 0) {
+        m_missedPings = 0;
+        if (!m_watchdogTimer.isActive()) {
+            m_watchdogTimer.start(m_watchdogIntervalMs);
+        }
+    }
     OpenDocumentRequest request{documentId, QString::fromStdString(filePath),
                                 QString::fromStdString(password)};
     sendMessage(MessageType::OpenDocumentRequest, serialize(request));
