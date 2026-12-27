@@ -326,6 +326,28 @@ void testAllFixturesThroughViewer(const QString& fixtureDir,
     ui::PdfViewerWidget viewer;
     viewer.resize(800, 600);
 
+    // Verification defaults to off until the visible Signatures UI lands (T62).
+    REQUIRE(!viewer.isSignatureVerificationEnabled());
+    {
+        const QString validPdf = QDir(fixtureDir).filePath(QStringLiteral("01_valid.pdf"));
+        int signalsWhileDisabled = 0;
+        auto conn = QObject::connect(&viewer, &ui::PdfViewerWidget::signatureReportChanged,
+                                     [&]() { ++signalsWhileDisabled; });
+        REQUIRE_EQ(viewer.openDocument(validPdf), pdf::DocumentError::None);
+        QElapsedTimer wt;
+        wt.start();
+        while (wt.elapsed() < 150) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QObject::disconnect(conn);
+        REQUIRE_EQ(signalsWhileDisabled, 0);
+        REQUIRE_EQ(viewer.signatureReport().status, ui::SignatureReportStatus::Idle);
+        REQUIRE(viewer.signatureReport().signatures.empty());
+        viewer.closeDocument();
+    }
+    viewer.setSignatureVerificationEnabled(true);
+    REQUIRE(viewer.isSignatureVerificationEnabled());
+
 #ifdef PDF_WORKER_TEST_HOOKS
     viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
     viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -509,6 +531,7 @@ void testIdentityBinding(const QString& fixtureDir, const QString& combinedCaPat
 
     ui::PdfViewerWidget viewer;
     viewer.resize(800, 600);
+    viewer.setSignatureVerificationEnabled(true);
 #ifdef PDF_WORKER_TEST_HOOKS
     viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
     viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -663,6 +686,7 @@ void testCancelStaleAndFdHygiene(const QString& selfExePath,
 
     ui::PdfViewerWidget viewer;
     viewer.resize(800, 600);
+    viewer.setSignatureVerificationEnabled(true);
 #ifdef PDF_WORKER_TEST_HOOKS
     viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
     viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -939,6 +963,7 @@ void testFailureModes(const QString& selfExePath,
 
     ui::PdfViewerWidget viewer;
     viewer.resize(800, 600);
+    viewer.setSignatureVerificationEnabled(true);
 
     // Prepare oversized (> 4 MiB) CA file, directory path, and FIFO path.
     const QString oversizedCa = tempDir.filePath(QStringLiteral("oversized_ca.pem"));
@@ -1082,6 +1107,7 @@ void testLimitsAndSparse100MiB(const QString& fixtureDir,
         const QString pdf70 = buildManySignaturesPdf(tempDir, QStringLiteral("seventy_sigs.pdf"), 70);
         ui::PdfViewerWidget viewer;
         viewer.resize(800, 600);
+        viewer.setSignatureVerificationEnabled(true);
 #ifdef PDF_WORKER_TEST_HOOKS
         viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
         viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -1135,6 +1161,7 @@ void testLimitsAndSparse100MiB(const QString& fixtureDir,
         const QString sparsePdf = buildSparse100MiBSignedPdf(tempDir, validPdf);
         ui::PdfViewerWidget viewer;
         viewer.resize(800, 600);
+        viewer.setSignatureVerificationEnabled(true);
 #ifdef PDF_WORKER_TEST_HOOKS
         viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
         viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -1219,6 +1246,7 @@ void testSaveAndCrashRecovery(const QString& fixtureDir,
 
         ui::PdfViewerWidget viewer;
         viewer.resize(800, 600);
+        viewer.setSignatureVerificationEnabled(true);
 #ifdef PDF_WORKER_TEST_HOOKS
         viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
         viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
@@ -1263,6 +1291,7 @@ void testSaveAndCrashRecovery(const QString& fixtureDir,
 
         ui::PdfViewerWidget viewer;
         viewer.resize(800, 600);
+        viewer.setSignatureVerificationEnabled(true);
         viewer.signatureServiceForTesting().setEvalTimeOverrideForTesting(kFixedEvalTimeUnix);
         viewer.signatureServiceForTesting().setCaBundleEnvOverrideForTesting(
             CaBundleEnv{combinedCaPath.toStdString()});
