@@ -342,6 +342,10 @@ add_executable(pdf-reader
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
 )
@@ -417,6 +421,10 @@ add_executable(test_widget
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -482,6 +490,10 @@ add_executable(test_redaction_rotation
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -543,6 +555,10 @@ add_executable(test_page_geometry
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -614,6 +630,10 @@ add_executable(test_persistent_crop_rotation
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -688,6 +708,10 @@ add_executable(test_organize_pages
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -753,6 +777,10 @@ add_executable(test_viewer_characterization
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -816,6 +844,10 @@ add_executable(test_password_prompt
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/FreeTextLayout.h
@@ -1040,7 +1072,82 @@ if(UNIX)
         pdf_sig_runner
     )
     add_dependencies(test_signature_orchestrator pdf_worker pdf_sig_verifier)
+
+    # Visible Signatures panel, badge, MainWindow wiring & real-fixture E2E test suite (T62)
+    add_executable(test_signature_panel
+        tests/ui/test_signature_panel.cpp
+        src/ui/ColorMode.h
+        src/ui/ImageUtils.h
+        src/ui/FindBar.h
+        src/ui/FindBar.cpp
+        src/ui/ThumbnailListWidget.h
+        src/ui/ThumbnailListWidget.cpp
+        src/ui/SearchResultsWidget.h
+        src/ui/SearchResultsWidget.cpp
+        src/ui/PageOrganizePlan.h
+        src/ui/PageOrganizePlan.cpp
+        src/ui/PageSplitPlan.h
+        src/ui/PageSplitPlan.cpp
+        src/ui/OrganizePagesDialog.h
+        src/ui/OrganizePagesDialog.cpp
+        src/ui/SplitPagesDialog.h
+        src/ui/SplitPagesDialog.cpp
+        src/ui/SecondaryDocumentProbe.h
+        src/ui/SecondaryDocumentProbe.cpp
+        src/ui/SignatureDisplaySanitizer.h
+        src/ui/SignatureDisplaySanitizer.cpp
+        src/ui/SignaturesPanelWidget.h
+        src/ui/SignaturesPanelWidget.cpp
+        src/ui/MainWindow.h
+        src/ui/MainWindow.cpp
+        src/ui/FreeTextLayout.h
+        src/ui/FreeTextLayout.cpp
+        src/ui/ViewerLayoutController.h
+        src/ui/ViewerLayoutController.cpp
+        src/ui/ViewerTileController.h
+        src/ui/ViewerTileController.cpp
+        src/ui/ViewerSelectionController.h
+        src/ui/ViewerSelectionController.cpp
+        src/ui/ViewerSearchController.h
+        src/ui/ViewerSearchController.cpp
+        src/ui/ViewerRedactionController.h
+        src/ui/ViewerRedactionController.cpp
+        src/ui/ViewerCropController.h
+        src/ui/ViewerCropController.cpp
+        src/ui/ViewerInkController.cpp
+        src/ui/ViewerAnnotationBuilder.h
+        src/ui/ViewerAnnotationBuilder.cpp
+        src/ui/SignatureVerificationService.h
+        src/ui/SignatureVerificationService.cpp
+        src/ui/PdfViewerWidget.h
+        src/ui/PdfViewerWidget.cpp
+    )
+    if(ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_signature_panel PRIVATE PDF_WORKER_TEST_HOOKS=1)
+    endif()
+    target_include_directories(test_signature_panel PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(test_signature_panel PRIVATE
+        Qt6::Widgets
+        Qt6::PrintSupport
+        pdf_ipc
+        pdf_sig_structure
+        pdf_sig_runner
+    )
+    add_dependencies(test_signature_panel pdf_worker pdf_sig_verifier)
 endif()
+
+# Pure Qt-free, OpenSSL-free, PDFium-free display sanitizer & RFC 2253 test suite (T62)
+add_executable(test_signature_sanitizer
+    tests/ui/test_signature_sanitizer.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+)
+target_include_directories(test_signature_sanitizer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
 
 # CTest registration
 enable_testing()
@@ -1191,7 +1298,18 @@ if(UNIX)
                 "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/encrypted.pdf"
     )
+    add_test(
+        NAME SignaturePanelTestSuite
+        COMMAND test_signature_panel
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signatures"
+                "${CMAKE_CURRENT_SOURCE_DIR}/sample.pdf"
+    )
 endif()
+
+add_test(
+    NAME SignatureDisplaySanitizerTestSuite
+    COMMAND test_signature_sanitizer
+)
 
 if(WIN32)
     get_filename_component(COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -1245,6 +1363,9 @@ if(WIN32)
     )
     set_tests_properties(SignatureMetadataIpcTestSuite PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${QT_BIN_DIR};PATH=path_list_prepend:${COMPILER_BIN_DIR};QT_PLUGIN_PATH=set:${QT_PLUGIN_DIR};QT_QPA_PLATFORM=set:offscreen"
+    )
+    set_tests_properties(SignatureDisplaySanitizerTestSuite PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${COMPILER_BIN_DIR}"
     )
 endif()
 
@@ -1413,6 +1534,10 @@ add_executable(capture_screenshots EXCLUDE_FROM_ALL
     src/ui/SplitPagesDialog.cpp
     src/ui/SecondaryDocumentProbe.h
     src/ui/SecondaryDocumentProbe.cpp
+    src/ui/SignatureDisplaySanitizer.h
+    src/ui/SignatureDisplaySanitizer.cpp
+    src/ui/SignaturesPanelWidget.h
+    src/ui/SignaturesPanelWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
 )

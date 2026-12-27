@@ -2,6 +2,7 @@
 #include "ui/MainWindow.h"
 #include "ui/OrganizePagesDialog.h"
 #include "ui/PdfViewerWidget.h"
+#include "ui/SignaturesPanelWidget.h"
 #include "layout/DocumentLayout.h"
 
 #include <QAbstractItemView>
@@ -199,12 +200,19 @@ int main(int argc, char* argv[]) {
         QStringLiteral("Path to sample PDF fixture for annotation view."),
         QStringLiteral("path"),
         QStringLiteral("sample.pdf"));
+    QCommandLineOption sigDirOpt(
+        QStringList{QStringLiteral("s"), QStringLiteral("sig-dir")},
+        QStringLiteral("Path to signature fixtures directory for signatures screenshot."),
+        QStringLiteral("dir"),
+        QStringLiteral("tests/fixtures/signatures"));
     parser.addOption(outDirOpt);
     parser.addOption(sampleOpt);
+    parser.addOption(sigDirOpt);
     parser.process(app);
 
     const QString outDirPath = QFileInfo(parser.value(outDirOpt)).absoluteFilePath();
     const QString samplePath = QFileInfo(parser.value(sampleOpt)).absoluteFilePath();
+    const QString sigDirPath = QFileInfo(parser.value(sigDirOpt)).absoluteFilePath();
     if (!QFileInfo::exists(samplePath)) {
         std::cerr << "ERROR: sample PDF does not exist: " << samplePath.toStdString() << std::endl;
         return 1;
@@ -215,6 +223,8 @@ int main(int argc, char* argv[]) {
         std::cerr << "ERROR: failed to create temporary directory" << std::endl;
         return 1;
     }
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tempDir.path());
     const QString showcasePath = tempDir.filePath(QStringLiteral("architecture_overview.pdf"));
     if (!createShowcasePdf(showcasePath)) {
         std::cerr << "ERROR: failed to generate showcase PDF" << std::endl;
@@ -341,6 +351,43 @@ int main(int argc, char* argv[]) {
     while (viewer->editLog().canUndo()) {
         viewer->undoEdit();
     }
+
+    // 4. Signatures panel with verified multi-signature PDF, expanded details, and status-bar badge
+    const QString signedPdfPath = QDir(sigDirPath).filePath(QStringLiteral("13_two_sequential_sigs.pdf"));
+    const QString rootCaPath = QDir(sigDirPath).filePath(QStringLiteral("root.crt"));
+    if (QFileInfo::exists(signedPdfPath) && QFileInfo::exists(rootCaPath)) {
+        qputenv("SSL_CERT_FILE", rootCaPath.toUtf8());
+        window.setSignatureVerificationEnabled(true);
+        if (viewer->openDocument(signedPdfPath) != pdf::DocumentError::None) {
+            std::cerr << "ERROR: failed to open signed PDF: " << signedPdfPath.toStdString() << std::endl;
+            return 1;
+        }
+        const bool verified = waitUntil([&]() {
+            return viewer->signatureReport().status == ui::SignatureReportStatus::Completed;
+        }, 12000);
+        if (!verified) {
+            std::cerr << "ERROR: timed out waiting for signature verification in screenshot tool" << std::endl;
+            return 1;
+        }
+        window.showSignaturesPanel();
+        if (window.sidebarDock()) {
+            window.resizeDocks({window.sidebarDock()}, {380}, Qt::Horizontal);
+        }
+        if (auto* panel = window.signaturesPanel()) {
+            if (auto* toggle0 = panel->findChild<QPushButton*>(QStringLiteral("SignatureDetailsToggle_0"))) {
+                if (!toggle0->isChecked()) {
+                    toggle0->click();
+                }
+            }
+        }
+        viewer->zoomFitWidth();
+        viewer->waitForRendering();
+        pumpFor(200);
+        if (!saveWidgetPng(&window, outDir.filePath(QStringLiteral("signatures.png")))) {
+            return 1;
+        }
+    }
+
     viewer->closeDocument();
     return 0;
 }

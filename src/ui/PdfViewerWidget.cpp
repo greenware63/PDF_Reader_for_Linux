@@ -3240,10 +3240,12 @@ void PdfViewerWidget::onSignatureInfoReady(const pdf::ipc::SignatureInfoResponse
     }
 
     const int jobFd = m_retainedDocFd.dupCloexec();
+    m_signatureReport.totalSignatureCount = response.totalCount;
     m_activeSignatureGeneration = m_signatureService.verifyDocument(
         m_currentDocumentId, jobFd, m_retainedDocFd.identity(),
         response.totalCount, response.signatures);
     m_signatureReport.generation = m_activeSignatureGeneration;
+    Q_EMIT signatureVerificationProgress(0, static_cast<int>(response.signatures.size()));
 }
 
 void PdfViewerWidget::onSignatureVerificationFinished(const ui::SignatureReport& report) {

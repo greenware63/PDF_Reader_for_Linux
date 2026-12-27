@@ -521,6 +521,7 @@ MainWindow::MainWindow(QWidget* parent)
             m_viewMode = static_cast<layout::ViewMode>(savedMode);
         }
     }
+    m_verifySignaturesEnabled = settings.value(QStringLiteral("verifySignatures"), true).toBool();
 
     setupUi();
     setupActions();
@@ -673,6 +674,13 @@ void MainWindow::setupUi() {
     m_searchResultsWidget = new SearchResultsWidget(m_sidebarTabs);
     m_searchResultsWidget->setViewer(m_viewer);
     m_sidebarTabs->addTab(m_searchResultsWidget, tr("Search"));
+
+    // Signatures panel lives in the left dock (inserted dynamically next to Pages/Bookmarks only
+    // when the active document contains signatures; parented to m_sidebarDock so detaching never leaks).
+    m_signaturesPanel = new SignaturesPanelWidget(m_sidebarDock);
+    m_signaturesPanel->setColorMode(m_colorMode);
+    m_signaturesPanel->hide();
+
     connect(m_searchResultsWidget, &SearchResultsWidget::resultCountChanged, this, [this](int count) {
         const int idx = m_sidebarTabs->indexOf(m_searchResultsWidget);
         if (idx >= 0) {
@@ -696,6 +704,16 @@ void MainWindow::setupUi() {
         }
     });
 
+    m_signatureStatusButton = new QPushButton(this);
+    m_signatureStatusButton->setObjectName(QStringLiteral("SignatureStatusBadge"));
+    m_signatureStatusButton->setProperty("signatureBadge", true);
+    m_signatureStatusButton->setCursor(Qt::PointingHandCursor);
+    m_signatureStatusButton->setToolTip(tr("Open the Signatures panel"));
+    m_signatureStatusButton->setAccessibleName(tr("Document signature status"));
+    connect(m_signatureStatusButton, &QPushButton::clicked, this, &MainWindow::showSignaturesPanel);
+    m_signatureStatusButton->hide();
+    statusBar()->addPermanentWidget(m_signatureStatusButton);
+
     statusBar()->showMessage(tr("Ready - Open a PDF to begin"));
 }
 
@@ -703,6 +721,7 @@ PdfViewerWidget* MainWindow::createViewerTab(const QString& title) {
     auto* viewer = new PdfViewerWidget(m_docTabs);
     viewer->setColorMode(m_colorMode);
     viewer->setViewMode(m_viewMode);
+    viewer->setSignatureVerificationEnabled(m_verifySignaturesEnabled);
     connectViewer(viewer);
     const QString tabTitle = title.isEmpty() ? tr("Untitled") : title;
     m_docTabs->addTab(viewer, tabTitle);
@@ -801,6 +820,17 @@ void MainWindow::connectViewer(PdfViewerWidget* viewer) {
         if (m_squigglyAction) m_squigglyAction->setEnabled(canMarkup);
         updateStickyNoteAction();
     });
+    connect(viewer, &PdfViewerWidget::signatureReportChanged, this, [this, viewer]() {
+        if (viewer == currentViewer()) {
+            onSignatureReportChanged();
+        }
+    });
+    connect(viewer, &PdfViewerWidget::signatureVerificationProgress, this,
+            [this, viewer](int completed, int total) {
+                if (viewer == currentViewer()) {
+                    onSignatureVerificationProgress(completed, total);
+                }
+            });
 }
 
 void MainWindow::setupActions() {
@@ -976,6 +1006,13 @@ void MainWindow::setupActions() {
         if (m_sidebarDock) m_sidebarDock->setVisible(!m_sidebarDock->isVisible());
     });
     m_toggleSidebarAction->setShortcut(QKeySequence(Qt::Key_F4));
+
+    m_verifySignaturesAction = viewMenu->addAction(tr("&Verify Signatures"));
+    m_verifySignaturesAction->setObjectName(QStringLiteral("verifySignaturesAction"));
+    m_verifySignaturesAction->setCheckable(true);
+    m_verifySignaturesAction->setChecked(m_verifySignaturesEnabled);
+    m_verifySignaturesAction->setToolTip(tr("Verify digital signatures offline when opening PDF documents"));
+    connect(m_verifySignaturesAction, &QAction::toggled, this, &MainWindow::setSignatureVerificationEnabled);
 
     m_colorMenu = viewMenu->addMenu(tr("&Color Mode"));
     auto* colorGroup = new QActionGroup(this);
@@ -1181,6 +1218,15 @@ void MainWindow::setColorMode(ColorMode mode) {
         if (auto* v = viewerAt(i)) {
             v->setColorMode(mode);
         }
+    }
+    if (m_signaturesPanel) {
+        m_signaturesPanel->setColorMode(mode);
+    }
+    if (m_signatureStatusButton && m_signatureStatusButton->isVisible()) {
+        updateSignatureUiFromReport(m_lastDisplayedSignatureReport,
+                                    m_lastSignatureProgressActive,
+                                    m_lastSignatureProgressCompleted,
+                                    m_lastSignatureProgressTotal);
     }
 }
 
@@ -1506,6 +1552,7 @@ void MainWindow::onCurrentTabChanged(int index) {
         m_findBar->clear();
         m_viewer->clearSearch();
     }
+    onSignatureReportChanged();
 }
 
 void MainWindow::loadRecentFiles() {
@@ -3221,5 +3268,138 @@ void MainWindow::splitPdf() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(dialog.outputDirectory()));
     }
 }
+
+void MainWindow::setSignatureVerificationEnabled(bool enabled) {
+    if (m_verifySignaturesEnabled != enabled) {
+        m_verifySignaturesEnabled = enabled;
+        QSettings settings = makeAppSettings();
+        settings.setValue(QStringLiteral("verifySignatures"), enabled);
+    }
+    if (m_verifySignaturesAction && m_verifySignaturesAction->isChecked() != enabled) {
+        const QSignalBlocker blocker(m_verifySignaturesAction);
+        m_verifySignaturesAction->setChecked(enabled);
+    }
+    for (int i = 0; i < tabCount(); ++i) {
+        if (auto* v = viewerAt(i)) {
+            v->setSignatureVerificationEnabled(enabled);
+        }
+    }
+    if (!enabled) {
+        updateSignatureUiFromReport(SignatureReport{});
+    } else {
+        onSignatureReportChanged();
+    }
+}
+
+void MainWindow::showSignaturesPanel() {
+    if (!m_sidebarDock || !m_sidebarTabs || !m_signaturesPanel) {
+        return;
+    }
+    const int idx = m_sidebarTabs->indexOf(m_signaturesPanel);
+    if (idx < 0) {
+        return;
+    }
+    m_sidebarDock->show();
+    m_sidebarDock->raise();
+    m_sidebarTabs->setCurrentIndex(idx);
+}
+
+void MainWindow::onSignatureReportChanged() {
+    auto* viewer = currentViewer();
+    if (!m_verifySignaturesEnabled || !viewer || !viewer->isDocumentOpen()) {
+        updateSignatureUiFromReport(SignatureReport{});
+        return;
+    }
+    updateSignatureUiFromReport(viewer->signatureReport());
+}
+
+void MainWindow::onSignatureVerificationProgress(int completed, int total) {
+    auto* viewer = currentViewer();
+    if (!m_verifySignaturesEnabled || !viewer || !viewer->isDocumentOpen() || total <= 0) {
+        return;
+    }
+    SignatureReport prog = viewer->signatureReport();
+    prog.status = SignatureReportStatus::InProgress;
+    prog.totalSignatureCount = std::max(prog.totalSignatureCount, total);
+    updateSignatureUiFromReport(prog, /*isProgress=*/true, completed, total);
+}
+
+void MainWindow::updateSignatureUiFromReport(const SignatureReport& report,
+                                             bool isProgress,
+                                             int completed,
+                                             int total) {
+    m_lastDisplayedSignatureReport = report;
+    m_lastSignatureProgressActive = isProgress;
+    m_lastSignatureProgressCompleted = completed;
+    m_lastSignatureProgressTotal = total;
+
+    if (!m_sidebarTabs || !m_signaturesPanel || !m_signatureStatusButton) {
+        return;
+    }
+
+    const bool showSignaturesUi =
+        (isProgress && total > 0) ||
+        (report.status == SignatureReportStatus::InProgress && report.totalSignatureCount > 0) ||
+        report.status == SignatureReportStatus::Completed ||
+        report.status == SignatureReportStatus::DocumentChanged ||
+        report.status == SignatureReportStatus::MetadataFailed ||
+        (report.status == SignatureReportStatus::Unavailable &&
+         (report.totalSignatureCount > 0 || !report.signatures.empty()));
+
+    if (!showSignaturesUi) {
+        const int existingIdx = m_sidebarTabs->indexOf(m_signaturesPanel);
+        if (existingIdx >= 0) {
+            m_sidebarTabs->removeTab(existingIdx);
+            m_signaturesPanel->hide();
+        }
+        m_signaturesPanel->clearReport();
+        m_signatureStatusButton->hide();
+        return;
+    }
+
+    // Place the Signatures tab next to Pages (0) and Bookmarks (1), before Search.
+    int tabIdx = m_sidebarTabs->indexOf(m_signaturesPanel);
+    if (tabIdx < 0) {
+        const int insertPos = std::min(2, m_sidebarTabs->count());
+        tabIdx = m_sidebarTabs->insertTab(insertPos, m_signaturesPanel, tr("Signatures"));
+    }
+    const QString tabTitle = (report.totalSignatureCount > 0)
+                                 ? tr("Signatures (%1)").arg(report.totalSignatureCount)
+                                 : tr("Signatures");
+    m_sidebarTabs->setTabText(tabIdx, tabTitle);
+
+    SignatureBadgeVisualState badgeState = SignatureBadgeVisualState::CannotVerify;
+    QString statusText;
+
+    if (isProgress || report.status == SignatureReportStatus::InProgress) {
+        const int effTotal = (total > 0) ? total : report.totalSignatureCount;
+        m_signaturesPanel->setVerifyingProgress(completed, effTotal);
+        badgeState = SignatureBadgeVisualState::InProgress;
+        statusText = (effTotal > 0) ? tr("Verifying… (%1/%2)").arg(completed).arg(effTotal)
+                                    : tr("Verifying…");
+    } else {
+        m_signaturesPanel->setReport(report);
+        if (report.status == SignatureReportStatus::DocumentChanged || report.documentChangedOnDisk) {
+            badgeState = SignatureBadgeVisualState::CannotVerify;
+            statusText = tr("Document changed on disk");
+        } else {
+            badgeState = signatureBadgeVisualFor(report.documentBadge);
+            statusText = signatureBadgeTextFor(report.documentBadge);
+        }
+    }
+
+    m_signatureStatusButton->setIcon(createSignatureBadgeIcon(badgeState, m_colorMode, 14));
+    m_signatureStatusButton->setText(statusText);
+    m_signatureStatusButton->setAccessibleName(
+        tr("Signature status: %1. Activate to open Signatures panel.").arg(statusText));
+    m_signatureStatusButton->setStyleSheet(signatureStatusButtonStyleSheet(badgeState, m_colorMode));
+    m_signatureStatusButton->show();
+}
+
+#ifdef PDF_WORKER_TEST_HOOKS
+void MainWindow::setSignatureReportForTesting(const SignatureReport& report) {
+    updateSignatureUiFromReport(report);
+}
+#endif
 
 } // namespace ui

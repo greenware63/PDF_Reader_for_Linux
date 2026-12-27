@@ -81,8 +81,8 @@ public:
     QString currentFilePath() const noexcept { return m_currentFilePath; }
     int pageCount() const noexcept { return m_pageCount; }
 
-    /// Latest offline digital signature verification report for the currently open document (backend only).
-    /// Verification defaults to off until the visible Signatures UI lands (T62).
+    /// Latest offline digital signature verification report for the currently open document.
+    /// Verification defaults to enabled and runs asynchronously after a signed document opens.
     const SignatureReport& signatureReport() const noexcept { return m_signatureReport; }
     bool isSignatureVerificationEnabled() const noexcept { return m_signatureVerificationEnabled; }
     void setSignatureVerificationEnabled(bool enabled);
@@ -423,7 +423,7 @@ private:
     RetainedDocumentFd m_retainedDocFd;
     SignatureVerificationService m_signatureService;
     SignatureReport m_signatureReport;
-    bool m_signatureVerificationEnabled{false};
+    bool m_signatureVerificationEnabled{true};
     bool m_signatureMetadataPending{false};
     bool m_hadCompletedSignatureReport{false};
     uint64_t m_activeSignatureGeneration{0};
