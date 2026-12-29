@@ -326,7 +326,9 @@ void testAllFixturesThroughViewer(const QString& fixtureDir,
     ui::PdfViewerWidget viewer;
     viewer.resize(800, 600);
 
-    // Verification defaults to off until the visible Signatures UI lands (T62).
+    // Verification defaults to on (T62); verify disabling prevents background verification.
+    REQUIRE(viewer.isSignatureVerificationEnabled());
+    viewer.setSignatureVerificationEnabled(false);
     REQUIRE(!viewer.isSignatureVerificationEnabled());
     {
         const QString validPdf = QDir(fixtureDir).filePath(QStringLiteral("01_valid.pdf"));

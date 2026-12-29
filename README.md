@@ -31,6 +31,7 @@ See [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) for the full feature-by-fea
 | **Document view & thumbnail sidebar** | [![Document view with sidebar](docs/screenshots/viewer-sidebar.png)](docs/screenshots/viewer-sidebar.png) |
 | **Organize Pages dialog** | [![Organize Pages dialog](docs/screenshots/organize-pages.png)](docs/screenshots/organize-pages.png) |
 | **Annotation tools** | [![Annotation tools](docs/screenshots/annotations.png)](docs/screenshots/annotations.png) |
+| **Digital signatures panel** | [![Digital signatures panel](docs/screenshots/signatures.png)](docs/screenshots/signatures.png) |
 
 ## Install
 
@@ -167,6 +168,8 @@ Design specs: [`docs/threat_model.md`](docs/threat_model.md) (Threats T1–T21),
 | `SignatureOracleTestSuite` | [`tests/test_signature_oracle.py`](tests/test_signature_oracle.py) | Cross-checks the sandboxed `pdf_sig_verifier` pipeline (`tools/sig_verify_tool.cpp`) against Poppler `pdfsig` and `openssl cms -verify -binary` across all synthetic and real-world producer fixtures on Unix (Threat T24). |
 | `SignatureMetadataIpcTestSuite` | [`tests/sig/test_sig_metadata_ipc.cpp`](tests/sig/test_sig_metadata_ipc.cpp) | Protocol v22 `SignatureInfoRequest`/`SignatureInfoResponse` wire validation, real worker metadata extraction across promoted fixtures and real-world corpus, 64-entry cap, hostile ByteRange/`/Reason` handling, wrong document-id rejection, and hung-worker timeout handling (Threat T24). |
 | `SignatureOrchestratorTestSuite` | [`tests/ui/test_signature_orchestrator.cpp`](tests/ui/test_signature_orchestrator.cpp) | Off-thread `SignatureVerificationService` and `PdfViewerWidget` backend integration on Unix: retained open-descriptor `FileIdentity` binding (append, mtime touch, mid-hash mutate, rename survival), `QCryptographicHash` hashing, race-free `open`+`fstat` CA bundle FD passing, all promoted fixtures and real-world corpus, cancel/helper-kill and FD hygiene, stale-report dropping, failure modes, 100 MiB sparse hashing/1-chunk cancel, >64 signature cap, incremental save re-verification, and crash recovery (Threat T24). |
+| `SignatureDisplaySanitizerTestSuite` | [`tests/ui/test_signature_sanitizer.cpp`](tests/ui/test_signature_sanitizer.cpp) | Pure Qt-free display string sanitizer and RFC 2253 `CN` extractor: strict UTF-8 validation, C0/C1 control and newline collapsing, Unicode bidirectional and invisible/tag stripping, mixed Latin+Cyrillic/Greek lookalike detection, length capping, literal markup preservation, and escaped comma/plus subject parsing (Threat T24). |
+| `SignaturePanelTestSuite` | [`tests/ui/test_signature_panel.cpp`](tests/ui/test_signature_panel.cpp) | Visible `SignaturesPanelWidget`, accessible badge chips, `MainWindow` sidebar tab and status-bar badge wiring, `View > Verify Signatures` persistence, plain-text/non-rich-text widget-tree invariants, PDF-order sorting, claimed-time labeling, hostile string notices, and real-fixture end-to-end checks on Unix (Threat T24). |
 
 To verify Landlock confinement and host font mapping inside the Flatpak runtime on Linux/WSL2:
 

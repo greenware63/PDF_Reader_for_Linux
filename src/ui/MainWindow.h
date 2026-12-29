@@ -12,10 +12,12 @@
 #include "FindBar.h"
 #include "ThumbnailListWidget.h"
 #include "SearchResultsWidget.h"
+#include "SignaturesPanelWidget.h"
 
 class QDialog;
 class QLineEdit;
 class QLabel;
+class QPushButton;
 class QDockWidget;
 class QTabWidget;
 class QTreeView;
@@ -143,6 +145,7 @@ public:
     void setSplitBeforePublishHookForTesting(SplitBeforePublishHook hook) { m_splitBeforePublishHookForTesting = std::move(hook); }
     using SplitHardLinker = std::function<std::error_code(const QString&, const QString&)>;
     void setSplitHardLinkerForTesting(SplitHardLinker linker) { m_splitHardLinkerForTesting = std::move(linker); }
+    void setSignatureReportForTesting(const SignatureReport& report);
 #endif
 
     /// Validates a worker-written organized PDF file before atomic commit.
@@ -175,6 +178,12 @@ public:
     QTabWidget* sidebarTabs() const noexcept { return m_sidebarTabs; }
     ThumbnailListWidget* thumbnailWidget() const noexcept { return m_thumbnailWidget; }
     SearchResultsWidget* searchResultsWidget() const noexcept { return m_searchResultsWidget; }
+    SignaturesPanelWidget* signaturesPanel() const noexcept { return m_signaturesPanel; }
+    QPushButton* signatureStatusButton() const noexcept { return m_signatureStatusButton; }
+    QAction* verifySignaturesAction() const noexcept { return m_verifySignaturesAction; }
+    bool isSignatureVerificationEnabled() const noexcept { return m_verifySignaturesEnabled; }
+    void setSignatureVerificationEnabled(bool enabled);
+    void showSignaturesPanel();
     QTreeView* outlineView() const noexcept { return m_outlineView; }
     QStandardItemModel* outlineModel() const noexcept { return m_outlineModel; }
     QMenu* recentFilesMenu() const noexcept { return m_recentFilesMenu; }
@@ -236,12 +245,16 @@ private Q_SLOTS:
     void onCropModeChanged(bool enabled);
     void onCropPendingChanged(bool hasPending);
     void onEditLogDirtyChanged(bool dirty);
+    void onSignatureReportChanged();
+    void onSignatureVerificationProgress(int completed, int total);
 
 private:
     class WorkerBusyGuard;
     class SplitPartPermissionGuard;
     void setupUi();
     void setupActions();
+    void updateSignatureUiFromReport(const SignatureReport& report, bool isProgress = false,
+                                     int completed = 0, int total = 0);
     void showPasswordDialog(const QString& filePath, bool incorrectPassword);
     void closePasswordDialog();
     void loadRecentFiles();
@@ -268,6 +281,14 @@ private:
     QTabWidget* m_sidebarTabs{nullptr};
     ThumbnailListWidget* m_thumbnailWidget{nullptr};
     SearchResultsWidget* m_searchResultsWidget{nullptr};
+    SignaturesPanelWidget* m_signaturesPanel{nullptr};
+    QPushButton* m_signatureStatusButton{nullptr};
+    QAction* m_verifySignaturesAction{nullptr};
+    bool m_verifySignaturesEnabled{true};
+    SignatureReport m_lastDisplayedSignatureReport{};
+    bool m_lastSignatureProgressActive{false};
+    int m_lastSignatureProgressCompleted{0};
+    int m_lastSignatureProgressTotal{0};
     QStackedWidget* m_sidebarStack{nullptr};
     QTreeView* m_outlineView{nullptr};
     QStandardItemModel* m_outlineModel{nullptr};
