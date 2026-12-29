@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -101,6 +102,15 @@ QLabel* makePlainLabel(const QString& text, QWidget* parent, const QString& obje
         label->setObjectName(objectName);
     }
     return label;
+}
+
+void clipLabelHeight(QLabel* label, int maxLines) {
+    if (!label || maxLines <= 0) {
+        return;
+    }
+    const QFontMetrics fm(label->font());
+    const int lineH = std::max(14, fm.lineSpacing());
+    label->setMaximumHeight(lineH * maxLines + 8);
 }
 
 QString trustStoreSourceDisplay(pdf::sig::CaBundleSource source) {
@@ -816,7 +826,10 @@ void SignaturesPanelWidget::rebuildCards() {
         };
         const bool anyModified = anyFlag([](const SanitizedDisplayString& s) {
             return s.wasModified || s.hadControls || s.hadBidi || s.hadInvisible ||
-                   s.hadInvalidUtf8 || s.truncated;
+                   s.hadExcessCombiningMarks || s.hadInvalidUtf8 || s.truncated;
+        });
+        const bool anyExcessCombining = anyFlag([](const SanitizedDisplayString& s) {
+            return s.hadExcessCombiningMarks;
         });
         const bool anyMixedScripts = anyFlag([](const SanitizedDisplayString& s) {
             return s.mixedScripts;
@@ -841,16 +854,23 @@ void SignaturesPanelWidget::rebuildCards() {
                              m_colorMode);
         cardLayout->addWidget(entryBadge);
 
-        // Signer display name (plain text).
-        const QString signerDisplay = cnInfo.displayName.empty()
-                                          ? tr("Signature #%1 (unknown signer)").arg(entry.index + 1)
-                                          : QString::fromStdString(cnInfo.displayName);
+        // Signer display name (plain text; show "(no name)" when a raw subject sanitized to empty).
+        QString signerDisplay;
+        if (!cnInfo.displayName.empty()) {
+            signerDisplay = QString::fromStdString(cnInfo.displayName);
+        } else if (!entry.signerSubject.empty()) {
+            signerDisplay = tr("(no name)");
+        } else {
+            signerDisplay = tr("Signature #%1 (unknown signer)").arg(entry.index + 1);
+        }
         auto* signerLabel = makePlainLabel(signerDisplay, card, QStringLiteral("SignatureSignerName_%1").arg(pos));
         signerLabel->setProperty("signatureRole", QStringLiteral("signerName"));
+        signerLabel->setProperty("pdfDerivedLabel", true);
         signerLabel->setAccessibleName(tr("Signer name for signature %1").arg(entry.index + 1));
         QFont signerFont = signerLabel->font();
         signerFont.setBold(true);
         signerLabel->setFont(signerFont);
+        clipLabelHeight(signerLabel, 4);
         cardLayout->addWidget(signerLabel);
 
         // Coverage message (with sanitized later signer name).
@@ -860,7 +880,9 @@ void SignaturesPanelWidget::rebuildCards() {
         const QString summaryLine = formatEntrySummaryLine(entry, coverageMessage);
         auto* summaryLabel = makePlainLabel(summaryLine, card, QStringLiteral("SignatureSummary_%1").arg(pos));
         summaryLabel->setProperty("signatureRole", QStringLiteral("summary"));
+        summaryLabel->setProperty("pdfDerivedLabel", true);
         summaryLabel->setAccessibleName(tr("Verification summary for signature %1").arg(entry.index + 1));
+        clipLabelHeight(summaryLabel, 6);
         cardLayout->addWidget(summaryLabel);
 
         // Unusual-characters / mixed-script notice whenever any PDF/certificate text was modified or flagged.
@@ -902,7 +924,8 @@ void SignaturesPanelWidget::rebuildCards() {
         detailsLayout->setSpacing(6);
 
         auto addDetailRow = [&](const QString& labelText, const QString& valueText,
-                                const QString& objName, const QString& accName) {
+                                const QString& objName, const QString& accName,
+                                int maxLines = 8) {
             auto* rowBox = new QWidget(detailsWidget);
             auto* rowLayout = new QVBoxLayout(rowBox);
             rowLayout->setContentsMargins(0, 0, 0, 0);
@@ -916,9 +939,11 @@ void SignaturesPanelWidget::rebuildCards() {
             keyLbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
             auto* valLbl = makePlainLabel(valueText, rowBox, objName);
+            valLbl->setProperty("pdfDerivedLabel", true);
             valLbl->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
             valLbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
             valLbl->setAccessibleName(accName);
+            clipLabelHeight(valLbl, maxLines);
 
             rowLayout->addWidget(keyLbl);
             rowLayout->addWidget(valLbl);
@@ -926,8 +951,11 @@ void SignaturesPanelWidget::rebuildCards() {
         };
 
         const QString notAvail = tr("Not available");
+        const QString subjectDisplay = !sanSubject.text.empty()
+                                           ? QString::fromStdString(sanSubject.text)
+                                           : (!entry.signerSubject.empty() ? tr("(no name)") : notAvail);
         addDetailRow(tr("Subject"),
-                     sanSubject.text.empty() ? notAvail : QString::fromStdString(sanSubject.text),
+                     subjectDisplay,
                      QStringLiteral("SignatureDetailSubject_%1").arg(pos),
                      tr("Signer certificate subject"));
         addDetailRow(tr("Issuer"),
@@ -973,9 +1001,11 @@ void SignaturesPanelWidget::rebuildCards() {
                 fpFormatted.isEmpty() ? notAvail : fpFormatted,
                 fpRow,
                 QStringLiteral("SignatureDetailFingerprint_%1").arg(pos));
+            fpLabel->setProperty("pdfDerivedLabel", true);
             fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
             fpLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
             fpLabel->setAccessibleName(tr("Certificate SHA-256 fingerprint"));
+            clipLabelHeight(fpLabel, 5);
             fpLayout->addWidget(fpLabel, 1);
 
             auto* copyBtn = new QPushButton(tr("Copy"), fpRow);
@@ -1074,6 +1104,9 @@ void SignaturesPanelWidget::rebuildCards() {
                                    ? tr("Verifier helper could not complete verification")
                                    : QString::fromStdString(sanDiag.text));
         }
+        if (anyExcessCombining) {
+            warnings.push_back(tr("Excess stacked combining marks were removed from certificate or signature text"));
+        }
         if (anyModified) {
             warnings.push_back(tr("Unusual characters were removed from certificate or signature text"));
         }
@@ -1085,7 +1118,8 @@ void SignaturesPanelWidget::rebuildCards() {
         addDetailRow(tr("Warnings"),
                      warnings.isEmpty() ? tr("None") : warnings.join(QStringLiteral("\n")),
                      QStringLiteral("SignatureDetailWarnings_%1").arg(pos),
-                     tr("Signature verification warnings"));
+                     tr("Signature verification warnings"),
+                     10);
 
         cardLayout->addWidget(detailsWidget);
 

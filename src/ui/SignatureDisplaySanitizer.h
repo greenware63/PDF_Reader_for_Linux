@@ -8,6 +8,7 @@
 namespace ui {
 
 inline constexpr size_t kDefaultMaxDisplayCodePoints = 256;
+inline constexpr size_t kMaxCombiningMarksPerBase = 3;
 
 /// Result of sanitizing untrusted PDF or X.509 certificate text for plain-text UI display.
 /// Pure C++20, zero Qt dependencies. Never interprets markup.
@@ -17,12 +18,14 @@ struct SanitizedDisplayString {
     bool hadControls{false};
     bool hadBidi{false};
     bool hadInvisible{false};
+    bool hadExcessCombiningMarks{false};
     bool mixedScripts{false};
     bool truncated{false};
     bool hadInvalidUtf8{false};
 
     [[nodiscard]] bool hasAnyNotice() const noexcept {
-        return wasModified || hadControls || hadBidi || hadInvisible || mixedScripts || truncated || hadInvalidUtf8;
+        return wasModified || hadControls || hadBidi || hadInvisible || hadExcessCombiningMarks ||
+               mixedScripts || truncated || hadInvalidUtf8;
     }
 };
 

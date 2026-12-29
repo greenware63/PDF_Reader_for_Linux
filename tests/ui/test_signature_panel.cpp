@@ -114,6 +114,9 @@ void assertPanelWidgetTreeInvariants(ui::SignaturesPanelWidget& panel,
     REQUIRE(!labels.isEmpty());
     for (QLabel* lbl : labels) {
         REQUIRE_EQ(lbl->textFormat(), Qt::PlainText);
+        if (lbl->property("pdfDerivedLabel").toBool()) {
+            REQUIRE(lbl->maximumHeight() < QWIDGETSIZE_MAX);
+        }
     }
 
     const auto allWidgets = panel.findChildren<QWidget*>();
@@ -457,6 +460,72 @@ void testSyntheticPanelStates() {
         REQUIRE(notice0 != nullptr);
         REQUIRE(notice0->text().contains(QStringLiteral("Unusual characters removed")));
         REQUIRE(notice0->text().contains(QStringLiteral("mixed scripts")));
+    }
+
+    // 2e-bis. Name made solely of invisible characters (Hangul Filler / Braille Blank / ZWSP)
+    // must show "(no name)" placeholder AND the unusual-characters notice.
+    {
+        for (const std::string& invisibleSubject : {
+                 std::string("CN=\xE3\x85\xA4\xE2\x80\x8B,O=Example"),
+                 std::string("\xE3\x85\xA4\xE2\xA0\x80\xE2\x80\x8B"),
+             }) {
+            ui::SignatureReport rep{};
+            rep.status = ui::SignatureReportStatus::Completed;
+            rep.totalSignatureCount = 1;
+            rep.caBundleSource = CaBundleSource::HelperDefaultPath;
+            rep.documentBadge = TopLevelBadge::ValidWithWarnings;
+            auto e = makeSyntheticEntry(0, IntegrityStatus::Intact, SignerTrustStatus::UnknownIssuer,
+                                        CoverageStatus::WholeDocument, SigningTimeKind::ClaimedTimeOnly,
+                                        invisibleSubject);
+            rep.signatures.push_back(e);
+
+            panel.setReport(rep);
+            assertPanelWidgetTreeInvariants(panel);
+
+            auto* name0 = panel.findChild<QLabel*>(QStringLiteral("SignatureSignerName_0"));
+            REQUIRE(name0 != nullptr);
+            REQUIRE_EQ(name0->text(), QStringLiteral("(no name)"));
+
+            auto* notice0 = panel.findChild<QLabel*>(QStringLiteral("SignatureSanitizerNotice_0"));
+            REQUIRE(notice0 != nullptr);
+            REQUIRE(!notice0->isHidden());
+            REQUIRE(notice0->text().contains(QStringLiteral("Unusual characters removed")));
+        }
+    }
+
+    // 2e-ter. Stacked combining marks (Zalgo) capped at 3 per base, flagged, with clipped label height.
+    {
+        std::string zalgoCn = "CN=Zalgo";
+        for (int i = 0; i < 15; ++i) {
+            zalgoCn.append("\xCC\x81");
+        }
+        zalgoCn.append(",O=Example");
+
+        ui::SignatureReport rep{};
+        rep.status = ui::SignatureReportStatus::Completed;
+        rep.totalSignatureCount = 1;
+        rep.caBundleSource = CaBundleSource::HelperDefaultPath;
+        rep.documentBadge = TopLevelBadge::ValidWithWarnings;
+        auto e = makeSyntheticEntry(0, IntegrityStatus::Intact, SignerTrustStatus::UnknownIssuer,
+                                    CoverageStatus::WholeDocument, SigningTimeKind::ClaimedTimeOnly,
+                                    zalgoCn);
+        rep.signatures.push_back(e);
+
+        panel.setReport(rep);
+        assertPanelWidgetTreeInvariants(panel);
+
+        auto* name0 = panel.findChild<QLabel*>(QStringLiteral("SignatureSignerName_0"));
+        REQUIRE(name0 != nullptr);
+        REQUIRE_EQ(name0->text(), QString::fromUtf8("Zalgo\xCC\x81\xCC\x81\xCC\x81"));
+        REQUIRE(name0->maximumHeight() < QWIDGETSIZE_MAX);
+
+        auto* notice0 = panel.findChild<QLabel*>(QStringLiteral("SignatureSanitizerNotice_0"));
+        REQUIRE(notice0 != nullptr);
+        REQUIRE(notice0->text().contains(QStringLiteral("Unusual characters removed")));
+
+        auto* warn0 = panel.findChild<QLabel*>(QStringLiteral("SignatureDetailWarnings_0"));
+        REQUIRE(warn0 != nullptr);
+        REQUIRE(warn0->text().contains(QStringLiteral("combining marks")));
     }
 
     // 2f. More than 64 signatures cap + DocumentChanged + InProgress + HighContrast theme.

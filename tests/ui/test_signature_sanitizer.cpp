@@ -137,26 +137,158 @@ void testBidiControls() {
 }
 
 void testInvisibleAndZeroWidth() {
-    std::cout << "[5] Testing invisible, zero-width, tag, and variation-selector stripping...\n";
+    std::cout << "[5] Testing full Default_Ignorable_Code_Point + blank/replacement stripping...\n";
 
-    const std::vector<std::string> invTokens = {
+    // Classic invisible / zero-width / variation selectors / tags.
+    const std::vector<std::string> baseInvTokens = {
         "\xE2\x80\x8B",      // U+200B ZWSP
         "\xE2\x80\x8C",      // U+200C ZWNJ
         "\xE2\x80\x8D",      // U+200D ZWJ
         "\xE2\x81\xA0",      // U+2060 Word Joiner
         "\xEF\xBB\xBF",      // U+FEFF BOM / ZWNBSP
         "\xC2\xAD",          // U+00AD Soft Hyphen
+        "\xCD\x8F",          // U+034F Combining Grapheme Joiner
         "\xEF\xB8\x8F",      // U+FE0F Variation Selector-16
+        "\xF3\xA0\x80\x80",  // U+E0000 unassigned Plane-14 default-ignorable
         "\xF3\xA0\x80\x81",  // U+E0001 Language Tag
         "\xF3\xA0\x81\x81",  // U+E0041 Tag Latin Capital Letter A
+        "\xF3\xA0\x82\x80",  // U+E0080 unassigned tag-block default-ignorable
         "\xF3\xA0\x84\x80",  // U+E0100 Variation Selector Supplement
+        "\xF3\xA0\x87\xB0",  // U+E01F0 unassigned Plane-14 default-ignorable
     };
-
-    for (const auto& tok : invTokens) {
-        const std::string raw = "Real" + tok + "Name";
-        const auto r = ui::sanitizeDisplayString(raw);
+    for (const auto& tok : baseInvTokens) {
+        const auto r = ui::sanitizeDisplayString("Real" + tok + "Name");
         REQUIRE_EQ(r.text, std::string("RealName"));
         REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+
+    // Hangul fillers: U+115F, U+1160, U+3164 ("blank name"), U+FFA0.
+    const std::vector<std::string> hangulFillers = {
+        "\xE1\x85\x9F",  // U+115F Hangul Choseong Filler
+        "\xE1\x85\xA0",  // U+1160 Hangul Jungseong Filler
+        "\xE3\x85\xA4",  // U+3164 Hangul Filler
+        "\xEF\xBE\xA0",  // U+FFA0 Halfwidth Hangul Filler
+    };
+    for (const auto& tok : hangulFillers) {
+        const auto r = ui::sanitizeDisplayString("Hangul" + tok + "Name");
+        REQUIRE_EQ(r.text, std::string("HangulName"));
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+    // Pure U+3164 blank name sanitizes to empty string.
+    {
+        const auto r = ui::sanitizeDisplayString("\xE3\x85\xA4\xE3\x85\xA4");
+        REQUIRE(r.text.empty());
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+
+    // Khmer inherent vowels (U+17B4..U+17B5) and Mongolian format/FVS (U+180B..U+180F).
+    const std::vector<std::string> khmerMongolian = {
+        "\xE1\x9E\xB4",  // U+17B4 Khmer Vowel Inherent AQ
+        "\xE1\x9E\xB5",  // U+17B5 Khmer Vowel Inherent AA
+        "\xE1\xA0\x8B",  // U+180B Mongolian FVS 1
+        "\xE1\xA0\x8C",  // U+180C Mongolian FVS 2
+        "\xE1\xA0\x8D",  // U+180D Mongolian FVS 3
+        "\xE1\xA0\x8E",  // U+180E Mongolian Vowel Separator
+        "\xE1\xA0\x8F",  // U+180F Mongolian FVS 4
+    };
+    for (const auto& tok : khmerMongolian) {
+        const auto r = ui::sanitizeDisplayString("Km" + tok + "Mn");
+        REQUIRE_EQ(r.text, std::string("KmMn"));
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+
+    // Deprecated format controls (U+206A..U+206F) and unassigned U+2065.
+    const std::vector<std::string> deprecatedFormat = {
+        "\xE2\x81\xA5",  // U+2065 unassigned default-ignorable
+        "\xE2\x81\xAA",  // U+206A Inhibit Symmetric Swapping
+        "\xE2\x81\xAB",  // U+206B Activate Symmetric Swapping
+        "\xE2\x81\xAC",  // U+206C Inhibit Arabic Form Shaping
+        "\xE2\x81\xAD",  // U+206D Activate Arabic Form Shaping
+        "\xE2\x81\xAE",  // U+206E National Digit Shapes
+        "\xE2\x81\xAF",  // U+206F Nominal Digit Shapes
+    };
+    for (const auto& tok : deprecatedFormat) {
+        const auto r = ui::sanitizeDisplayString("Dep" + tok + "Fmt");
+        REQUIRE_EQ(r.text, std::string("DepFmt"));
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+
+    // Specials (U+FFF0..U+FFFC), Braille Pattern Blank (U+2800), shorthand & musical formatting.
+    const std::vector<std::string> extraBlankAndFormat = {
+        "\xE2\xA0\x80",      // U+2800 Braille Pattern Blank
+        "\xEF\xBF\xB0",      // U+FFF0 reserved default-ignorable
+        "\xEF\xBF\xB8",      // U+FFF8 reserved default-ignorable
+        "\xEF\xBF\xB9",      // U+FFF9 Interlinear Annotation Anchor
+        "\xEF\xBF\xBA",      // U+FFFA Interlinear Annotation Separator
+        "\xEF\xBF\xBB",      // U+FFFB Interlinear Annotation Terminator
+        "\xEF\xBF\xBC",      // U+FFFC Object Replacement Character
+        "\xF0\x9B\xB2\xA0",  // U+1BCA0 Shorthand Format Letter Overlap
+        "\xF0\x9B\xB2\xA3",  // U+1BCA3 Shorthand Format Up Step
+        "\xF0\x9D\x85\xB3",  // U+1D173 Musical Symbol Begin Beam
+        "\xF0\x9D\x85\xBA",  // U+1D17A Musical Symbol End Phrase
+    };
+    for (const auto& tok : extraBlankAndFormat) {
+        const auto r = ui::sanitizeDisplayString("Sp" + tok + "End");
+        REQUIRE_EQ(r.text, std::string("SpEnd"));
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.wasModified);
+    }
+}
+
+void testStackedCombiningMarks() {
+    std::cout << "[5b] Testing stacked combining-mark cap (<= 3 per base)...\n";
+
+    // Up to 3 combining marks per base character are preserved cleanly.
+    {
+        const std::string ok = "e\xCC\x81\xCC\x82\xCC\x83";  // e + 3 combining accents
+        const auto r = ui::sanitizeDisplayString(ok);
+        REQUIRE_EQ(r.text, ok);
+        REQUIRE(!r.hadExcessCombiningMarks);
+        REQUIRE(!r.wasModified);
+    }
+
+    // Separate base characters each with 3 combining marks both keep their 3 marks.
+    {
+        const std::string ok = "a\xCC\x81\xCC\x82\xCC\x83 b\xCC\x81\xCC\x82\xCC\x83";
+        const auto r = ui::sanitizeDisplayString(ok);
+        REQUIRE_EQ(r.text, ok);
+        REQUIRE(!r.hadExcessCombiningMarks);
+        REQUIRE(!r.wasModified);
+    }
+
+    // Unlimited Zalgo combining run capped at 3 per base and flagged.
+    {
+        std::string zalgo = "A";
+        for (int i = 0; i < 12; ++i) {
+            zalgo.append("\xCC\x81");  // U+0301 Combining Acute Accent
+        }
+        const auto r = ui::sanitizeDisplayString(zalgo);
+        REQUIRE_EQ(r.text, std::string("A\xCC\x81\xCC\x81\xCC\x81"));
+        REQUIRE(r.hadExcessCombiningMarks);
+        REQUIRE(r.wasModified);
+    }
+
+    // Interleaved invisible characters (ZWSP) must NOT reset the combining-mark counter.
+    {
+        const std::string interleaved = "A\xCC\x81\xCC\x82\xE2\x80\x8B\xCC\x83\xCC\x84\xCC\x85";
+        const auto r = ui::sanitizeDisplayString(interleaved);
+        REQUIRE_EQ(r.text, std::string("A\xCC\x81\xCC\x82\xCC\x83"));
+        REQUIRE(r.hadInvisible);
+        REQUIRE(r.hadExcessCombiningMarks);
+        REQUIRE(r.wasModified);
+    }
+
+    // Enclosing combining marks (Me: U+20DD Combining Enclosing Circle) are also capped at 3.
+    {
+        const std::string enclosing = "X\xE2\x83\x9D\xE2\x83\x9D\xE2\x83\x9D\xE2\x83\x9D\xE2\x83\x9D";
+        const auto r = ui::sanitizeDisplayString(enclosing);
+        REQUIRE_EQ(r.text, std::string("X\xE2\x83\x9D\xE2\x83\x9D\xE2\x83\x9D"));
+        REQUIRE(r.hadExcessCombiningMarks);
         REQUIRE(r.wasModified);
     }
 }
@@ -310,6 +442,20 @@ void testRfc2253CommonNameExtraction() {
         const auto berHex = ui::extractCommonNameFromSubject("CN=#04024869,O=Org");
         REQUIRE(!berHex.extractedCn);
         REQUIRE_EQ(berHex.displayName, std::string("CN=#04024869,O=Org"));
+
+        // CN made exclusively of invisible characters sanitizes to empty while preserving flags.
+        const auto invCn = ui::extractCommonNameFromSubject("CN=\xE3\x85\xA4\xE2\x80\x8B,O=Org");
+        REQUIRE(invCn.extractedCn);
+        REQUIRE(invCn.displayName.empty());
+        REQUIRE(invCn.sanitized.hadInvisible);
+        REQUIRE(invCn.sanitized.wasModified);
+
+        // Raw subject made exclusively of invisible characters sanitizes to empty with flags.
+        const auto invRaw = ui::extractCommonNameFromSubject("\xE3\x85\xA4\xE2\xA0\x80\xE2\x80\x8B");
+        REQUIRE(!invRaw.extractedCn);
+        REQUIRE(invRaw.displayName.empty());
+        REQUIRE(invRaw.sanitized.hadInvisible);
+        REQUIRE(invRaw.sanitized.wasModified);
     }
 }
 
@@ -321,6 +467,7 @@ int main() {
     testControlsAndNewlines();
     testBidiControls();
     testInvisibleAndZeroWidth();
+    testStackedCombiningMarks();
     testWhitespaceAndLengthCap();
     testMixedScripts();
     testRfc2253CommonNameExtraction();
