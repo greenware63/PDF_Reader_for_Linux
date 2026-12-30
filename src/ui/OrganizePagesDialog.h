@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+class QLabel;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
@@ -38,6 +39,8 @@ public:
 
     const std::vector<pdf::PageSpec>& pageSpecs() const noexcept { return m_plan.pageSpecs(); }
     const PageOrganizePlan& plan() const noexcept { return m_plan; }
+    void setSignatureImpactNotice(const QString& notice);
+    QString signatureImpactNotice() const;
     size_t rawThumbnailCacheSize() const noexcept { return m_rawThumbnails.size(); }
     size_t requestedThumbnailCount() const noexcept { return m_requestedThumbnails.size(); }
     void injectThumbnailForTesting(int pageIndex, const QImage& image);
@@ -87,6 +90,7 @@ private:
     QPushButton* m_rotateCwBtn{nullptr};
     QPushButton* m_deleteBtn{nullptr};
     QPushButton* m_resetBtn{nullptr};
+    QLabel* m_signatureNoticeLabel{nullptr};
     QDialogButtonBox* m_buttonBox{nullptr};
 
     std::list<int> m_thumbnailLru;

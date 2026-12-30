@@ -86,6 +86,18 @@ public:
     const SignatureReport& signatureReport() const noexcept { return m_signatureReport; }
     bool isSignatureVerificationEnabled() const noexcept { return m_signatureVerificationEnabled; }
     void setSignatureVerificationEnabled(bool enabled);
+
+    /// Signature count and strictest declared DocMDP permission (1=no changes, 2=forms/sign, 3=annots, 0=none)
+    /// from the worker metadata call, populated even when verification is disabled or the helper is unavailable.
+    int signatureCount() const noexcept { return m_knownSignatureCount; }
+    uint32_t docMdpPermission() const noexcept { return m_knownDocMdpPermission; }
+    bool hasCertificationNoChanges() const noexcept { return m_knownDocMdpPermission == 1; }
+    bool isSignatureMetadataReady() const noexcept { return m_signatureMetadataLoaded; }
+    /// Ensures signature count and DocMDP level are populated for the open document (no-op if already ready).
+    void ensureSignatureMetadataLoaded();
+    /// Monotonic document session counter: increments on each fresh open/close and is preserved across
+    /// incremental save-rebase and crash recovery of the same document.
+    uint64_t documentSessionId() const noexcept { return m_documentSessionId; }
     int currentPage() const noexcept { return m_layoutController.currentPage(); }
     double currentZoom() const noexcept { return m_layoutController.currentZoom(); }
     int64_t currentDocumentId() const noexcept { return m_currentDocumentId; }
@@ -347,6 +359,7 @@ Q_SIGNALS:
     void formFieldEdited(int pageIndex, const QString& fieldName, int controlIndex);
     void signatureReportChanged();
     void signatureVerificationProgress(int completedSignatures, int totalSignatures);
+    void signatureMetadataReady(int signatureCount, uint32_t docMdpPermission);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -404,7 +417,9 @@ private:
     void startAsyncOpen(const QString& filePath, const QString& password);
     void cancelPendingOpen();
     void startSignatureVerification();
+    void requestSignatureMetadata(bool startVerification);
     void resetSignatureVerification(bool emitIfPreviouslyReported);
+    void resetSignatureMetadata();
 
     ViewerLayoutController m_layoutController;
     pdf::TileCache m_cache;
@@ -427,6 +442,10 @@ private:
     bool m_signatureMetadataPending{false};
     bool m_hadCompletedSignatureReport{false};
     uint64_t m_activeSignatureGeneration{0};
+    int m_knownSignatureCount{0};
+    uint32_t m_knownDocMdpPermission{0};
+    bool m_signatureMetadataLoaded{false};
+    uint64_t m_documentSessionId{0};
 
     bool m_hasDocument{false};
     bool m_outlineRequestPending{false};

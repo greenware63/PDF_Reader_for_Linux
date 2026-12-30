@@ -24,6 +24,8 @@ public:
     QString baseName() const;
     QStringList previewNames() const;
     QListWidget* previewList() const noexcept { return m_preview; }
+    void setSignatureImpactNotice(const QString& notice);
+    QString signatureImpactNotice() const;
 
 private Q_SLOTS:
     void updatePreview();
@@ -38,6 +40,7 @@ private:
     QLineEdit* m_outputDirectory{nullptr};
     QLineEdit* m_baseName{nullptr};
     QLabel* m_errorLabel{nullptr};
+    QLabel* m_signatureNoticeLabel{nullptr};
     QListWidget* m_preview{nullptr};
     QDialogButtonBox* m_buttons{nullptr};
 };
