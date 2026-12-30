@@ -24,6 +24,8 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QCloseEvent>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -318,40 +320,25 @@ bool confirmInPlaceSave(QWidget* parent, const QString& path) {
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 
-bool saveViewerWithConfirmation(QWidget* parent, PdfViewerWidget* viewer) {
-    if (!viewer || viewer->isSaveInProgress() || viewer->isEditInProgress()) {
-        return false;
+std::string qtSignatureImpactTranslate(const char* sourceText) {
+    if (!sourceText || sourceText[0] == '\0') {
+        return {};
     }
-    const QString sourcePath = viewer->currentFilePath();
-    QString destinationPath = sourcePath;
-    if (destinationPath.isEmpty()) {
-        destinationPath = QFileDialog::getSaveFileName(parent, QObject::tr("Save PDF As"), QString(),
-                                                       QObject::tr("PDF Documents (*.pdf)"));
-        if (destinationPath.isEmpty()) {
-            return false;
-        }
-    }
-    if (viewer->editLog().isDirty() && !sourcePath.isEmpty() &&
-        sameDestinationFile(destinationPath, sourcePath) && !confirmInPlaceSave(parent, sourcePath)) {
-        return false;
-    }
-    return viewer->saveDocument(destinationPath);
+    return QCoreApplication::translate("ui::SignatureImpactAdvisor", sourceText).toStdString();
 }
 
-bool confirmDirtyDocument(QWidget* parent, PdfViewerWidget* viewer) {
-    if (!viewer || !viewer->editLog().isDirty()) {
-        return true;
+QString canonicalOrCleanPath(const QString& path) {
+    if (path.isEmpty()) {
+        return QString();
     }
-    QString name = QFileInfo(viewer->currentFilePath()).fileName();
-    if (name.isEmpty()) name = QObject::tr("Untitled");
-    const auto result = QMessageBox::question(
-        parent, QObject::tr("Unsaved Changes"),
-        QObject::tr("The document \"%1\" has unsaved edits.\nDo you want to save before closing?").arg(name),
-        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
-    if (result == QMessageBox::Save) {
-        return saveViewerWithConfirmation(parent, viewer);
-    }
-    return result == QMessageBox::Discard;
+    const QString canonical = QFileInfo(path).canonicalFilePath();
+    return canonical.isEmpty() ? QDir::cleanPath(path) : canonical;
+}
+
+QString dialogSignatureNoticeText(const SignatureImpactAdvice& advice) {
+    QString text = QString::fromStdString(advice.body);
+    text.replace(QStringLiteral("\n\n"), QStringLiteral(" "));
+    return text.trimmed();
 }
 
 class PasswordDialog final : public QDialog {
@@ -557,7 +544,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (m_docTabs) {
         for (int i = 0; i < m_docTabs->count(); ++i) {
             if (auto* v = qobject_cast<PdfViewerWidget*>(m_docTabs->widget(i))) {
-                if (v->isSaveInProgress() || v->isEditInProgress() || !confirmDirtyDocument(this, v)) {
+                if (v->isSaveInProgress() || v->isEditInProgress() || !confirmDirtyDocument(v)) {
                     event->ignore();
                     return;
                 }
@@ -577,6 +564,34 @@ void MainWindow::setupUi() {
     m_findBar = new FindBar(central);
     m_findBar->hide();
     layout->addWidget(m_findBar);
+
+    m_signedEditInfoBar = new QFrame(central);
+    m_signedEditInfoBar->setObjectName(QStringLiteral("SignedEditInfoBar"));
+    m_signedEditInfoBar->setAccessibleName(tr("Signed document edit notice"));
+    auto* infoBarLayout = new QHBoxLayout(m_signedEditInfoBar);
+    infoBarLayout->setContentsMargins(10, 6, 10, 6);
+    infoBarLayout->setSpacing(10);
+    m_signedEditInfoLabel = new QLabel(m_signedEditInfoBar);
+    m_signedEditInfoLabel->setObjectName(QStringLiteral("SignedEditInfoLabel"));
+    m_signedEditInfoLabel->setTextFormat(Qt::PlainText);
+    m_signedEditInfoLabel->setWordWrap(true);
+    m_signedEditInfoLabel->setAccessibleName(tr("Signed document edit notice text"));
+    m_signedEditDismissBtn = new QPushButton(tr("Dismiss"), m_signedEditInfoBar);
+    m_signedEditDismissBtn->setObjectName(QStringLiteral("SignedEditDismissButton"));
+    m_signedEditDismissBtn->setAccessibleName(tr("Dismiss signed document edit notice"));
+    connect(m_signedEditDismissBtn, &QPushButton::clicked, this, [this]() {
+        if (auto* v = currentViewer()) {
+            m_viewerSigImpactState[v].firstEditBannerVisible = false;
+        }
+        if (m_signedEditInfoBar) {
+            m_signedEditInfoBar->hide();
+        }
+    });
+    infoBarLayout->addWidget(m_signedEditInfoLabel, 1);
+    infoBarLayout->addWidget(m_signedEditDismissBtn, 0, Qt::AlignVCenter);
+    applySignedEditInfoBarStyle();
+    m_signedEditInfoBar->hide();
+    layout->addWidget(m_signedEditInfoBar);
 
     connect(m_findBar, &FindBar::searchRequested, this, [this](const QString& q, bool mc) {
         if (auto* v = currentViewer()) v->findText(q, mc);
@@ -796,9 +811,23 @@ void MainWindow::connectViewer(PdfViewerWidget* viewer) {
             onCropPendingChanged(hasPending);
         }
     });
+    connect(viewer, &QObject::destroyed, this, [this, viewer]() {
+        m_viewerSigImpactState.erase(viewer);
+    });
     connect(&viewer->editLog(), &pdf::EditLog::dirtyChanged, this, [this, viewer](bool dirty) {
         if (viewer == currentViewer()) {
             onEditLogDirtyChanged(dirty);
+        }
+        if (dirty) {
+            maybeShowSignedEditInfoBar(viewer);
+        } else {
+            auto it = m_viewerSigImpactState.find(viewer);
+            if (it != m_viewerSigImpactState.end()) {
+                it->second.firstEditBannerVisible = false;
+            }
+            if (viewer == currentViewer()) {
+                syncSignedEditInfoBarForCurrentViewer();
+            }
         }
         int idx = m_docTabs ? m_docTabs->indexOf(viewer) : -1;
         if (idx >= 0) {
@@ -825,6 +854,15 @@ void MainWindow::connectViewer(PdfViewerWidget* viewer) {
             onSignatureReportChanged();
         }
     });
+    connect(viewer, &PdfViewerWidget::signatureMetadataReady, this,
+            [this, viewer](int signatureCount, uint32_t docMdpPermission) {
+                if (viewer->editLog().isDirty() && signatureCount > 0) {
+                    maybeShowSignedEditInfoBar(viewer);
+                }
+                if (viewer == currentViewer()) {
+                    onSignatureMetadataReady(signatureCount, docMdpPermission);
+                }
+            });
     connect(viewer, &PdfViewerWidget::signatureVerificationProgress, this,
             [this, viewer](int completed, int total) {
                 if (viewer == currentViewer()) {
@@ -1222,6 +1260,7 @@ void MainWindow::setColorMode(ColorMode mode) {
     if (m_signaturesPanel) {
         m_signaturesPanel->setColorMode(mode);
     }
+    applySignedEditInfoBarStyle();
     if (m_signatureStatusButton && m_signatureStatusButton->isVisible()) {
         updateSignatureUiFromReport(m_lastDisplayedSignatureReport,
                                     m_lastSignatureProgressActive,
@@ -1393,7 +1432,7 @@ bool MainWindow::openFile(const QString& filePath, bool inNewTab) {
             tr("The document \"%1\" has unsaved edits.\nDo you want to save before opening another document?").arg(name),
             QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
         if (result == QMessageBox::Save) {
-            if (!saveViewerWithConfirmation(this, viewer)) return false;
+            if (!saveViewerWithConfirmation(viewer)) return false;
         } else if (result == QMessageBox::Discard) {
             viewer->closeDocument();
         } else {
@@ -1437,7 +1476,7 @@ void MainWindow::closeTab(int index) {
         return;
     }
     auto* viewer = qobject_cast<PdfViewerWidget*>(m_docTabs->widget(index));
-    if (viewer && (viewer->isSaveInProgress() || viewer->isEditInProgress() || !confirmDirtyDocument(this, viewer))) {
+    if (viewer && (viewer->isSaveInProgress() || viewer->isEditInProgress() || !confirmDirtyDocument(viewer))) {
         return;
     }
     if (viewer) {
@@ -1553,6 +1592,7 @@ void MainWindow::onCurrentTabChanged(int index) {
         m_viewer->clearSearch();
     }
     onSignatureReportChanged();
+    syncSignedEditInfoBarForCurrentViewer();
 }
 
 void MainWindow::loadRecentFiles() {
@@ -1843,9 +1883,18 @@ void MainWindow::exportFlattenedPdfAction() {
         return;
     }
 
+    const SignatureImpactSummary sigSummary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/true);
+    if (sigSummary.signatureCount > 0) {
+        const SignatureImpactAdvice advice =
+            adviseSignatureImpact(SignatureOperationKind::ExportFlattened, sigSummary, qtSignatureImpactTranslate);
+        if (advice.confirmationRequired &&
+            promptSignatureImpact(SignatureOperationKind::ExportFlattened, advice) != ImpactDialogChoice::Confirm) {
+            return;
+        }
+    }
+
     QString defaultName = QFileInfo(viewer->currentFilePath()).completeBaseName() + QStringLiteral("_flattened.pdf");
-    QString savePath = QFileDialog::getSaveFileName(
-        this,
+    QString savePath = promptSaveFilePath(
         tr("Export Flattened PDF"),
         defaultName,
         tr("PDF Files (*.pdf)")
@@ -1889,7 +1938,20 @@ void MainWindow::onDocumentLoaded(const QString& title, int totalPages) {
         restoreReadingPosition(senderViewer, senderViewer->currentFilePath());
     }
 
+    if (senderViewer) {
+        auto it = m_viewerSigImpactState.find(senderViewer);
+        if (it != m_viewerSigImpactState.end() &&
+            it->second.firstEditBannerShownSessionId != senderViewer->documentSessionId()) {
+            it->second.firstEditBannerVisible = false;
+            it->second.firstEditBannerText.clear();
+        }
+    }
+
     if (senderViewer == currentViewer()) {
+#ifdef PDF_WORKER_TEST_HOOKS
+        m_signatureReportOverrideForTesting.reset();
+#endif
+        syncSignedEditInfoBarForCurrentViewer();
         updateStickyNoteAction();
         updateOrganizePagesAction();
         closePasswordDialog();
@@ -2280,19 +2342,49 @@ void MainWindow::applyAndSaveRedactions() {
         return;
     }
 
-    // Confirmation & Warning Dialog (normative guarantees G8, G9, G10 in docs/REDACTION.md)
-    QMessageBox warningBox(this);
-    warningBox.setIcon(QMessageBox::Warning);
-    warningBox.setWindowTitle(tr("Confirm Burn-in Redaction"));
-    warningBox.setText(tr("<h3>Apply Burn-in Redactions?</h3>"
-                          "<p>The <b>entire document (all pages)</b> will be permanently <b>rasterized into image-only pages</b>.</p>"
-                          "<p>Underlying selectable text, vector graphics, form fields, and metadata will be permanently removed across <b>all pages</b>.</p>"
-                          "<p><b>Warning:</b> All digital signatures will be stripped or invalidated. Attachments will be removed.</p>"
-                          "<p>A new sanitized PDF will be written to the chosen destination; your original file is never modified.</p>"));
-    warningBox.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
-    warningBox.setDefaultButton(QMessageBox::Cancel);
-    if (warningBox.exec() != QMessageBox::Ok) {
-        return;
+    // Confirmation & Warning Dialog (normative guarantees G8, G9, G10 in docs/REDACTION.md).
+    // Uses SignatureImpactAdvisor when the document has signatures so wording reflects verified status
+    // without ever embedding PDF-derived text.
+    const SignatureImpactSummary sigSummary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/true);
+    if (sigSummary.signatureCount > 0) {
+        const SignatureImpactAdvice advice =
+            adviseSignatureImpact(SignatureOperationKind::Redaction, sigSummary, qtSignatureImpactTranslate);
+        if (promptSignatureImpact(SignatureOperationKind::Redaction, advice) != ImpactDialogChoice::Confirm) {
+            return;
+        }
+    } else {
+        const QString title = tr("Confirm Burn-in Redaction");
+        const QString body = tr(
+            "Apply burn-in redactions?\n\n"
+            "The entire document (all pages) will be permanently rasterized into image-only pages. "
+            "Underlying selectable text, vector graphics, form fields, and metadata will be permanently "
+            "removed across all pages. Attachments will be removed.\n\n"
+            "A new sanitized PDF will be written to the chosen destination; your original file is never modified.");
+        bool confirmed = false;
+#ifdef PDF_WORKER_TEST_HOOKS
+        if (m_redactionUnsignedPromptForTesting) {
+            confirmed = m_redactionUnsignedPromptForTesting(title, body);
+        } else
+#endif
+        {
+            QMessageBox warningBox(this);
+            warningBox.setIcon(QMessageBox::Warning);
+            warningBox.setTextFormat(Qt::PlainText);
+            warningBox.setWindowTitle(title);
+            warningBox.setAccessibleName(title);
+            warningBox.setText(body);
+            QPushButton* applyBtn = warningBox.addButton(tr("Apply Redactions"), QMessageBox::AcceptRole);
+            applyBtn->setAccessibleName(tr("Apply Redactions"));
+            QPushButton* cancelBtn = warningBox.addButton(tr("Cancel"), QMessageBox::RejectRole);
+            cancelBtn->setAccessibleName(tr("Cancel"));
+            warningBox.setDefaultButton(cancelBtn);
+            warningBox.setEscapeButton(cancelBtn);
+            warningBox.exec();
+            confirmed = (warningBox.clickedButton() == applyBtn);
+        }
+        if (!confirmed) {
+            return;
+        }
     }
 
     const QString sourcePath = viewer->currentFilePath();
@@ -2301,7 +2393,7 @@ void MainWindow::applyAndSaveRedactions() {
     const QString defaultName = sourceInfo.completeBaseName() + QStringLiteral("_redacted.pdf");
     QString savePath;
     for (;;) {
-        savePath = QFileDialog::getSaveFileName(this, tr("Save Redacted PDF Copy"), defaultName, tr("PDF Files (*.pdf)"));
+        savePath = promptSaveFilePath(tr("Save Redacted PDF Copy"), defaultName, tr("PDF Files (*.pdf)"));
         if (savePath.isEmpty()) {
             return;
         }
@@ -2359,23 +2451,33 @@ void MainWindow::applyAndSaveRedactions() {
 
     statusBar()->showMessage(tr("Successfully saved redacted copy: %1").arg(savePath), 6000);
 
-    // Summary report dialog
-    QString summary = tr("<p><b>Redacted PDF saved successfully!</b></p>"
-                         "<ul>"
-                         "<li><b>Pages:</b> %1</li>"
-                         "<li><b>Signatures stripped:</b> %2</li>"
-                         "<li><b>Attachments stripped:</b> %3</li>"
-                         "</ul>").arg(response.pageCount)
-                                 .arg(response.sourceSignatureCount)
-                                 .arg(response.sourceAttachmentCount);
+    // Summary report dialog (plain text)
+    QString summary = tr("Redacted PDF saved successfully.\n\n"
+                         "Pages: %1\n"
+                         "Signatures removed: %2\n"
+                         "Attachments removed: %3")
+                          .arg(response.pageCount)
+                          .arg(response.sourceSignatureCount)
+                          .arg(response.sourceAttachmentCount);
     if (!response.warnings.empty()) {
         QStringList wList;
         for (const auto& w : response.warnings) {
             wList << w;
         }
-        summary += tr("<p><b>Warnings:</b><br>%1</p>").arg(wList.join(QStringLiteral("<br>")));
+        summary += tr("\n\nWarnings:\n%1").arg(wList.join(QLatin1Char('\n')));
     }
-    QMessageBox::information(this, tr("Redaction Complete"), summary);
+#ifdef PDF_WORKER_TEST_HOOKS
+    if (!m_suppressCompletionDialogsForTesting)
+#endif
+    {
+        QMessageBox infoBox(this);
+        infoBox.setIcon(QMessageBox::Information);
+        infoBox.setTextFormat(Qt::PlainText);
+        infoBox.setWindowTitle(tr("Redaction Complete"));
+        infoBox.setText(summary);
+        infoBox.setStandardButtons(QMessageBox::Ok);
+        infoBox.exec();
+    }
 
     if (viewerGuard) {
         viewerGuard->clearStagedRedactions();
@@ -2390,23 +2492,13 @@ void MainWindow::saveDocument() {
         saveDocumentAs();
         return;
     }
-    if (v->editLog().isDirty() && !confirmInPlaceSave(this, v->currentFilePath())) return;
-    if (!v->saveDocument()) {
-        QMessageBox::warning(this, tr("Save Error"), tr("Failed to save document."));
-    }
+    saveViewerWithConfirmation(v, /*forceSaveAs=*/false);
 }
 
 void MainWindow::saveDocumentAs() {
     auto* v = currentViewer();
     if (!v || !v->isDocumentOpen()) return;
-    QString filter = tr("PDF Documents (*.pdf)");
-    QString path = QFileDialog::getSaveFileName(this, tr("Save PDF As"), v->currentFilePath(), filter);
-    if (path.isEmpty()) return;
-    if (sameDestinationFile(path, v->currentFilePath()) && v->editLog().isDirty() &&
-        !confirmInPlaceSave(this, v->currentFilePath())) return;
-    if (!v->saveDocument(path)) {
-        QMessageBox::warning(this, tr("Save Error"), tr("Failed to save document as %1.").arg(path));
-    }
+    saveViewerWithConfirmation(v, /*forceSaveAs=*/true);
 }
 
 void MainWindow::highlightSelection() {
@@ -2858,12 +2950,13 @@ bool MainWindow::runOrganizeWithConsentInternal(const QString& outputPath,
                                                 const std::vector<QString>& secondaryPaths,
                                                 const pdf::OrganizeOptions& initialOptions,
                                                 OrganizeOutcome* outcome,
-                                                pdf::OrganizeOptions* acceptedOptions) {
+                                                pdf::OrganizeOptions* acceptedOptions,
+                                                SignatureOperationKind signatureOperation) {
     pdf::OrganizeOptions opts = initialOptions;
     OrganizeOutcome localOutcome;
     bool ok = organizeDocumentToFile(outputPath, specs, secondaryPaths, opts, &localOutcome);
 
-    auto askConsent = [this](pdf::OrganizeStatus status) -> bool {
+    auto askConsent = [this, signatureOperation](pdf::OrganizeStatus status) -> bool {
         struct ConsentPromptEnableGuard {
             explicit ConsentPromptEnableGuard(MainWindow* window)
                 : target(window), wasEnabled(window->isEnabled()) {
@@ -2879,13 +2972,14 @@ bool MainWindow::runOrganizeWithConsentInternal(const QString& outputPath,
         }
 #endif
         if (status == pdf::OrganizeStatus::SignedNotAcknowledged) {
-            return QMessageBox::warning(
-                       this,
-                       tr("Digital Signatures Will Be Invalidated"),
-                       tr("This document contains digital signatures. Organizing pages rewrites the document "
-                          "and will invalidate all digital signatures in the output copy.\n\nContinue anyway?"),
-                       QMessageBox::Yes | QMessageBox::No,
-                       QMessageBox::No) == QMessageBox::Yes;
+            SignatureImpactSummary summary = buildSignatureImpactSummary(currentViewer(), /*ensureMetadata=*/true);
+            // The worker's SignedNotAcknowledged refusal is authoritative: consent is never bypassed.
+            if (summary.signatureCount <= 0) {
+                summary.signatureCount = 1;
+            }
+            const SignatureImpactAdvice advice =
+                adviseSignatureImpact(signatureOperation, summary, qtSignatureImpactTranslate);
+            return promptSignatureImpact(signatureOperation, advice) == ImpactDialogChoice::Confirm;
         }
         if (status == pdf::OrganizeStatus::EncryptedNotAcknowledged) {
             return QMessageBox::warning(
@@ -3061,7 +3155,8 @@ bool MainWindow::splitDocumentToFiles(const QString& outputDirectory,
             SplitPartPermissionGuard allowNestedPart(this);
             if (i == 0) {
                 partOk = runOrganizeWithConsentInternal(stagingPath, specs, {}, options,
-                                                        &partOutcome, &acceptedOptions);
+                                                        &partOutcome, &acceptedOptions,
+                                                        SignatureOperationKind::Split);
             } else {
                 partOk = organizeDocumentToFile(stagingPath, specs, acceptedOptions, &partOutcome);
             }
@@ -3138,13 +3233,19 @@ void MainWindow::organizePages() {
                "Do you want to save your edits before organizing pages?"),
             QMessageBox::Save | QMessageBox::Cancel,
             QMessageBox::Save);
-        if (choice != QMessageBox::Save || !saveViewerWithConfirmation(this, viewer) ||
+        if (choice != QMessageBox::Save || !saveViewerWithConfirmation(viewer) ||
             viewer->editLog().isDirty()) {
             return;
         }
     }
 
     OrganizePagesDialog dialog(viewer, this);
+    const SignatureImpactSummary sigSummary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/true);
+    if (sigSummary.signatureCount > 0) {
+        const SignatureImpactAdvice advice =
+            adviseSignatureImpact(SignatureOperationKind::Organize, sigSummary, qtSignatureImpactTranslate);
+        dialog.setSignatureImpactNotice(dialogSignatureNoticeText(advice));
+    }
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
@@ -3230,6 +3331,12 @@ void MainWindow::splitPdf() {
     }
 
     SplitPagesDialog dialog(viewer->pageCount(), viewer->currentFilePath(), this);
+    const SignatureImpactSummary sigSummary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/true);
+    if (sigSummary.signatureCount > 0) {
+        const SignatureImpactAdvice advice =
+            adviseSignatureImpact(SignatureOperationKind::Split, sigSummary, qtSignatureImpactTranslate);
+        dialog.setSignatureImpactNotice(dialogSignatureNoticeText(advice));
+    }
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
@@ -3289,6 +3396,9 @@ void MainWindow::setSignatureVerificationEnabled(bool enabled) {
     } else {
         onSignatureReportChanged();
     }
+    if (auto* v = currentViewer()) {
+        refreshVisibleSignedEditInfoBar(v);
+    }
 }
 
 void MainWindow::showSignaturesPanel() {
@@ -3308,9 +3418,442 @@ void MainWindow::onSignatureReportChanged() {
     auto* viewer = currentViewer();
     if (!m_verifySignaturesEnabled || !viewer || !viewer->isDocumentOpen()) {
         updateSignatureUiFromReport(SignatureReport{});
+        if (viewer) {
+            refreshVisibleSignedEditInfoBar(viewer);
+        }
         return;
     }
     updateSignatureUiFromReport(viewer->signatureReport());
+    refreshVisibleSignedEditInfoBar(viewer);
+}
+
+void MainWindow::onSignatureMetadataReady(int /*signatureCount*/, uint32_t /*docMdpPermission*/) {
+    if (auto* viewer = currentViewer()) {
+        refreshVisibleSignedEditInfoBar(viewer);
+    }
+}
+
+SignatureImpactSummary MainWindow::buildSignatureImpactSummary(PdfViewerWidget* viewer, bool ensureMetadata) const {
+    SignatureImpactSummary summary{};
+    if (!viewer || !viewer->isDocumentOpen()) {
+        return summary;
+    }
+    if (ensureMetadata && !viewer->isSignatureMetadataReady()) {
+        viewer->ensureSignatureMetadataLoaded();
+    }
+
+    const SignatureReport* reportPtr = &viewer->signatureReport();
+#ifdef PDF_WORKER_TEST_HOOKS
+    if (m_signatureReportOverrideForTesting.has_value()) {
+        reportPtr = &(*m_signatureReportOverrideForTesting);
+    }
+#endif
+    const SignatureReport& report = *reportPtr;
+
+    summary.signatureCount = std::max(viewer->signatureCount(), report.totalSignatureCount);
+    if (summary.signatureCount <= 0) {
+        return summary;
+    }
+
+    summary.hasCertificationNoChanges = viewer->hasCertificationNoChanges();
+    for (const auto& entry : report.signatures) {
+        if (entry.docMdpPermission == 1) {
+            summary.hasCertificationNoChanges = true;
+            break;
+        }
+    }
+
+    if (!m_verifySignaturesEnabled || !viewer->isSignatureVerificationEnabled()) {
+        summary.verificationState = SignatureVerificationState::Disabled;
+        return summary;
+    }
+
+    if (report.status == SignatureReportStatus::DocumentChanged || report.documentChangedOnDisk) {
+        summary.verificationState = SignatureVerificationState::DocumentChangedOnDisk;
+        return summary;
+    }
+    if (report.status == SignatureReportStatus::Unavailable ||
+        report.verifierUnavailable ||
+        report.status == SignatureReportStatus::MetadataFailed) {
+        summary.verificationState = SignatureVerificationState::Unavailable;
+        return summary;
+    }
+    if (report.status == SignatureReportStatus::Completed) {
+        summary.verificationState = SignatureVerificationState::Complete;
+        for (const auto& entry : report.signatures) {
+            switch (entry.badgeResult.badge) {
+                case pdf::sig::TopLevelBadge::VerifiedOffline:
+                    ++summary.intactCount;
+                    break;
+                case pdf::sig::TopLevelBadge::ValidWithWarnings:
+                    ++summary.warningCount;
+                    break;
+                case pdf::sig::TopLevelBadge::CannotVerify:
+                    ++summary.cannotVerifyCount;
+                    break;
+                case pdf::sig::TopLevelBadge::Invalid:
+                    ++summary.invalidCount;
+                    break;
+            }
+        }
+        return summary;
+    }
+
+    summary.verificationState = SignatureVerificationState::Running;
+    return summary;
+}
+
+MainWindow::ImpactDialogChoice MainWindow::promptSignatureImpact(SignatureOperationKind operation,
+                                                                 const SignatureImpactAdvice& advice) {
+#ifdef PDF_WORKER_TEST_HOOKS
+    if (m_signatureImpactPromptForTesting) {
+        const auto choice = m_signatureImpactPromptForTesting(operation, advice);
+        switch (choice) {
+            case SignatureImpactPromptChoice::Confirm:
+                return ImpactDialogChoice::Confirm;
+            case SignatureImpactPromptChoice::SaveCopy:
+                return ImpactDialogChoice::SaveCopy;
+            case SignatureImpactPromptChoice::Cancel:
+            default:
+                return ImpactDialogChoice::Cancel;
+        }
+    }
+#else
+    (void)operation;
+#endif
+
+    QMessageBox box(this);
+    box.setTextFormat(Qt::PlainText);
+    const QString title = QString::fromStdString(advice.title);
+    box.setWindowTitle(title);
+    box.setAccessibleName(title);
+    box.setText(QString::fromStdString(advice.body));
+    switch (advice.severity) {
+        case SignatureImpactSeverity::Destructive:
+        case SignatureImpactSeverity::Warning:
+            box.setIcon(QMessageBox::Warning);
+            break;
+        case SignatureImpactSeverity::Info:
+        default:
+            box.setIcon(QMessageBox::Information);
+            break;
+    }
+
+    const QMessageBox::ButtonRole confirmRole =
+        (advice.severity == SignatureImpactSeverity::Destructive)
+            ? QMessageBox::DestructiveRole
+            : QMessageBox::AcceptRole;
+    QPushButton* confirmBtn = box.addButton(QString::fromStdString(advice.confirmButtonText), confirmRole);
+    confirmBtn->setAccessibleName(confirmBtn->text());
+
+    QPushButton* saveCopyBtn = nullptr;
+    if (advice.offerSaveCopy && !advice.saveCopyButtonText.empty()) {
+        saveCopyBtn = box.addButton(QString::fromStdString(advice.saveCopyButtonText), QMessageBox::ActionRole);
+        saveCopyBtn->setAccessibleName(saveCopyBtn->text());
+    }
+
+    QPushButton* cancelBtn = box.addButton(QString::fromStdString(advice.cancelButtonText), QMessageBox::RejectRole);
+    cancelBtn->setAccessibleName(cancelBtn->text());
+    box.setDefaultButton(cancelBtn);
+    box.setEscapeButton(cancelBtn);
+
+    box.exec();
+    if (box.clickedButton() == confirmBtn) {
+        return ImpactDialogChoice::Confirm;
+    }
+    if (saveCopyBtn && box.clickedButton() == saveCopyBtn) {
+        return ImpactDialogChoice::SaveCopy;
+    }
+    return ImpactDialogChoice::Cancel;
+}
+
+QString MainWindow::promptSaveFilePath(const QString& title, const QString& defaultPath, const QString& filter) {
+#ifdef PDF_WORKER_TEST_HOOKS
+    if (m_savePathPromptForTesting) {
+        return m_savePathPromptForTesting(title, defaultPath);
+    }
+#endif
+    return QFileDialog::getSaveFileName(this, title, defaultPath, filter);
+}
+
+bool MainWindow::isSaveImpactAlreadyAcknowledged(const PdfViewerWidget* viewer,
+                                                 SignatureOperationKind operation,
+                                                 const SignatureImpactSummary& summary) const {
+    if (!viewer) {
+        return false;
+    }
+    const auto it = m_viewerSigImpactState.find(viewer);
+    if (it == m_viewerSigImpactState.end()) {
+        return false;
+    }
+    const ViewerSignatureImpactState& st = it->second;
+    const QString docPath = canonicalOrCleanPath(viewer->currentFilePath());
+    if (st.acknowledgedSaveSessionId != viewer->documentSessionId() ||
+        st.acknowledgedSavePath != docPath) {
+        return false;
+    }
+    if (operation == SignatureOperationKind::SaveInPlace) {
+        return st.acknowledgedSaveInPlace && (st.acknowledgedSaveInPlaceSummary == summary);
+    }
+    if (operation == SignatureOperationKind::SaveAs) {
+        return (st.acknowledgedSaveAs && (st.acknowledgedSaveAsSummary == summary)) ||
+               (st.acknowledgedSaveInPlace && (st.acknowledgedSaveInPlaceSummary == summary));
+    }
+    return false;
+}
+
+void MainWindow::recordSaveImpactAcknowledged(PdfViewerWidget* viewer,
+                                              SignatureOperationKind operation,
+                                              const SignatureImpactSummary& summary) {
+    if (!viewer) {
+        return;
+    }
+    ViewerSignatureImpactState& st = m_viewerSigImpactState[viewer];
+    const QString docPath = canonicalOrCleanPath(viewer->currentFilePath());
+    if (st.acknowledgedSaveSessionId != viewer->documentSessionId() ||
+        st.acknowledgedSavePath != docPath) {
+        st.acknowledgedSaveSessionId = viewer->documentSessionId();
+        st.acknowledgedSavePath = docPath;
+        st.acknowledgedSaveInPlace = false;
+        st.acknowledgedSaveAs = false;
+    }
+    if (operation == SignatureOperationKind::SaveInPlace) {
+        st.acknowledgedSaveInPlace = true;
+        st.acknowledgedSaveInPlaceSummary = summary;
+    } else if (operation == SignatureOperationKind::SaveAs) {
+        st.acknowledgedSaveAs = true;
+        st.acknowledgedSaveAsSummary = summary;
+    }
+}
+
+bool MainWindow::saveViewerWithConfirmation(PdfViewerWidget* viewer, bool forceSaveAs) {
+    if (!viewer || !viewer->isDocumentOpen() || viewer->isSaveInProgress() || viewer->isEditInProgress()) {
+        return false;
+    }
+    const QString sourcePath = viewer->currentFilePath();
+    const SignatureImpactSummary summary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/true);
+    const QString pdfFilter = tr("PDF Documents (*.pdf)");
+
+    if (summary.signatureCount <= 0) {
+        QString destinationPath = forceSaveAs ? QString() : sourcePath;
+        if (destinationPath.isEmpty()) {
+            destinationPath = promptSaveFilePath(tr("Save PDF As"), sourcePath, pdfFilter);
+            if (destinationPath.isEmpty()) {
+                return false;
+            }
+        }
+        if (viewer->editLog().isDirty() && !sourcePath.isEmpty() &&
+            sameDestinationFile(destinationPath, sourcePath) && !confirmInPlaceSave(this, sourcePath)) {
+            return false;
+        }
+        const bool saved = viewer->saveDocument(destinationPath);
+        if (!saved) {
+            QMessageBox::warning(this, tr("Save Error"),
+                                 forceSaveAs ? tr("Failed to save document as %1.").arg(destinationPath)
+                                             : tr("Failed to save document."));
+        }
+        return saved;
+    }
+
+    // Signed document flow: run SignatureImpactAdvisor once per document session unless the situation changes.
+    QString destinationPath;
+    if (!forceSaveAs && !sourcePath.isEmpty()) {
+        destinationPath = sourcePath;
+        if (!isSaveImpactAlreadyAcknowledged(viewer, SignatureOperationKind::SaveInPlace, summary)) {
+            const SignatureImpactAdvice advice =
+                adviseSignatureImpact(SignatureOperationKind::SaveInPlace, summary, qtSignatureImpactTranslate);
+            const ImpactDialogChoice choice = promptSignatureImpact(SignatureOperationKind::SaveInPlace, advice);
+            if (choice == ImpactDialogChoice::Cancel) {
+                return false;
+            }
+            if (choice == ImpactDialogChoice::SaveCopy) {
+                const QFileInfo fi(sourcePath);
+                const QString defaultCopy = QDir(fi.absolutePath()).filePath(
+                    fi.completeBaseName() + QStringLiteral("_copy.pdf"));
+                const QString copyPath = promptSaveFilePath(tr("Save Copy of Signed PDF"), defaultCopy, pdfFilter);
+                if (copyPath.isEmpty() || sameDestinationFile(copyPath, sourcePath)) {
+                    return false;
+                }
+                recordSaveImpactAcknowledged(viewer, SignatureOperationKind::SaveAs, summary);
+                destinationPath = copyPath;
+            } else {
+                recordSaveImpactAcknowledged(viewer, SignatureOperationKind::SaveInPlace, summary);
+            }
+        }
+    } else {
+        destinationPath = promptSaveFilePath(tr("Save PDF As"), sourcePath, pdfFilter);
+        if (destinationPath.isEmpty()) {
+            return false;
+        }
+        const bool inPlace = !sourcePath.isEmpty() && sameDestinationFile(destinationPath, sourcePath);
+        const SignatureOperationKind op =
+            inPlace ? SignatureOperationKind::SaveInPlace : SignatureOperationKind::SaveAs;
+        if (!isSaveImpactAlreadyAcknowledged(viewer, op, summary)) {
+            const SignatureImpactAdvice advice =
+                adviseSignatureImpact(op, summary, qtSignatureImpactTranslate);
+            const ImpactDialogChoice choice = promptSignatureImpact(op, advice);
+            if (choice == ImpactDialogChoice::Cancel) {
+                return false;
+            }
+            if (choice == ImpactDialogChoice::SaveCopy && inPlace) {
+                const QFileInfo fi(sourcePath);
+                const QString defaultCopy = QDir(fi.absolutePath()).filePath(
+                    fi.completeBaseName() + QStringLiteral("_copy.pdf"));
+                const QString copyPath = promptSaveFilePath(tr("Save Copy of Signed PDF"), defaultCopy, pdfFilter);
+                if (copyPath.isEmpty() || sameDestinationFile(copyPath, sourcePath)) {
+                    return false;
+                }
+                recordSaveImpactAcknowledged(viewer, SignatureOperationKind::SaveAs, summary);
+                destinationPath = copyPath;
+            } else {
+                recordSaveImpactAcknowledged(viewer, op, summary);
+            }
+        }
+    }
+
+    const bool saved = viewer->saveDocument(destinationPath);
+    if (!saved) {
+        QMessageBox::warning(this, tr("Save Error"),
+                             sameDestinationFile(destinationPath, sourcePath)
+                                 ? tr("Failed to save document.")
+                                 : tr("Failed to save document as %1.").arg(destinationPath));
+    }
+    return saved;
+}
+
+bool MainWindow::confirmDirtyDocument(PdfViewerWidget* viewer) {
+    if (!viewer || !viewer->editLog().isDirty()) {
+        return true;
+    }
+    QString name = QFileInfo(viewer->currentFilePath()).fileName();
+    if (name.isEmpty()) name = tr("Untitled");
+    const auto result = QMessageBox::question(
+        this, tr("Unsaved Changes"),
+        tr("The document \"%1\" has unsaved edits.\nDo you want to save before closing?").arg(name),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (result == QMessageBox::Save) {
+        return saveViewerWithConfirmation(viewer, /*forceSaveAs=*/false);
+    }
+    return result == QMessageBox::Discard;
+}
+
+void MainWindow::maybeShowSignedEditInfoBar(PdfViewerWidget* viewer) {
+    if (!viewer || !viewer->isDocumentOpen()) {
+        return;
+    }
+    const uint64_t sessionId = viewer->documentSessionId();
+    ViewerSignatureImpactState& st = m_viewerSigImpactState[viewer];
+    if (st.firstEditBannerShownSessionId == sessionId) {
+        return;
+    }
+    // Never invoke synchronous IPC inside EditLog::dirtyChanged; wait for async signatureMetadataReady
+    // if metadata is not yet loaded.
+    if (!viewer->isSignatureMetadataReady()) {
+        return;
+    }
+    const SignatureImpactSummary summary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/false);
+    if (summary.signatureCount <= 0) {
+        return;
+    }
+    const SignatureImpactAdvice advice =
+        adviseSignatureImpact(SignatureOperationKind::FirstEdit, summary, qtSignatureImpactTranslate);
+    st.firstEditBannerShownSessionId = sessionId;
+    st.firstEditBannerVisible = true;
+    st.firstEditBannerText = QString::fromStdString(advice.body);
+    if (viewer == currentViewer()) {
+        syncSignedEditInfoBarForCurrentViewer();
+    }
+}
+
+void MainWindow::refreshVisibleSignedEditInfoBar(PdfViewerWidget* viewer) {
+    if (!viewer || !viewer->isDocumentOpen()) {
+        return;
+    }
+    auto it = m_viewerSigImpactState.find(viewer);
+    if (it == m_viewerSigImpactState.end() || !it->second.firstEditBannerVisible ||
+        it->second.firstEditBannerShownSessionId != viewer->documentSessionId()) {
+        return;
+    }
+    const SignatureImpactSummary summary = buildSignatureImpactSummary(viewer, /*ensureMetadata=*/false);
+    if (summary.signatureCount <= 0) {
+        it->second.firstEditBannerVisible = false;
+        it->second.firstEditBannerText.clear();
+    } else {
+        const SignatureImpactAdvice advice =
+            adviseSignatureImpact(SignatureOperationKind::FirstEdit, summary, qtSignatureImpactTranslate);
+        it->second.firstEditBannerText = QString::fromStdString(advice.body);
+    }
+    if (viewer == currentViewer()) {
+        syncSignedEditInfoBarForCurrentViewer();
+    }
+}
+
+void MainWindow::syncSignedEditInfoBarForCurrentViewer() {
+    if (!m_signedEditInfoBar || !m_signedEditInfoLabel) {
+        return;
+    }
+    auto* viewer = currentViewer();
+    if (!viewer || !viewer->isDocumentOpen()) {
+        m_signedEditInfoBar->hide();
+        m_signedEditInfoLabel->clear();
+        return;
+    }
+    const auto it = m_viewerSigImpactState.find(viewer);
+    if (it == m_viewerSigImpactState.end() || !it->second.firstEditBannerVisible ||
+        it->second.firstEditBannerShownSessionId != viewer->documentSessionId() ||
+        it->second.firstEditBannerText.isEmpty()) {
+        m_signedEditInfoBar->hide();
+        m_signedEditInfoLabel->clear();
+        return;
+    }
+    m_signedEditInfoLabel->setText(it->second.firstEditBannerText);
+    m_signedEditInfoBar->show();
+}
+
+void MainWindow::applySignedEditInfoBarStyle() {
+    if (!m_signedEditInfoBar) {
+        return;
+    }
+    QString bg;
+    QString fg;
+    QString border;
+    switch (m_colorMode) {
+        case ColorMode::Inverted:
+            bg = QStringLiteral("#3a2f16");
+            fg = QStringLiteral("#f7e3b5");
+            border = QStringLiteral("#b5852a");
+            break;
+        case ColorMode::HighContrast:
+            bg = QStringLiteral("#000000");
+            fg = QStringLiteral("#ffff00");
+            border = QStringLiteral("#ffff00");
+            break;
+        case ColorMode::Sepia:
+            bg = QStringLiteral("#f3e3c2");
+            fg = QStringLiteral("#4a3410");
+            border = QStringLiteral("#b8893c");
+            break;
+        case ColorMode::Normal:
+        default:
+            bg = QStringLiteral("#fff4e5");
+            fg = QStringLiteral("#5c3c00");
+            border = QStringLiteral("#d9822b");
+            break;
+    }
+    m_signedEditInfoBar->setStyleSheet(QStringLiteral(
+        "QFrame#SignedEditInfoBar {"
+        "  background-color: %1;"
+        "  border-bottom: 1px solid %3;"
+        "}"
+        "QLabel#SignedEditInfoLabel {"
+        "  color: %2;"
+        "}"
+        "QPushButton#SignedEditDismissButton {"
+        "  color: %2;"
+        "  border: 1px solid %3;"
+        "  border-radius: 3px;"
+        "  padding: 2px 10px;"
+        "}").arg(bg, fg, border));
 }
 
 void MainWindow::onSignatureVerificationProgress(int completed, int total) {
@@ -3398,7 +3941,29 @@ void MainWindow::updateSignatureUiFromReport(const SignatureReport& report,
 
 #ifdef PDF_WORKER_TEST_HOOKS
 void MainWindow::setSignatureReportForTesting(const SignatureReport& report) {
+    m_signatureReportOverrideForTesting = report;
     updateSignatureUiFromReport(report);
+    if (auto* viewer = currentViewer()) {
+        refreshVisibleSignedEditInfoBar(viewer);
+    }
+}
+
+SignatureImpactSummary MainWindow::currentSignatureImpactSummaryForTesting(bool ensureMetadata) {
+    return buildSignatureImpactSummary(currentViewer(), ensureMetadata);
+}
+
+QString MainWindow::buildDialogSignatureNoticeForTesting(SignatureOperationKind operation) {
+    const SignatureImpactSummary summary = buildSignatureImpactSummary(currentViewer(), /*ensureMetadata=*/true);
+    if (summary.signatureCount <= 0) {
+        return QString();
+    }
+    const SignatureImpactAdvice advice =
+        adviseSignatureImpact(operation, summary, qtSignatureImpactTranslate);
+    return dialogSignatureNoticeText(advice);
+}
+
+bool MainWindow::saveCurrentDocumentWithImpactForTesting(bool forceSaveAs) {
+    return saveViewerWithConfirmation(currentViewer(), forceSaveAs);
 }
 #endif
 

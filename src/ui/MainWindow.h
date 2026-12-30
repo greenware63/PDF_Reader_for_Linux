@@ -5,16 +5,20 @@
 #include <QPointer>
 #include <QStringList>
 #include <functional>
+#include <optional>
 #include <system_error>
+#include <unordered_map>
 #include "engine/IDocument.h"
 #include "PdfViewerWidget.h"
 #include "PageSplitPlan.h"
 #include "FindBar.h"
 #include "ThumbnailListWidget.h"
 #include "SearchResultsWidget.h"
+#include "SignatureImpactAdvisor.h"
 #include "SignaturesPanelWidget.h"
 
 class QDialog;
+class QFrame;
 class QLineEdit;
 class QLabel;
 class QPushButton;
@@ -136,6 +140,11 @@ public:
                               SplitOutcome* outcome = nullptr);
 
 #ifdef PDF_WORKER_TEST_HOOKS
+    enum class SignatureImpactPromptChoice {
+        Cancel = 0,
+        Confirm = 1,
+        SaveCopy = 2,
+    };
     using OrganizeConsentPrompt = std::function<bool(pdf::OrganizeStatus)>;
     void setOrganizeConsentPromptForTesting(OrganizeConsentPrompt prompt) { m_organizeConsentPromptForTesting = std::move(prompt); }
     void setOrganizeBeforeValidationHookForTesting(std::function<void()> hook) { m_organizeBeforeValidationHookForTesting = std::move(hook); }
@@ -145,7 +154,21 @@ public:
     void setSplitBeforePublishHookForTesting(SplitBeforePublishHook hook) { m_splitBeforePublishHookForTesting = std::move(hook); }
     using SplitHardLinker = std::function<std::error_code(const QString&, const QString&)>;
     void setSplitHardLinkerForTesting(SplitHardLinker linker) { m_splitHardLinkerForTesting = std::move(linker); }
+    using SignatureImpactPromptHook = std::function<SignatureImpactPromptChoice(SignatureOperationKind, const SignatureImpactAdvice&)>;
+    void setSignatureImpactPromptForTesting(SignatureImpactPromptHook hook) { m_signatureImpactPromptForTesting = std::move(hook); }
+    using SavePathPromptHook = std::function<QString(const QString& title, const QString& defaultPath)>;
+    void setSavePathPromptForTesting(SavePathPromptHook hook) { m_savePathPromptForTesting = std::move(hook); }
+    using RedactionUnsignedPromptHook = std::function<bool(const QString& title, const QString& body)>;
+    void setRedactionUnsignedPromptForTesting(RedactionUnsignedPromptHook hook) { m_redactionUnsignedPromptForTesting = std::move(hook); }
+    void setSuppressCompletionDialogsForTesting(bool suppress) { m_suppressCompletionDialogsForTesting = suppress; }
     void setSignatureReportForTesting(const SignatureReport& report);
+    void clearSignatureReportOverrideForTesting() { m_signatureReportOverrideForTesting.reset(); }
+    SignatureImpactSummary currentSignatureImpactSummaryForTesting(bool ensureMetadata = true);
+    QString buildDialogSignatureNoticeForTesting(SignatureOperationKind operation);
+    bool saveCurrentDocumentWithImpactForTesting(bool forceSaveAs = false);
+    QFrame* signedEditInfoBarForTesting() const noexcept { return m_signedEditInfoBar; }
+    QLabel* signedEditInfoLabelForTesting() const noexcept { return m_signedEditInfoLabel; }
+    QPushButton* signedEditDismissButtonForTesting() const noexcept { return m_signedEditDismissBtn; }
 #endif
 
     /// Validates a worker-written organized PDF file before atomic commit.
@@ -246,15 +269,49 @@ private Q_SLOTS:
     void onCropPendingChanged(bool hasPending);
     void onEditLogDirtyChanged(bool dirty);
     void onSignatureReportChanged();
+    void onSignatureMetadataReady(int signatureCount, uint32_t docMdpPermission);
     void onSignatureVerificationProgress(int completed, int total);
 
 private:
     class WorkerBusyGuard;
     class SplitPartPermissionGuard;
+    struct ViewerSignatureImpactState {
+        uint64_t acknowledgedSaveSessionId{0};
+        QString acknowledgedSavePath;
+        bool acknowledgedSaveInPlace{false};
+        SignatureImpactSummary acknowledgedSaveInPlaceSummary{};
+        bool acknowledgedSaveAs{false};
+        SignatureImpactSummary acknowledgedSaveAsSummary{};
+
+        uint64_t firstEditBannerShownSessionId{0};
+        bool firstEditBannerVisible{false};
+        QString firstEditBannerText;
+    };
+    enum class ImpactDialogChoice {
+        Cancel = 0,
+        Confirm = 1,
+        SaveCopy = 2,
+    };
+
     void setupUi();
     void setupActions();
     void updateSignatureUiFromReport(const SignatureReport& report, bool isProgress = false,
                                      int completed = 0, int total = 0);
+    SignatureImpactSummary buildSignatureImpactSummary(PdfViewerWidget* viewer, bool ensureMetadata = true) const;
+    ImpactDialogChoice promptSignatureImpact(SignatureOperationKind operation, const SignatureImpactAdvice& advice);
+    QString promptSaveFilePath(const QString& title, const QString& defaultPath, const QString& filter);
+    bool isSaveImpactAlreadyAcknowledged(const PdfViewerWidget* viewer,
+                                         SignatureOperationKind operation,
+                                         const SignatureImpactSummary& summary) const;
+    void recordSaveImpactAcknowledged(PdfViewerWidget* viewer,
+                                      SignatureOperationKind operation,
+                                      const SignatureImpactSummary& summary);
+    bool saveViewerWithConfirmation(PdfViewerWidget* viewer, bool forceSaveAs = false);
+    bool confirmDirtyDocument(PdfViewerWidget* viewer);
+    void maybeShowSignedEditInfoBar(PdfViewerWidget* viewer);
+    void refreshVisibleSignedEditInfoBar(PdfViewerWidget* viewer);
+    void syncSignedEditInfoBarForCurrentViewer();
+    void applySignedEditInfoBarStyle();
     void showPasswordDialog(const QString& filePath, bool incorrectPassword);
     void closePasswordDialog();
     void loadRecentFiles();
@@ -266,9 +323,14 @@ private:
                                         const std::vector<QString>& secondaryPaths,
                                         const pdf::OrganizeOptions& initialOptions,
                                         OrganizeOutcome* outcome,
-                                        pdf::OrganizeOptions* acceptedOptions);
+                                        pdf::OrganizeOptions* acceptedOptions,
+                                        SignatureOperationKind signatureOperation = SignatureOperationKind::Organize);
 
     FindBar* m_findBar{nullptr};
+    QFrame* m_signedEditInfoBar{nullptr};
+    QLabel* m_signedEditInfoLabel{nullptr};
+    QPushButton* m_signedEditDismissBtn{nullptr};
+    std::unordered_map<const PdfViewerWidget*, ViewerSignatureImpactState> m_viewerSigImpactState;
     QTabWidget* m_docTabs{nullptr};
     PdfViewerWidget* m_viewer{nullptr};
     QLabel* m_pageStatusLabel{nullptr};
@@ -322,6 +384,11 @@ private:
     SplitBetweenPartsHook m_splitBetweenPartsHookForTesting;
     SplitBeforePublishHook m_splitBeforePublishHookForTesting;
     SplitHardLinker m_splitHardLinkerForTesting;
+    SignatureImpactPromptHook m_signatureImpactPromptForTesting;
+    SavePathPromptHook m_savePathPromptForTesting;
+    RedactionUnsignedPromptHook m_redactionUnsignedPromptForTesting;
+    bool m_suppressCompletionDialogsForTesting{false};
+    std::optional<SignatureReport> m_signatureReportOverrideForTesting;
 #endif
     QAction* m_saveAction{nullptr};
     QAction* m_saveAsAction{nullptr};

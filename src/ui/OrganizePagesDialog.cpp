@@ -54,10 +54,15 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
 
     auto* toolbar = new QHBoxLayout();
     m_insertBtn = new QPushButton(tr("Insert Pages from File…"), this);
+    m_insertBtn->setAccessibleName(tr("Insert pages from another PDF file"));
     m_rotateCcwBtn = new QPushButton(tr("Rotate &Left (CCW)"), this);
+    m_rotateCcwBtn->setAccessibleName(tr("Rotate selected pages counter-clockwise"));
     m_rotateCwBtn = new QPushButton(tr("Rotate &Right (CW)"), this);
+    m_rotateCwBtn->setAccessibleName(tr("Rotate selected pages clockwise"));
     m_deleteBtn = new QPushButton(tr("&Delete"), this);
+    m_deleteBtn->setAccessibleName(tr("Delete selected pages"));
     m_resetBtn = new QPushButton(tr("Re&set"), this);
+    m_resetBtn->setAccessibleName(tr("Reset page organization plan"));
     toolbar->addWidget(m_insertBtn);
     toolbar->addWidget(m_rotateCcwBtn);
     toolbar->addWidget(m_rotateCwBtn);
@@ -68,11 +73,13 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
 
     root->addWidget(new QLabel(tr("Imported sources:"), this));
     m_sourcesList = new QListWidget(this);
+    m_sourcesList->setAccessibleName(tr("Imported secondary PDF sources"));
     m_sourcesList->setSelectionMode(QAbstractItemView::NoSelection);
     m_sourcesList->setMaximumHeight(78);
     root->addWidget(m_sourcesList);
 
     m_listWidget = new QListWidget(this);
+    m_listWidget->setAccessibleName(tr("Document pages to organize"));
     m_listWidget->setViewMode(QListView::IconMode);
     m_listWidget->setIconSize(QSize(128, 160));
     m_listWidget->setGridSize(QSize(152, 200));
@@ -88,14 +95,44 @@ OrganizePagesDialog::OrganizePagesDialog(PdfViewerWidget* viewer, QWidget* paren
     m_listWidget->setWordWrap(true);
     root->addWidget(m_listWidget, 1);
 
+    m_signatureNoticeLabel = new QLabel(this);
+    m_signatureNoticeLabel->setObjectName(QStringLiteral("organizeSignatureNotice"));
+    m_signatureNoticeLabel->setTextFormat(Qt::PlainText);
+    m_signatureNoticeLabel->setWordWrap(true);
+    m_signatureNoticeLabel->setAccessibleName(tr("Signed document notice"));
+    m_signatureNoticeLabel->setStyleSheet(QStringLiteral(
+        "QLabel#organizeSignatureNotice {"
+        "  background-color: #fff4e5;"
+        "  color: #5c3c00;"
+        "  border: 1px solid #d9822b;"
+        "  border-radius: 4px;"
+        "  padding: 6px 8px;"
+        "}"));
+    m_signatureNoticeLabel->hide();
+    root->addWidget(m_signatureNoticeLabel);
+
     auto* noteLabel = new QLabel(
         tr("Drag pages to reorder, or select pages to rotate or delete. Organizing writes a new PDF copy."),
         this);
+    noteLabel->setTextFormat(Qt::PlainText);
     noteLabel->setWordWrap(true);
     root->addWidget(noteLabel);
 
     m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    if (auto* okBtn = m_buttonBox->button(QDialogButtonBox::Ok)) {
+        okBtn->setAccessibleName(tr("Continue organizing pages"));
+    }
+    if (auto* cancelBtn = m_buttonBox->button(QDialogButtonBox::Cancel)) {
+        cancelBtn->setAccessibleName(tr("Cancel organizing pages"));
+    }
     root->addWidget(m_buttonBox);
+
+    QWidget::setTabOrder(m_insertBtn, m_rotateCcwBtn);
+    QWidget::setTabOrder(m_rotateCcwBtn, m_rotateCwBtn);
+    QWidget::setTabOrder(m_rotateCwBtn, m_deleteBtn);
+    QWidget::setTabOrder(m_deleteBtn, m_resetBtn);
+    QWidget::setTabOrder(m_resetBtn, m_listWidget);
+    QWidget::setTabOrder(m_listWidget, m_buttonBox);
 
     connect(m_rotateCcwBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onRotateCounterClockwise);
     connect(m_rotateCwBtn, &QPushButton::clicked, this, &OrganizePagesDialog::onRotateClockwise);
@@ -146,6 +183,19 @@ OrganizePagesDialog::~OrganizePagesDialog() {
     if (m_viewer && m_organizeTag != 0) {
         m_viewer->endOrganizeThumbnailSession(m_organizeTag);
     }
+}
+
+void OrganizePagesDialog::setSignatureImpactNotice(const QString& notice) {
+    if (!m_signatureNoticeLabel) {
+        return;
+    }
+    const QString clean = notice.trimmed();
+    m_signatureNoticeLabel->setText(clean);
+    m_signatureNoticeLabel->setVisible(!clean.isEmpty());
+}
+
+QString OrganizePagesDialog::signatureImpactNotice() const {
+    return m_signatureNoticeLabel ? m_signatureNoticeLabel->text() : QString();
 }
 
 void OrganizePagesDialog::showEvent(QShowEvent* event) {

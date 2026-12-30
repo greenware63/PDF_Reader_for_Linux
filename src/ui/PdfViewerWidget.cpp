@@ -157,6 +157,7 @@ PdfViewerWidget::PdfViewerWidget(QWidget* parent)
             Q_EMIT loadingChanged(false, QFileInfo(failedPath).fileName());
             Q_EMIT documentOpenFailed(failedPath, pdf::DocumentError::InvalidFormat);
         }
+        resetSignatureMetadata();
         resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
         m_retainedDocFd.close();
         m_workerErrorMessage = message;
@@ -229,6 +230,10 @@ void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& file
     m_signatureMetadataPending = false;
     m_activeSignatureGeneration = 0;
     m_signatureReport = SignatureReport{};
+    resetSignatureMetadata();
+    if (!m_preserveEditLogOnOpen) {
+        ++m_documentSessionId;
+    }
     m_retainedDocFd = std::move(retainedFd);
 
     // Success: atomically cancel worker work, flush previous cache, and advance epochs
@@ -286,11 +291,16 @@ void PdfViewerWidget::applyOpenedDocument(int64_t nextDocId, const QString& file
     Q_EMIT pageChanged(1, m_pageCount);
     Q_EMIT zoomChanged(1.0);
 
-    if (m_signatureVerificationEnabled && !m_recovering) {
-        startSignatureVerification();
-    } else if (m_hadCompletedSignatureReport && !m_recovering) {
-        m_hadCompletedSignatureReport = false;
-        Q_EMIT signatureReportChanged();
+    if (!m_recovering) {
+        if (m_signatureVerificationEnabled) {
+            startSignatureVerification();
+        } else {
+            if (m_hadCompletedSignatureReport) {
+                m_hadCompletedSignatureReport = false;
+                Q_EMIT signatureReportChanged();
+            }
+            requestSignatureMetadata(/*startVerification=*/false);
+        }
     }
 
     viewport()->update();
@@ -457,6 +467,8 @@ void PdfViewerWidget::closeDocument() {
         return;
     }
     QScopedValueRollback<bool> closeGuard(m_editInProgress, true);
+    ++m_documentSessionId;
+    resetSignatureMetadata();
     resetSignatureVerification(/*emitIfPreviouslyReported=*/true);
     m_pendingOpenFd.close();
     m_retainedDocFd.close();
@@ -3157,15 +3169,32 @@ void PdfViewerWidget::recoverAfterWorkerFailure() {
     if (ok) {
         if (m_signatureVerificationEnabled) {
             startSignatureVerification();
+        } else {
+            requestSignatureMetadata(/*startVerification=*/false);
         }
         Q_EMIT editsRecovered(applied);
     } else {
+        resetSignatureMetadata();
         resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
         m_retainedDocFd.close();
         m_hasDocument = false;
         Q_EMIT loadError(tr("The viewer process stopped; only some unsaved annotations could be restored."));
     }
 }
+
+namespace {
+uint32_t computeStrictestDocMdpPermission(const std::vector<pdf::SignatureMetadata>& signatures) noexcept {
+    uint32_t strictest = 0;
+    for (const auto& sig : signatures) {
+        if (sig.docMdpPermission >= 1 && sig.docMdpPermission <= 3) {
+            if (strictest == 0 || sig.docMdpPermission < strictest) {
+                strictest = sig.docMdpPermission;
+            }
+        }
+    }
+    return strictest;
+}
+}  // namespace
 
 void PdfViewerWidget::setSignatureVerificationEnabled(bool enabled) {
     if (m_signatureVerificationEnabled == enabled) {
@@ -3179,9 +3208,14 @@ void PdfViewerWidget::setSignatureVerificationEnabled(bool enabled) {
     }
 }
 
+void PdfViewerWidget::resetSignatureMetadata() {
+    m_knownSignatureCount = 0;
+    m_knownDocMdpPermission = 0;
+    m_signatureMetadataLoaded = false;
+}
+
 void PdfViewerWidget::resetSignatureVerification(bool emitIfPreviouslyReported) {
     m_signatureService.cancel();
-    m_signatureMetadataPending = false;
     m_activeSignatureGeneration = 0;
     const bool hadCompleted = m_hadCompletedSignatureReport;
     m_hadCompletedSignatureReport = false;
@@ -3191,26 +3225,72 @@ void PdfViewerWidget::resetSignatureVerification(bool emitIfPreviouslyReported) 
     }
 }
 
+void PdfViewerWidget::requestSignatureMetadata(bool startVerification) {
+    if (!m_hasDocument || m_recovering) {
+        return;
+    }
+    if (startVerification) {
+        m_signatureService.cancel();
+        m_activeSignatureGeneration = 0;
+        m_signatureReport = SignatureReport{};
+        m_signatureReport.status = SignatureReportStatus::InProgress;
+        m_signatureReport.documentId = m_currentDocumentId;
+        m_signatureReport.openIdentity = m_retainedDocFd.identity();
+    }
+    m_signatureMetadataPending = true;
+    m_renderWorker.requestSignatureInfo(m_currentDocumentId);
+}
+
 void PdfViewerWidget::startSignatureVerification() {
     if (!m_hasDocument || !m_signatureVerificationEnabled || m_recovering) {
         return;
     }
-    m_signatureService.cancel();
-    m_signatureMetadataPending = true;
-    m_activeSignatureGeneration = 0;
-    m_signatureReport = SignatureReport{};
-    m_signatureReport.status = SignatureReportStatus::InProgress;
-    m_signatureReport.documentId = m_currentDocumentId;
-    m_signatureReport.openIdentity = m_retainedDocFd.identity();
-    m_renderWorker.requestSignatureInfo(m_currentDocumentId);
+    requestSignatureMetadata(/*startVerification=*/true);
+}
+
+void PdfViewerWidget::ensureSignatureMetadataLoaded() {
+    if (!m_hasDocument || m_signatureMetadataLoaded || m_recovering ||
+        m_saveInProgress || m_editInProgress) {
+        return;
+    }
+    const auto response = m_renderWorker.signatureInfoSync(m_currentDocumentId);
+    if (!m_hasDocument || response.documentId != m_currentDocumentId) {
+        return;
+    }
+    const int nextCount = response.success ? std::max(0, response.totalCount) : 0;
+    const uint32_t nextDocMdp = response.success
+                                    ? computeStrictestDocMdpPermission(response.signatures)
+                                    : 0;
+    m_knownSignatureCount = nextCount;
+    m_knownDocMdpPermission = nextDocMdp;
+    m_signatureMetadataLoaded = true;
+    Q_EMIT signatureMetadataReady(m_knownSignatureCount, m_knownDocMdpPermission);
 }
 
 void PdfViewerWidget::onSignatureInfoReady(const pdf::ipc::SignatureInfoResponse& response) {
-    if (!m_hasDocument || !m_signatureVerificationEnabled || !m_signatureMetadataPending ||
+    if (!m_hasDocument || !m_signatureMetadataPending ||
         response.documentId != m_currentDocumentId) {
         return;
     }
     m_signatureMetadataPending = false;
+
+    const int nextCount = response.success ? std::max(0, response.totalCount) : 0;
+    const uint32_t nextDocMdp = response.success
+                                    ? computeStrictestDocMdpPermission(response.signatures)
+                                    : 0;
+    const bool metadataChanged = !m_signatureMetadataLoaded ||
+                                 m_knownSignatureCount != nextCount ||
+                                 m_knownDocMdpPermission != nextDocMdp;
+    m_knownSignatureCount = nextCount;
+    m_knownDocMdpPermission = nextDocMdp;
+    m_signatureMetadataLoaded = true;
+    if (metadataChanged) {
+        Q_EMIT signatureMetadataReady(m_knownSignatureCount, m_knownDocMdpPermission);
+    }
+
+    if (!m_signatureVerificationEnabled) {
+        return;
+    }
 
     if (!response.success) {
         m_signatureReport = SignatureReport{};
@@ -3480,6 +3560,7 @@ bool PdfViewerWidget::saveDocument(const QString& targetPath) {
         rebased.error = rebasedOpenErr;
     }
     if (rebased.error != pdf::DocumentError::None) {
+        resetSignatureMetadata();
         resetSignatureVerification(/*emitIfPreviouslyReported=*/false);
         m_retainedDocFd.close();
         m_hasDocument = false;

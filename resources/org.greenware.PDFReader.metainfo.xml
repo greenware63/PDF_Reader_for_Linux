@@ -18,11 +18,12 @@
     <p>Features:</p>
     <ul>
       <li>Process-isolated rendering engine with Linux Landlock and seccomp sandboxing.</li>
-      <li>Continuous scrolling, multi-page view modes, and smooth zooming.</li>
-      <li>Fast full-text search with match navigation and keyword highlighting.</li>
+      <li>Offline digital signature verification in a dedicated zero-filesystem-access verifier helper, with a sanitized Signatures panel and status-aware edit/save warnings.</li>
+      <li>Page organization (delete, reorder, rotate, insert/merge), PDF splitting, and persistent single-page rotation and crop.</li>
+      <li>Continuous scrolling, multi-page view modes, smooth zooming, annotations, and AcroForm filling.</li>
+      <li>Fast full-text search (including Persian and Arabic RTL) with match navigation and keyword highlighting.</li>
       <li>True burn-in permanent redactions with irreversible structural sanitization.</li>
-      <li>Dark mode and reading color themes with shader-based inversion.</li>
-      <li>Robust reading position remembering across sessions and file moves.</li>
+      <li>Dark mode and reading color themes with shader-based inversion and reading position memory.</li>
     </ul>
   </description>
   <launchable type="desktop-id">org.greenware.PDFReader.desktop</launchable>
@@ -49,9 +50,15 @@
     </screenshot>
   </screenshots>
   <releases>
-    <release version="0.1.0" date="2026-12-05" type="development">
+    <release version="0.1.0" date="2026-12-30" type="development">
       <description>
-        <p>Initial release with process-isolated PDFium worker (Landlock + seccomp), annotations, burn-in redaction, persistent single-page rotation and crop, page organization and splitting, and Flatpak packaging.</p>
+        <p>Initial 0.1.0 release highlights:</p>
+        <ul>
+          <li>Process-isolated PDFium worker (Landlock + seccomp + resource limits) with crash recovery and EditLog replay.</li>
+          <li>Offline digital signature verification via a dedicated sandboxed helper (empty Landlock ruleset, strict seccomp allowlist), sanitized Signatures panel, status-bar badge, and status-aware plain-text warnings across mutating flows.</li>
+          <li>Page organization (delete, reorder, rotate, insert/merge up to 8 PDFs), Split PDF (ranges and every-N pages), and persistent single-page rotation and crop.</li>
+          <li>Annotations, AcroForm filling with vector appearance synthesis, flattened export, burn-in raster redaction, and Flatpak packaging.</li>
+        </ul>
       </description>
     </release>
   </releases>
